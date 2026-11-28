@@ -21,10 +21,12 @@ const directions: Record<string, string[]> = {
   '@geppio/ui': []
 }
 
-/** Native crate directions (#73): app → GeppUI and app → core; GeppUI and core stay independent. */
+/** Native crate directions (#73): app → GeppUI and app → core; GeppUI and core stay independent.
+ * Both may use the GeppUI Board, the pure layout calculation, which depends on nothing (#76). */
 const nativeDirections: Record<string, string[]> = {
-  geppui: ['gpui'],
-  'geppio-core': ['serde', 'serde_json'],
+  'geppui-board': [],
+  geppui: ['gpui', 'geppui-board'],
+  'geppio-core': ['serde', 'serde_json', 'geppui-board'],
   geppio: ['geppui', 'geppio-core', 'gpui', 'gpui_platform', 'serde', 'serde_json'],
   'geppui-consumer': ['geppui', 'gpui', 'gpui_platform']
 }
@@ -169,6 +171,8 @@ export function checkNative(root: string): string[] {
   for (const target of reaches('geppio-core')) if (gpuiCrates.has(target)) errors.add('geppio-core reaches GPUI through ' + target)
   for (const target of reaches('geppui')) if (target === 'geppio-core' || target === 'geppio') errors.add('geppui depends on GeppIO crate ' + target)
   if (reaches('geppio-core').has('geppui')) errors.add('geppio-core depends on geppui')
+  // geppui-board is the pure layout calculation: it reaches nothing, neither GPUI nor GeppIO.
+  for (const target of reaches('geppui-board')) errors.add('geppui-board must not depend on ' + target)
   for (const source of found.sources) {
     if (source === NATIVE_FFI_FILE) continue
     const text = readFileSync(join(root, source), 'utf8').replace(/forbid\(unsafe_code\)/g, '')

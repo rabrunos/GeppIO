@@ -96,6 +96,9 @@ jobs:
       - name: Lint
         working-directory: native
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests (geppui-board, the pure layout calculation)
+        working-directory: native
+        run: cargo test --locked -p geppui-board
       - name: Tests (geppio-core headless, then the workspace)
         working-directory: native
         run: cargo test --locked -p geppio-core && cargo test --locked --workspace

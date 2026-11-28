@@ -10,7 +10,7 @@ package manifests, and the native Cargo workspace, use the SPDX identifier `Apac
 Dependencies and incorporated third-party material retain their own licenses, copyrights
 and notices. The existing files in this directory preserve the Monaco, DOMPurify, marked,
 trusted-types and Terminal dependency notices. `heroicons-LICENSE.txt` covers the Heroicons
-24/outline SVG copies embedded by the native GeppUI (`native/crates/geppui/assets/icons`,
+24/outline SVG copies embedded by the native GeppUI (`native/crates/geppui/components/assets/icons`,
 regenerated from the approved `@heroicons/react` 2.2.0 by `tools/native-icons.ts`). They are
 not relicensed by GeppIO.
 Other dependencies carry their notices in their upstream packages; this directory is not

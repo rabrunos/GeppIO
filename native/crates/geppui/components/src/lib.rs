@@ -45,6 +45,10 @@ pub use theme::{Shadow, Theme, ThemeName};
 pub use toast::{Toast, toast};
 pub use validation::{ValidationBubble, validation_bubble, validation_duration_ms, value_missing};
 
+/// GeppUI Board: the pure layout calculation of widget boards (clearance, bounded reflow and
+/// alignment for free and stacked areas), re-exported through the GeppUI facade.
+pub use geppui_board as board;
+
 /// Milliseconds since the host started, or a frozen instant for deterministic captures.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {

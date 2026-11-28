@@ -18,11 +18,17 @@ pub struct Trace {
 }
 
 impl Trace {
-    pub fn frame(&mut self, now: f64, f: &Frame, animating: bool) {
+    /// A frame line while something animates. `motion` adds the painted rectangles of the
+    /// drag picture and the drop flight (`[x, y, w, h]` in CSS px) for the motion traces.
+    pub fn frame(&mut self, now: f64, f: &Frame, animating: bool, motion: &[(&str, geppui::Rect)]) {
         if animating {
+            let extra: String = motion
+                .iter()
+                .map(|(key, r)| format!(",\"{key}\":[{:.3},{:.3},{:.3},{:.3}]", r.x, r.y, r.w, r.h))
+                .collect();
             let _ = writeln!(
                 self.file,
-                "{{\"t\":{now:.3},\"track\":{:.3},\"bottom\":{:.3},\"peekX\":{:.3},\"peekO\":{:.4},\"backdrop\":{:.4}}}",
+                "{{\"t\":{now:.3},\"track\":{:.3},\"bottom\":{:.3},\"peekX\":{:.3},\"peekO\":{:.4},\"backdrop\":{:.4}{extra}}}",
                 f.track, f.bottom, f.peek_x, f.peek_opacity, f.backdrop
             );
         }

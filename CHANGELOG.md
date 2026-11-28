@@ -2,6 +2,26 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.110] — 2026-11-28
+
+- **GeppUI Board, first delivery (Board-1, #76 steps 1–2).** No visible or behavioural change in the native host. The captures and motion traces of every state match the previous build.
+  - **Step 1.** The GeppUI crate moved to `native/crates/geppui/components/`. The crate is still `geppui`, with the same API.
+  - **Step 2. New crate `geppui-board`** in `native/crates/geppui/board/`:
+    - holds the pure widget-layout calculation: reflow, alignment guides, clearance, candidates and settlement, plus the JavaScript-compatible number and ordering helpers it needs;
+    - has no dependencies and knows nothing about GeppIO;
+    - its types carry no region. An `Arrangement` (free, vertical stack, horizontal stack) replaces the twelve region-specific decisions;
+    - GeppUI re-exports it as `geppui::board`.
+  - **`geppio-core` configures its three regions on top of the board.** Main is free, the Sidebar a vertical stack and the Bottom a horizontal stack. `geppio_core::layout` keeps every name and signature, and the differential tests against the TypeScript reference are unchanged and pass.
+  - **Module directions:**
+    - `tools/check-modules.ts` enforces that `geppui-board` depends on nothing, that `geppui` may depend on `gpui` and `geppui-board`, and that `geppio-core` may depend on `geppui-board`;
+    - CI runs the board tests in their own step.
+  - **Test trace (`GEPPIO_NATIVE_TEST_TRACE` only):**
+    - frame lines carry the drag picture and drop flight rectangles;
+    - the state carries the theme;
+    - the focus names include the region splitters.
+    - The new product-host traces T2k, T3f, T4, T4c and T5 use these fields.
+  - **Capture baseline completed (left from C2c):** Electron and native S43 (import preview), S44 ("Escolher apresentações"), S47 (1400 px in Edit) and S48/S48b (1350 px). The parity differences these captures show are recorded for a later batch.
+
 ## [0.1.0-alpha.109] — 2026-11-28
 
 - **Native host (Rust + GPUI): shell closure (Stage C2c, #75).**

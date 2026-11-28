@@ -51,25 +51,30 @@ test('native crate directions, sources, pins, lockfiles and unsafe placement fai
   const lock = `[[package]]\nname = "gpui"\nsource = "git+${GPUI_SOURCE.git}?rev=${GPUI_SOURCE.rev}#${GPUI_SOURCE.rev}"\n\n[[package]]\nname = "serde"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n`
   const crate = (name: string, deps: string, extra = '') => `[package]\nname = "${name}"\nversion.workspace = true # inherited\n\n[dependencies]\n${deps}\n\n[lints]\nworkspace = true\n${extra}`
   const valid = () => {
-    write('Cargo.toml', `[workspace]\nmembers = [\n  "crates/geppui",\n  "crates/geppio-core",\n]\n\n[workspace.dependencies]\ngpui = ${gpui}\ngpui_platform = ${gpui}\nserde_json = "=1.0.154"\ngeppui = { path = "crates/geppui" }\n`)
+    write('Cargo.toml', `[workspace]\nmembers = [\n  "crates/geppui/board",\n  "crates/geppui/components",\n  "crates/geppio-core",\n]\n\n[workspace.dependencies]\ngpui = ${gpui}\ngpui_platform = ${gpui}\nserde_json = "=1.0.154"\ngeppui-board = { path = "crates/geppui/board" }\ngeppui = { path = "crates/geppui/components" }\n`)
     write('Cargo.lock', lock)
-    write('crates/geppui/Cargo.toml', crate('geppui', 'gpui.workspace = true'))
-    write('crates/geppui/src/lib.rs', '#![forbid(unsafe_code)]\npub fn ok() {}\n')
-    write('crates/geppio-core/Cargo.toml', crate('geppio-core', 'serde_json = { workspace = true }'))
+    write('crates/geppui/board/Cargo.toml', crate('geppui-board', ''))
+    write('crates/geppui/board/src/lib.rs', '#![forbid(unsafe_code)]\npub fn ok() {}\n')
+    write('crates/geppui/components/Cargo.toml', crate('geppui', 'gpui.workspace = true\ngeppui-board.workspace = true'))
+    write('crates/geppui/components/src/lib.rs', '#![forbid(unsafe_code)]\npub fn ok() {}\n')
+    write('crates/geppio-core/Cargo.toml', crate('geppio-core', 'serde_json = { workspace = true }\ngeppui-board.workspace = true'))
     write('crates/geppio/Cargo.toml', crate('geppio', 'geppui.workspace = true\ngeppio-core.workspace = true\ngpui.workspace = true'))
     write('crates/geppio/src/platform.rs', '#[allow(unsafe_code)]\nmod windows { unsafe extern "system" {} }\n')
-    write('examples/geppui-consumer/Cargo.toml', `[package]\nname = "geppui-consumer"\n\n[workspace]\n\n[dependencies]\ngeppui = { path = "../../crates/geppui" }\ngpui = ${gpui}\n`)
+    write('examples/geppui-consumer/Cargo.toml', `[package]\nname = "geppui-consumer"\n\n[workspace]\n\n[dependencies]\ngeppui = { path = "../../crates/geppui/components" }\ngpui = ${gpui}\n`)
     write('examples/geppui-consumer/Cargo.lock', lock)
   }
   valid()
   assert.deepEqual(checkNative(root), [])
   // Each rejected form below is valid TOML that Cargo accepts.
   write('crates/geppio-core/Cargo.toml', crate('geppio-core', 'geppui.workspace = true', '\n[dependencies.gpui]\nworkspace = true\n'))
-  write('crates/geppui/Cargo.toml', crate('geppui', 'gpui.workspace = true\ngeppio-core.workspace = true', '\n[patch.crates-io]\nfoo = "1"\n'))
+  write('crates/geppui/components/Cargo.toml', crate('geppui', 'gpui.workspace = true\ngeppio-core.workspace = true', '\n[patch.crates-io]\nfoo = "1"\n'))
   write('Cargo.toml', `patch.crates-io.serde = { path = "x" }\n[workspace]#comment\n\n[workspace.dependencies]\ngpui = { git = "${GPUI_SOURCE.git}", branch = "main" }\nserde_json = "1"\n"quoted" = "=1.0.0"\nrenamed = { package = "evil", version = "=1.0.0" }\ndecoy = { version = "1", note = "workspace = true" }\nlocal = { path = "../../outside" }\n`)
+  // The Board reaches nothing: neither GPUI, nor GeppIO crates, nor any other dependency.
+  write('crates/geppui/board/Cargo.toml', crate('geppui-board', 'gpui.workspace = true\nserde_json.workspace = true\ngeppio-core.workspace = true'))
+  write('crates/geppui/extra/Cargo.toml', crate('geppui-extra', ''))
   write('crates/geppio/Cargo.toml', crate('geppio', 'rand = "=0.9.0"'))
   write('crates/geppio/src/main.rs', 'fn main() { unsafe { std::hint::unreachable_unchecked() } }\n')
-  write('examples/geppui-consumer/Cargo.toml', `[package]\nname = "geppui-consumer"\n\n[dependencies]\ngeppui = { path = "../../crates/geppui" }\n`)
+  write('examples/geppui-consumer/Cargo.toml', `[package]\nname = "geppui-consumer"\n\n[dependencies]\ngeppui = { path = "../../crates/geppui/components" }\n`)
   write('.cargo/config.toml', '[patch.crates-io]\n')
   write('Cargo.lock', lock + '\n[[package]]\nname = "x"\nsource = "git+https://example.com/x?rev=1#1"\n')
   const failures = checkNative(root).join('\n')
@@ -77,6 +82,13 @@ test('native crate directions, sources, pins, lockfiles and unsafe placement fai
     /Disallowed native dependency: geppio-core -> geppui/,
     /Native manifest table \[dependencies\.gpui\] is not allowed/,
     /geppui depends on GeppIO crate geppio-core/,
+    /Disallowed native dependency: geppui-board -> gpui/,
+    /Disallowed native dependency: geppui-board -> serde_json/,
+    /Disallowed native dependency: geppui-board -> geppio-core/,
+    /geppui-board must not depend on gpui/,
+    /geppui-board must not depend on serde_json/,
+    /geppui-board must not depend on geppio-core/,
+    /Unknown native crate: geppui-extra \(native\/crates\/geppui\/extra\/Cargo\.toml\)/,
     /Native manifest table \[patch\.crates-io\] is not allowed/,
     /Native manifest keys before the first table: native\/Cargo\.toml/,
     // `[workspace]#comment` is recognized, so the entries after it are still checked:

@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "geppio"
-version = "0.1.0-alpha.109"
+version = "0.1.0-alpha.110"
 dependencies = [
  "geppio-core",
  "geppui",
@@ -1428,14 +1428,22 @@ dependencies = [
 
 [[package]]
 name = "geppio-core"
-version = "0.1.0-alpha.109"
+version = "0.1.0-alpha.110"
+dependencies = [
+ "geppui-board",
+]
 
 [[package]]
 name = "geppui"
-version = "0.1.0-alpha.109"
+version = "0.1.0-alpha.110"
 dependencies = [
+ "geppui-board",
  "gpui",
 ]
+
+[[package]]
+name = "geppui-board"
+version = "0.1.0-alpha.110"
 
 [[package]]
 name = "getrandom"

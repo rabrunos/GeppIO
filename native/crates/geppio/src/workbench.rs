@@ -82,7 +82,7 @@ pub struct Workbench {
     splitter_hover: [Transition; 2],
     splitter_hovered: [bool; 2],
     /// Focus of the Sidebar and Bottom splitters (keyboard resizing).
-    splitter_focus: [FocusHandle; 2],
+    pub(crate) splitter_focus: [FocusHandle; 2],
     /// Focus inside the floating Sidebar keeps the peek open.
     pub(crate) peek_focus: FocusHandle,
     /// The Sidebar scroller ("Barra lateral", `tabIndex=0`) and the Main port while it
@@ -1706,8 +1706,23 @@ impl Render for Workbench {
         if animating && !geppui::appearance(cx).clock.frozen() {
             window.request_animation_frame();
         }
-        if let Some(trace) = self.automation.trace.as_mut() {
-            trace.frame(now, &frame, animating);
+        if self.automation.trace.is_some() {
+            let reduced = geppui::appearance(cx).reduced_motion;
+            let mut motion = Vec::new();
+            if let Some(g) = self
+                .edit
+                .gesture
+                .as_ref()
+                .filter(|g| g.lifted && !matches!(g.kind, crate::edit::GestureKind::Resize(_)))
+            {
+                motion.push(("picture", g.picture(now, reduced)));
+            }
+            if let Some(f) = self.edit.flight.as_ref() {
+                motion.push(("flight", f.tween.at(now)));
+            }
+            if let Some(trace) = self.automation.trace.as_mut() {
+                trace.frame(now, &frame, animating, &motion);
+            }
         }
         let (w, h) = self.viewport;
         let tracks = Tracks {

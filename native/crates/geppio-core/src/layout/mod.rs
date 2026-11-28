@@ -1,8 +1,12 @@
-//! Continuous CSS-pixel layout engine, ported from `src/geppio-runtime/src/layout/`:
-//! constraints, clearance, candidate rectangles, bounded reflow and alignment. Every
-//! operation repeats the reference's f64 arithmetic in the same order.
+//! GeppIO's continuous CSS-pixel widget layout, ported from `src/geppio-runtime/src/layout/`:
+//! constraints, clearance, candidate rectangles, bounded reflow and alignment. The
+//! calculation itself is the region-free GeppUI Board ([`geppui_board`]); this module adds
+//! the three regions and solves each one as a board area (Main free, Sidebar a vertical
+//! stack, Bottom a horizontal stack). Every operation repeats the reference's f64
+//! arithmetic in the same order.
 #![warn(missing_docs)]
 pub mod alignment;
+mod area;
 pub mod geometry;
 pub mod reflow;
 pub mod types;
@@ -19,39 +23,23 @@ pub use geometry::{
 pub use reflow::{BlockReason, Budget, ReflowResult, Status, reflow};
 pub use types::*;
 
-/// Shared policy constants (`policy.ts`).
+/// Shared policy constants (`policy.ts`): the board's limits plus GeppIO's own.
 pub mod policy {
-    use super::types::{Region, Size, Surface};
+    use super::area;
+    use super::types::{Size, Surface};
+
+    pub use geppui_board::policy::{GAP, MAX_COORDINATE, MAX_LOCAL_TRAVEL, MAX_WIDGETS};
 
     /// Sidebar inner inset.
     pub const INSET: f64 = 15.0;
-    /// Clearance between widgets on a separating axis.
-    pub const GAP: f64 = 10.0;
-    /// Maximum local travel of a displaced widget during broad search.
-    pub const MAX_LOCAL_TRAVEL: f64 = 1024.0;
-    /// Coordinate and world cap.
-    pub const MAX_COORDINATE: f64 = 100_000.0;
     /// Individual dimension cap.
     pub const MAX_SIZE: f64 = 4096.0;
-    /// Engine widget cap per document and region.
-    pub const MAX_WIDGETS: usize = 16;
     /// Input byte cap (64 KiB).
     pub const MAX_BYTES: usize = 64 * 1024;
 
     /// The usable limit of a surface: expanded Main is horizontally unbounded and the
     /// Sidebar is vertically unbounded (`surfaceLimit`).
     pub fn surface_limit(s: &Surface) -> Size {
-        Size {
-            width: if s.expanded && s.region == Region::Main {
-                MAX_COORDINATE
-            } else {
-                s.width
-            },
-            height: if s.region == Region::Sidebar {
-                MAX_COORDINATE
-            } else {
-                s.height
-            },
-        }
+        geppui_board::policy::surface_limit(&area::surface(s))
     }
 }

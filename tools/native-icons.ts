@@ -49,7 +49,7 @@ export function svgFromComponent(source: string): string {
 export function generate(root: string, check: boolean): string[] {
   const require = createRequire(resolve(root, 'package.json'))
   const base = dirname(require.resolve('@heroicons/react/24/outline/index.js'))
-  const out = join(root, 'native', 'crates', 'geppui', 'assets', 'icons')
+  const out = join(root, 'native', 'crates', 'geppui', 'components', 'assets', 'icons')
   const problems: string[] = []
   for (const component of usedIcons(root)) {
     const target = join(out, kebab(component) + '.svg')

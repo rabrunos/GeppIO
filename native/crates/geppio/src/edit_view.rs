@@ -2845,6 +2845,8 @@ impl Workbench {
             ("save-layout", &self.save_focus),
             ("sidebar-scroll", &self.sidebar_scroll_focus),
             ("main-port", &self.main_port_focus),
+            ("splitter:sidebar", &self.splitter_focus[0]),
+            ("splitter:bottom", &self.splitter_focus[1]),
             ("root", &self.focus),
         ];
         if let Some((name, _)) = triggers.iter().find(|(_, h)| h.is_focused(window)) {
@@ -3004,6 +3006,7 @@ impl Workbench {
                 .is_some(),
         ]);
         state["demo"] = serde_json::json!(self.session.demo_fixtures());
+        state["theme"] = serde_json::json!(format!("{:?}", geppui::theme(cx).name));
         state["catalogTypes"] =
             serde_json::json!(self.tiles().iter().map(|t| t.id).collect::<Vec<_>>());
         if let Some(trace) = self.automation.trace.as_mut() {

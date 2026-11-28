@@ -1,7 +1,6 @@
 //! ECMAScript numeric and string semantics used by the ported algorithms. `f64::max` and
 //! `f64::min` ignore NaN and do not order signed zeros, so `Math.max`/`Math.min` are
 //! replicated exactly; string comparisons follow UTF-16 code units or ICU root collation.
-#![warn(missing_docs)]
 use std::cmp::Ordering;
 
 /// `Math.max(a, b)`.
@@ -92,10 +91,11 @@ fn weights(c: char) -> (u32, u32) {
     }
 }
 
-/// `a.localeCompare(b)` for GeppIO identifiers (`[A-Za-z0-9:._-]`): ICU root collation,
-/// where punctuation precedes digits and letters, letters compare case-insensitively first
-/// and lowercase precedes uppercase as a tertiary difference. Characters outside that
-/// alphabet fall back to code point order (documented divergence; identifiers never use them).
+/// `a.localeCompare(b)` for identifiers in the `[A-Za-z0-9:._-]` alphabet: ICU root
+/// collation, where punctuation precedes digits and letters, letters compare
+/// case-insensitively first and lowercase precedes uppercase as a tertiary difference.
+/// Characters outside that alphabet fall back to code point order (documented divergence;
+/// identifiers never use them).
 pub fn locale_compare(a: &str, b: &str) -> Ordering {
     let primary = a
         .chars()
