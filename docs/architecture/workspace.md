@@ -82,6 +82,32 @@ failures are reported rather than claiming cross-window consistency. Native wind
 separate work. Windows x64 is the tested application platform; Linux and unusual/remote storage
 are not certified. Existing document replacement ACL/ADS/metadata limits still apply.
 
+## Native host (GPUI)
+
+The native host remembers the project root only (no documents yet, so `files` stays empty).
+`workspace-session.v1.json` lives in the native profile beside `workbench.json`, never in
+Electron's `%APPDATA%\geppio`. `geppio-core` (`workspace.rs`) holds the schema, the strict
+validator, the serializer and the popover status; `tools/native-fixtures.ts` replays the
+reference `parseWorkspaceRecord` (`fixtures/workspace.json`). The validator accepts the full
+reference schema, but refuses a non-drive project path as damaged metadata (the reference
+refuses it later, at restoration). `native/crates/geppio/src/workspace_fs.rs` keeps the
+reference's read and write sequence. The write witness is the identity key plus the bytes
+already held, so no digest is needed. A hard-linked or linked session file is refused.
+
+Startup reads the status only. Opening a folder and "Fechar pasta"/"Fechar projeto"
+remember the root; the closed notice appears in the popover status line, as in the
+reference. The window close saves first through the `close_requested` seam, off the UI
+thread, then closes without a dialog. Restoration checks the identity chain before the
+consent and again after it. The consent is a native `TaskDialogIndirect` in `platform.rs`.
+It uses the reference's title, text and buttons, with "Cancelar" as the default and Escape
+answer. It runs on its own thread, owned by the window that was active when the action
+started; GPUI exposes no window handle without a new dependency. Without an active window
+the dialog shows unowned. Format controls in the shown name and path (bidirectional marks,
+embeddings, overrides and isolates included) display as U+FFFD; stored data is unchanged.
+The staging file is written through an unshared handle. A window close waits at most five
+seconds for an operation or the save, then closes without updating the memory. Every IO
+operation runs on a background thread while the Explorer holds no other operation.
+
 ## Issue #37 journeys and deferred scope
 
 | Journey | Bounded behavior delivered here |

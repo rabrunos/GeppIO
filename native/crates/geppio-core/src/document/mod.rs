@@ -1,0 +1,43 @@
+//! Text documents of GeppIO Code: the pure parts of the Electron reference's document
+//! pipeline, held to it by the differential tests (`tests/fixtures/documents.json`).
+//!
+//! - [`codec`]: disk bytes ↔ text (strict UTF-8, preserved byte-order mark, the 1 MiB cap,
+//!   binary refusal) and the Portuguese refusal messages
+//!   (`src/geppio/src/main/documents.ts`).
+//! - [`eol`]: the LF editor model and each version's exact disk endings
+//!   (`documents.ts` `editorText`, `files-editor/model-eols.ts`) and the status bar's EOL label.
+//! - [`edits`]: LF-model edits applied to the exact draft so untouched EOL tokens survive
+//!   (`documents.ts` `applyEditorText`, `document-edits.ts` `applyDocumentChanges`).
+//! - [`draft`]: the editor-to-draft bridge of the reference presentation
+//!   (`files-editor/monaco.ts`): candidates for edits, undo and redo, and the endings ledger.
+//! - [`history`]: the accepted-history budget (`document-history.ts`) and its messages.
+//! - [`language`]: language by extension and the status bar's list (`shared/document-status.ts`).
+//! - [`status`]: Ln/Col and the status bar's labels (`document-status.ts`, `StatusBar.tsx`).
+//! - [`session`]: open-document and draft limits, untitled names and tab labels
+//!   (`main/documents.ts`, `files-editor/session.ts`).
+//!
+//! Offsets are UTF-8 byte offsets into the LF-normalized model unless a name says UTF-16;
+//! the reference counts UTF-16 units and the tests convert at their boundary.
+pub mod codec;
+pub mod draft;
+pub mod edits;
+pub mod eol;
+pub mod history;
+pub mod language;
+pub mod session;
+pub mod status;
+
+pub use codec::{Decoded, DocumentError, decode, encode};
+pub use draft::EndingsLedger;
+pub use edits::{InvalidChange, TextChange, apply_document_changes, apply_editor_text};
+pub use eol::{EolKind, apply_model_endings, document_eol, editor_text, model_endings};
+pub use history::DocumentHistoryBudget;
+pub use language::{DOCUMENT_LANGUAGES, DocumentLanguage, document_language};
+pub use status::{CursorPosition, document_cursor};
+
+/// Largest document, in bytes on disk including a byte-order mark (`DOCUMENT_LIMIT`).
+pub const DOCUMENT_LIMIT: usize = 1024 * 1024;
+/// Open documents per window (`DOCUMENT_SESSION_LIMITS.count`).
+pub const SESSION_COUNT: usize = 8;
+/// Bytes of all open documents together (`DOCUMENT_SESSION_LIMITS.bytes`).
+pub const SESSION_BYTES: usize = 8 * DOCUMENT_LIMIT;

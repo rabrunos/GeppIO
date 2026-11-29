@@ -8,9 +8,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::limits::{self, DEPTH, ExplorerError, NODES};
+use super::limits::{self, DEPTH, ENTRIES, ExplorerError, NODES, PATH};
 use super::listing::{Admit, Stat, StatKind, admit, classify};
-use super::names::{RawName, safe_name};
+use super::names::{RawName, safe_name, utf16_len, valid_basename};
+use super::write::Mutation;
 use super::{ExplorerNode, NodeId, NodeKind, paths, sort};
 
 /// The operating-system calls of the reference (`lstat` with `bigint`, `realpath`,
@@ -344,6 +345,220 @@ impl DirectoryStore {
             self.nodes.entry(candidate.display.id).or_insert(candidate);
         }
         Ok(children)
+    }
+}
+
+/// Why a write intent was refused before any write: an Explorer refusal, or a listed entry
+/// that already has the name in any case (`ExplorerDestinationExists`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteRefusal {
+    Explorer(ExplorerError),
+    Exists,
+}
+
+impl From<ExplorerError> for WriteRefusal {
+    fn from(error: ExplorerError) -> Self {
+        WriteRefusal::Explorer(error)
+    }
+}
+
+/// One bounded write intent resolved from held nodes (`mutationTarget`): the folder that
+/// receives the new name, the destination path and, for a rename, the file's evidence. The
+/// host calls [`DirectoryStore::authorize`] before and right before the write and
+/// [`DirectoryStore::verify_parent`] after it; the identities recorded here are compared
+/// each time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MutationTarget {
+    pub operation: Mutation,
+    pub root: NodeId,
+    /// The node the request named: the folder for creation, the file for a rename.
+    pub node: NodeId,
+    pub name: String,
+    /// The folder that receives the name.
+    pub parent_id: NodeId,
+    pub parent: String,
+    pub parent_chain: String,
+    parent_depth: usize,
+    /// `join(parent, name)`.
+    pub destination: String,
+    /// The renamed file's path and frozen identity chain.
+    pub source: Option<Evidence>,
+}
+
+impl DirectoryStore {
+    /// Resolves a write intent (`mutationTarget`): the node must be held by the current root;
+    /// `name` and every component of the node's path must be allowed basenames; creation
+    /// starts from a folder, a rename from a file whose parent folder is held with the chain
+    /// the file extends; that folder must be above [`DEPTH`] (a missing parent is reported as
+    /// the limit, as the reference does); the destination stays a direct child of it.
+    pub fn mutation_target(
+        &self,
+        root: NodeId,
+        id: NodeId,
+        operation: Mutation,
+        name: &str,
+    ) -> Result<MutationTarget, ExplorerError> {
+        let held = self.nodes.get(&id);
+        let (Some(held), true) = (held, self.root == Some(root)) else {
+            return Err(ExplorerError::Stale);
+        };
+        let components = held.path[paths::volume(&held.path).len()..]
+            .split(paths::SEPARATOR)
+            .filter(|part| !part.is_empty());
+        if !valid_basename(name) || !components.into_iter().all(valid_basename) {
+            return Err(ExplorerError::Unsupported);
+        }
+        if held.kind != operation.source_kind() {
+            return Err(ExplorerError::Unsupported);
+        }
+        let parent = if operation.renames() {
+            let folder = paths::parent(&held.path);
+            self.nodes.values().find(|node| {
+                Some(node.path.as_str()) == folder
+                    && node.kind == NodeKind::Directory
+                    && held.chain.ends_with(&format!("/{}", node.chain))
+            })
+        } else {
+            Some(held)
+        };
+        let parent = parent
+            .filter(|parent| parent.depth < DEPTH)
+            .ok_or(ExplorerError::Limit)?;
+        let destination = paths::join(&parent.path, name);
+        if utf16_len(&destination) > PATH || paths::parent(&destination) != Some(&parent.path) {
+            return Err(ExplorerError::Unsupported);
+        }
+        Ok(MutationTarget {
+            operation,
+            root,
+            node: id,
+            name: name.to_owned(),
+            parent_id: parent.display.id,
+            parent: parent.path.clone(),
+            parent_chain: parent.chain.clone(),
+            parent_depth: parent.depth,
+            destination,
+            source: operation.renames().then(|| Evidence {
+                path: held.path.clone(),
+                chain: held.chain.clone(),
+            }),
+        })
+    }
+
+    /// Whether `id` is still held as the node recorded in `target` (same path, chain and
+    /// kind): the reference compares the node object itself.
+    fn holds(&self, id: NodeId, path: &str, chain: &str, kind: NodeKind) -> bool {
+        self.nodes
+            .get(&id)
+            .is_some_and(|node| node.path == path && node.chain == chain && node.kind == kind)
+    }
+
+    /// `verifyParent`: the receiving folder is still the held, revalidated node.
+    pub fn verify_parent(
+        &self,
+        target: &MutationTarget,
+        fs: &mut impl ExplorerFs,
+    ) -> Result<(), ExplorerError> {
+        self.target(target.root, target.parent_id, fs)?;
+        if self.holds(
+            target.parent_id,
+            &target.parent,
+            &target.parent_chain,
+            NodeKind::Directory,
+        ) {
+            Ok(())
+        } else {
+            Err(ExplorerError::Stale)
+        }
+    }
+
+    /// `authorize`: the folder is verified and listed again; no listed entry may already
+    /// have the name in any case; a creation must leave room for one more entry and node;
+    /// the proposed listing (without the renamed file, with the new name) must fit the byte
+    /// budget; a renamed file must still be the held one; then the folder is verified again.
+    pub fn authorize(
+        &mut self,
+        target: &MutationTarget,
+        fs: &mut impl ExplorerFs,
+    ) -> Result<(), WriteRefusal> {
+        self.verify_parent(target, fs)?;
+        let children = self.list(target.root, target.parent_id, fs)?;
+        let folded = target.name.to_lowercase();
+        if children
+            .iter()
+            .any(|entry| entry.name.to_lowercase() == folded)
+        {
+            return Err(WriteRefusal::Exists);
+        }
+        let rename = target.operation.renames();
+        if !rename && (children.len() >= ENTRIES || self.nodes.len() >= NODES) {
+            return Err(ExplorerError::Limit.into());
+        }
+        let kind = if target.operation == Mutation::CreateDirectory {
+            NodeKind::Directory
+        } else {
+            NodeKind::File
+        };
+        let proposed = children
+            .iter()
+            .filter(|child| !rename || child.id != target.node)
+            .map(|child| (child.name.as_str(), child.kind))
+            .chain([(target.name.as_str(), kind)]);
+        limits::within_bytes(proposed)?;
+        if let Some(source) = &target.source {
+            self.target(target.root, target.node, fs)?;
+            if !self.holds(target.node, &source.path, &source.chain, NodeKind::File) {
+                return Err(ExplorerError::Stale.into());
+            }
+        }
+        self.verify_parent(target, fs)?;
+        Ok(())
+    }
+
+    /// `registerFile`: after a confirmed creation, the new file joins the grant with the
+    /// chain witnessed at creation, unless the folder changed, the chain does not extend the
+    /// folder's, or the node budget is full. A node already held at the destination is
+    /// reused only when it is that same file.
+    pub fn register_file(&mut self, target: &MutationTarget, chain: &str) -> Option<NodeId> {
+        if target.operation != Mutation::CreateFile
+            || !self.holds(
+                target.parent_id,
+                &target.parent,
+                &target.parent_chain,
+                NodeKind::Directory,
+            )
+            || !chain.ends_with(&format!("/{}", target.parent_chain))
+        {
+            return None;
+        }
+        if let Some(known) = self
+            .nodes
+            .values()
+            .find(|node| node.path == target.destination)
+        {
+            return (known.chain == chain && known.kind == NodeKind::File)
+                .then_some(known.display.id);
+        }
+        if self.nodes.len() >= NODES {
+            return None;
+        }
+        let id = self.issue();
+        let display = ExplorerNode {
+            id,
+            name: target.name.clone(),
+            kind: NodeKind::File,
+        };
+        self.nodes.insert(
+            id,
+            Node {
+                path: target.destination.clone(),
+                chain: chain.to_owned(),
+                kind: NodeKind::File,
+                display,
+                depth: target.parent_depth + 1,
+            },
+        );
+        Some(id)
     }
 }
 

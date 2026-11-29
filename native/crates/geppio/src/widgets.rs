@@ -130,6 +130,8 @@ pub struct FrameLook {
     pub free_bar: bool,
     /// The content scrolls itself (`.widget-content:has(> .file-explorer) { overflow: hidden }`).
     pub fill: bool,
+    /// The header holds the surface actions (`padding-right: 42px` for the maximize button).
+    pub surface_actions: bool,
 }
 
 /// The frame of a widget: 1px border, 12px radius, surface background, heading and a
@@ -203,7 +205,13 @@ pub fn frame(
                     .items_center()
                     .min_h(m.px(heading_h))
                     .pl(m.px(11.0))
-                    .pr(m.px(if look.free_bar { 105.0 } else { 11.0 }))
+                    .pr(m.px(if look.free_bar {
+                        105.0
+                    } else if look.surface_actions {
+                        42.0
+                    } else {
+                        11.0
+                    }))
                     .py(m.px(pad_y))
                     .text_size(m.px(title_size))
                     .line_height(m.px(title_line))

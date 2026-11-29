@@ -115,6 +115,7 @@ impl Workbench {
             || library.replace.is_some()
             || library.mapping.is_some()
             || library.import.is_some()
+            || self.explorer.form.is_some()
     }
 
     /// `selectExperience`: a refused change explains itself in the toast; a change closes the
@@ -132,6 +133,7 @@ impl Workbench {
             ExperienceTransition::Unchanged => true,
             ExperienceTransition::Changed(next) => {
                 self.apps.experience = next;
+                self.maximize_clear();
                 // The rail's bar menus belong to the Workbench rail.
                 self.bars.library = false;
                 self.bars.library_menu = None;
@@ -214,12 +216,21 @@ impl Workbench {
 
     /// "Projeto / arquivo avulso" (`WorkspaceControls`): named "Projeto local", it opens the
     /// "Projeto local e recuperação" popover. It stays enabled in Edit; its actions do not.
+    /// The label names the open project, else the remembered one ("Retomar · …"); the
+    /// remembered name is also its tooltip (`title`).
     pub(crate) fn workspace_control(&self, m: Metrics, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.menu == Some(Menu::Workspace);
-        let label = self.explorer.root_name().map_or_else(
-            || SharedString::from("Projeto / arquivo avulso"),
-            |name| SharedString::from(format!("Projeto · {name}")),
-        );
+        let recovery = self
+            .explorer
+            .workspace
+            .as_ref()
+            .and_then(|status| status.recovery.as_ref())
+            .map(|recovery| recovery.name.clone());
+        let label = match (self.explorer.root_name(), recovery.as_deref()) {
+            (Some(name), _) => SharedString::from(format!("Projeto · {name}")),
+            (None, Some(name)) => SharedString::from(format!("Retomar · {name}")),
+            (None, None) => SharedString::from("Projeto / arquivo avulso"),
+        };
         // `.workspace-controls { max-width: 230px; min-width: 0 }`.
         div()
             .relative()
@@ -231,6 +242,7 @@ impl Workbench {
             .child(
                 button("project-local")
                     .label(label)
+                    .when_some(recovery, |b, name| b.tooltip(name))
                     .accessible_name("Projeto local")
                     .expanded(open)
                     .max_width(230.0)
@@ -248,8 +260,9 @@ impl Workbench {
     }
 
     /// The "Projeto local e recuperação" popover: the open folder (or none), open or switch,
-    /// close, the loose file (not available yet), the notes and the remembered state. Its
-    /// actions are disabled in Edit and while the Explorer works.
+    /// close, the loose file (not available yet), the notes, the "Lembrar" preference, the
+    /// remembered project and its restoration, "Esquecer recuperação local" and the status
+    /// line. Its actions are disabled in Edit and while the Explorer works.
     pub(crate) fn workspace_popover(
         &self,
         m: Metrics,
@@ -259,7 +272,26 @@ impl Workbench {
         let locked = self.explorer_disabled();
         let root = self.explorer.root_name().map(str::to_owned);
         let open = root.is_some();
-        let status = self.explorer.session.error().map(str::to_owned);
+        let workspace = self.explorer.workspace.clone();
+        // `state.error ?? workspace.error ?? workspace.notice`.
+        let status = self
+            .explorer
+            .session
+            .error()
+            .map(str::to_owned)
+            .or_else(|| {
+                workspace
+                    .as_ref()
+                    .and_then(|w| w.error.map(str::to_owned).or_else(|| w.notice.clone()))
+            });
+        let remember = workspace.as_ref().is_none_or(|w| w.remember);
+        let recovery = workspace
+            .as_ref()
+            .and_then(|w| w.recovery.clone())
+            .filter(|_| !open);
+        let forgettable = workspace
+            .as_ref()
+            .is_some_and(|w| w.recovery.is_some() || w.error.is_some() || !w.remember);
         let view = cx.entity().downgrade();
         let close = move |window: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |this, cx| this.set_menu(None, None, Some(window), cx));
@@ -330,16 +362,57 @@ impl Workbench {
                             .items_center()
                             .gap(m.px(8.0))
                             .child(
-                                checkbox("workspace-remember", true)
+                                checkbox("workspace-remember", remember)
                                     .label("Lembrar projeto e abas salvas")
-                                    .disabled(true),
+                                    .disabled(locked || workspace.is_none())
+                                    .on_toggle(cx.listener(move |this, _, _, cx| {
+                                        this.workspace_configure(!remember, cx)
+                                    })),
                             )
                             .child("Lembrar projeto e abas salvas"),
                     )
                     .child(note(
                         "A lembrança do projeto guarda a pasta, os nomes e a visualização. Consulte as cópias locais de rascunhos no editor.",
                     ))
-                    // `<p role="status">`: the Explorer's message (the session error).
+                    // `.workspace-recovery`: the remembered project while none is open.
+                    .when_some(recovery, |el, recovery| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(m.px(8.0))
+                                .pt(m.px(8.0))
+                                .border_t(m.border(1.0))
+                                .border_color(geppui::theme(cx).border)
+                                .child(format!(
+                                    "Último projeto: {} · {} aba(s)",
+                                    recovery.name, recovery.tabs
+                                ))
+                                .when(recovery.unsaved > 0, |el| {
+                                    el.child(note(
+                                        "Havia rascunhos não salvos. Consulte as cópias no editor. Restaurar o projeto abre os arquivos do disco.",
+                                    ))
+                                })
+                                .child(
+                                    button("workspace-restore")
+                                        .label("Restaurar projeto anterior")
+                                        .disabled(locked)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.workspace_restore(cx)),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(forgettable, |el| {
+                        el.child(
+                            button("workspace-forget")
+                                .label("Esquecer recuperação local")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, _, cx| this.workspace_forget(cx))),
+                        )
+                    })
+                    // `<p role="status">`: the Explorer's message, else the remembered
+                    // project's error or notice.
                     .when_some(status, |el, status| {
                         el.child(
                             div()

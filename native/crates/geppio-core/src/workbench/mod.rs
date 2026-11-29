@@ -7,6 +7,7 @@ pub mod commands;
 pub mod compositions;
 pub mod groups;
 pub mod history;
+pub mod maximize;
 pub mod model;
 pub mod notifications;
 pub mod portable;

@@ -7,8 +7,11 @@
 //! - [`freeform`]: region policy, viewport projection, the freeform codec and transfers.
 //! - [`workbench`]: the widget registry, the `geppio:workbench:v1` envelope, edit commands,
 //!   history and the [`workbench::EditSession`] transaction the app drives.
-//! - [`explorer`]: the read-only Explorer: name and path rules, ordering, listing budgets,
-//!   the navigation grant behind an injected filesystem, the shared session and the tree.
+//! - [`explorer`]: the Explorer: name and path rules, ordering, listing budgets, the
+//!   navigation grant behind an injected filesystem, write targets, the shared session and
+//!   the tree.
+//! - [`workspace`]: the remembered project file (`workspace-session.v1.json`): schema,
+//!   validation, serialization and the status the project popover shows.
 //!
 //! The layout, freeform, workbench and explorer modules are ports of the Electron reference
 //! (`src/geppio-runtime/src/layout`, `src/geppio/src/shared/{freeform,workbench}`, the
@@ -18,6 +21,8 @@
 
 /// The App Host: official Apps, the experience transition and GeppIO Code's presentation.
 pub mod apps;
+/// Text documents: codec, line endings, draft edits, history budget, languages and status.
+pub mod document;
 pub mod explorer;
 pub mod freeform;
 pub mod geometry;
@@ -25,6 +30,7 @@ pub mod json;
 pub mod layout;
 pub mod shell;
 pub mod workbench;
+pub mod workspace;
 
 pub use geometry::Rect;
 /// ECMAScript numeric and string semantics of the ported algorithms (from the GeppUI Board).

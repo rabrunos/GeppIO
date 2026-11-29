@@ -2639,7 +2639,9 @@ mod explorer {
     use geppio_core::explorer::session::{self, ExplorerBridge, ExplorerSession};
     use geppio_core::explorer::store::{self, DirectoryStore, Expect, ExplorerFs};
     use geppio_core::explorer::tree::{self, Key, KeyEffect};
-    use geppio_core::explorer::{ExplorerNode, NodeId, NodeKind, paths, sort};
+    use geppio_core::explorer::{
+        ExplorerNode, Mutation, NodeId, NodeKind, WriteRefusal, paths, sort,
+    };
     use geppio_core::json::{self, Json};
 
     use super::{array, fixture, get, num, text};
@@ -3200,6 +3202,83 @@ mod explorer {
                     "release" => {
                         outcome(&context, store.release(id(get(step, "root"))), expected);
                     }
+                    "target" | "create" => {
+                        let operation = if op == "target" {
+                            Mutation::parse(text(step, "operation")).expect("operation")
+                        } else {
+                            Mutation::CreateFile
+                        };
+                        let resolved = store
+                            .mutation_target(
+                                id(get(step, "root")),
+                                id(get(step, "node")),
+                                operation,
+                                text(step, "name"),
+                            )
+                            .map_err(WriteRefusal::Explorer)
+                            .and_then(|target| store.authorize(&target, &mut fs).map(|()| target));
+                        let target = match (resolved, flag(expected, "ok")) {
+                            (Ok(target), true) => target,
+                            (Err(refusal), false) => {
+                                let code = match refusal {
+                                    WriteRefusal::Exists => "exists",
+                                    WriteRefusal::Explorer(error) => error.code(),
+                                };
+                                assert_eq!(code, text(expected, "code"), "{context}: refusal");
+                                assert_eq!(
+                                    store.retained(),
+                                    num(step, "nodes") as usize,
+                                    "{context}: retained"
+                                );
+                                continue;
+                            }
+                            (Ok(_), false) => {
+                                panic!("{context}: accepted, expected {}", expected.stringify())
+                            }
+                            (Err(refusal), true) => panic!("{context}: refused ({refusal:?})"),
+                        };
+                        if op == "target" {
+                            assert_eq!(target.parent, text(expected, "parent"), "{context}");
+                            assert_eq!(
+                                target.parent_chain,
+                                text(expected, "parentChain"),
+                                "{context}"
+                            );
+                            assert_eq!(
+                                target.destination,
+                                text(expected, "destination"),
+                                "{context}"
+                            );
+                            let source = get(expected, "source");
+                            assert_eq!(
+                                target.source.as_ref().map(|s| s.path.as_str()),
+                                source.as_str(),
+                                "{context}: source"
+                            );
+                            assert_eq!(
+                                target.source.as_ref().map(|s| s.chain.as_str()),
+                                get(expected, "sourceChain").as_str(),
+                                "{context}: source chain"
+                            );
+                        } else {
+                            // The created file appears between authorize and registerFile.
+                            fs.apply(
+                                &json::parse(&format!(
+                                    r#"{{"op":"file","path":{}}}"#,
+                                    json::quote(&target.destination)
+                                ))
+                                .unwrap(),
+                            );
+                            let stat = fs.lstat(&target.destination).expect("created file");
+                            let chain = format!("{}/{}", stat.identity, target.parent_chain);
+                            let created = store.register_file(&target, &chain);
+                            assert_eq!(
+                                created,
+                                optional_id(get(expected, "created")),
+                                "{context}: created"
+                            );
+                        }
+                    }
                     other => panic!("unknown store step {other}"),
                 }
                 assert_eq!(
@@ -3415,5 +3494,510 @@ mod explorer {
                 same_session(&context, &session, &bridge, get(step, "state"));
             }
         }
+    }
+}
+
+/// Remembered project (native D1a-2): `fixtures/workspace.json` holds the bytes the
+/// reference's `parseWorkspaceRecord` read (after `TextDecoder` and `JSON.parse`), its
+/// verdict and, for an accepted record, the record serialized in the reference's field order
+/// and the name the popover shows.
+mod workspace {
+    use geppio_core::json::Json;
+    use geppio_core::workspace::{self, METADATA_ERROR};
+
+    use super::{array, fixture, flag, get, num, text};
+
+    #[test]
+    fn session_records_match_the_reference() {
+        let f = fixture("workspace.json");
+        assert_eq!(num(&f, "limit") as usize, workspace::LIMIT);
+        assert_eq!(text(&f, "metadataError"), METADATA_ERROR);
+        for (index, case) in array(&f, "cases").iter().enumerate() {
+            let bytes: Vec<u8> = match case.get("bytes") {
+                Some(Json::Array(items)) => items
+                    .iter()
+                    .map(|b| b.as_f64().expect("byte") as u8)
+                    .collect(),
+                _ => text(case, "text").as_bytes().to_vec(),
+            };
+            let context = format!("case {index}: {}", String::from_utf8_lossy(&bytes));
+            let expected = get(case, "expected");
+            let parsed = workspace::parse(&bytes);
+            if !flag(expected, "ok") {
+                assert!(parsed.is_err(), "{context}: accepted");
+                continue;
+            }
+            // Deliberate: a project path that is not a drive path (`\server\share\x`) is
+            // refused as damaged metadata. The reference accepts it here and refuses it at
+            // restoration; the native host only ever writes drive paths.
+            if text(expected, "json").contains(r#""path":"\\\\"#) {
+                assert!(parsed.is_err(), "{context}: a non-drive project path");
+                continue;
+            }
+            let record = parsed.unwrap_or_else(|_| panic!("{context}: refused"));
+            assert_eq!(record.serialize(), text(expected, "json"), "{context}");
+            assert_eq!(
+                record.files.len(),
+                num(expected, "tabs") as usize,
+                "{context}"
+            );
+            assert_eq!(
+                record.unsaved(),
+                num(expected, "unsaved") as usize,
+                "{context}"
+            );
+            assert_eq!(
+                record
+                    .project
+                    .as_ref()
+                    .map(|p| workspace::recovery_name(&p.path)),
+                get(expected, "name").as_str().map(str::to_owned),
+                "{context}: name"
+            );
+        }
+    }
+}
+
+/// Documents: the codec, line endings, draft edits, history budget and status labels against
+/// `documents.json`. Fixture offsets are UTF-16 units of the LF model and convert to the
+/// port's UTF-8 offsets here; large texts compare by UTF-16 length, UTF-8 size and digest.
+mod documents {
+    use geppio_core::document::{
+        self, DOCUMENT_LANGUAGES, DocumentError, EndingsLedger, TextChange, codec,
+        draft::ModelStep,
+        edits::{apply_document_changes, apply_editor_text},
+        eol, history, session, status,
+    };
+    use geppio_core::json::Json;
+
+    use super::{array, fixture, flag, fnv1a, get, num, text};
+
+    fn spec_text(v: &Json) -> String {
+        match v {
+            Json::String(s) => s.clone(),
+            _ => format!(
+                "{}{}{}",
+                v.get("prefix").and_then(Json::as_str).unwrap_or(""),
+                text(v, "repeat").repeat(num(v, "count") as usize),
+                v.get("suffix").and_then(Json::as_str).unwrap_or("")
+            ),
+        }
+    }
+    fn byte_list(v: Option<&Json>) -> Vec<u8> {
+        v.and_then(Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|b| b.as_f64().expect("byte") as u8)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn spec_bytes(v: &Json) -> Vec<u8> {
+        if let Some(t) = v.get("text") {
+            return t.as_str().expect("text").as_bytes().to_vec();
+        }
+        if v.get("bytes").is_some() {
+            return byte_list(v.get("bytes"));
+        }
+        let mut out = byte_list(v.get("prefix"));
+        if v.get("fill").is_some() {
+            out.extend(std::iter::repeat_n(
+                num(v, "fill") as u8,
+                num(v, "count") as usize,
+            ));
+            out.extend(byte_list(v.get("suffix")));
+        } else {
+            out.extend(
+                text(v, "repeat")
+                    .repeat(num(v, "count") as usize)
+                    .into_bytes(),
+            );
+        }
+        out
+    }
+    /// `actual` is the text an output describes: inline, or by length, size and digest.
+    fn same_text(context: &str, actual: &str, expected: &Json) {
+        if let Some(t) = expected.get("text") {
+            assert_eq!(actual, t.as_str().expect("text"), "{context}");
+            return;
+        }
+        assert_eq!(
+            actual.encode_utf16().count(),
+            num(expected, "length") as usize,
+            "{context}: UTF-16 length"
+        );
+        assert_eq!(
+            actual.len(),
+            num(expected, "size") as usize,
+            "{context}: size"
+        );
+        assert_eq!(fnv1a(actual), text(expected, "digest"), "{context}: digest");
+    }
+    /// The UTF-8 offset of UTF-16 offset `units` in `model`; past the end by the excess.
+    fn utf8_offset(model: &str, units: usize) -> usize {
+        let mut count = 0;
+        for (at, c) in model.char_indices() {
+            if count >= units {
+                assert_eq!(count, units, "fixture offset inside a surrogate pair");
+                return at;
+            }
+            count += c.len_utf16();
+        }
+        assert!(units >= count, "fixture offset inside a surrogate pair");
+        model.len() + (units - count)
+    }
+    /// A fixture change `[offset, length, text]` in UTF-16 units of `model`.
+    fn change(model: &str, v: &Json) -> TextChange {
+        let items = v.as_array().expect("change");
+        let offset = items[0].as_f64().expect("offset") as usize;
+        let length = items[1].as_f64().expect("length") as usize;
+        let start = utf8_offset(model, offset);
+        let end = utf8_offset(model, offset + length);
+        TextChange::new(start, end - start, items[2].as_str().expect("text"))
+    }
+
+    #[test]
+    fn limits_messages_names_and_languages_match() {
+        let f = fixture("documents.json");
+        let limits = get(&f, "limits");
+        assert_eq!(num(limits, "document") as usize, document::DOCUMENT_LIMIT);
+        assert_eq!(num(limits, "count") as usize, document::SESSION_COUNT);
+        assert_eq!(num(limits, "bytes") as usize, document::SESSION_BYTES);
+        assert_eq!(num(limits, "historyBytes") as u64, history::HISTORY_BYTES);
+        assert_eq!(
+            num(limits, "historyVersions") as u64,
+            history::HISTORY_VERSIONS
+        );
+        let labels: Vec<&str> = array(&f, "languages")
+            .iter()
+            .map(|l| l.as_str().expect("label"))
+            .collect();
+        let ours: Vec<&str> = DOCUMENT_LANGUAGES.iter().map(|l| l.label()).collect();
+        assert_eq!(labels, ours);
+        for message in array(&f, "messages") {
+            let code = DocumentError::parse(text(message, "code")).expect("known code");
+            assert_eq!(code.message(), text(message, "error"), "{}", code.code());
+        }
+        for (index, name) in array(&f, "untitled").iter().enumerate() {
+            match name.as_str() {
+                Some(name) => {
+                    assert!(session::admits_untitled(index).is_ok());
+                    assert_eq!(session::untitled_name(index + 1), name);
+                }
+                None => {
+                    assert_eq!(text(name, "code"), "limit");
+                    assert_eq!(session::admits_untitled(index), Err(DocumentError::Limit));
+                }
+            }
+        }
+        for case in array(&f, "language") {
+            let items = case.as_array().expect("pair");
+            let name = items[0].as_str().expect("name");
+            assert_eq!(
+                document::document_language(name).label(),
+                items[1].as_str().expect("label"),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoding_and_saving_match() {
+        let f = fixture("documents.json");
+        let decode = array(&f, "decode");
+        for (index, case) in decode.iter().enumerate() {
+            let bytes = spec_bytes(get(case, "input"));
+            let context = format!("decode {index} ({} bytes)", bytes.len());
+            let expected = get(case, "expected");
+            match codec::decode(&bytes) {
+                Ok(decoded) => {
+                    assert!(flag(expected, "ok"), "{context}: accepted");
+                    assert_eq!(decoded.bom, flag(expected, "bom"), "{context}: bom");
+                    same_text(&context, &decoded.text, expected);
+                }
+                Err(error) => {
+                    assert!(!flag(expected, "ok"), "{context}: refused with {error:?}");
+                    assert_eq!(error.code(), text(expected, "code"), "{context}");
+                }
+            }
+        }
+        let save = array(&f, "save");
+        for (index, case) in save.iter().enumerate() {
+            let draft = spec_text(get(case, "text"));
+            let bom = flag(case, "bom");
+            let context = format!("save {index} ({} bytes, bom {bom})", draft.len());
+            let expected = get(case, "expected");
+            match codec::encode(&draft, bom) {
+                Ok(bytes) => {
+                    assert!(flag(expected, "ok"), "{context}: written");
+                    assert_eq!(bytes.len(), num(expected, "written") as usize, "{context}");
+                    assert_eq!(bytes.starts_with(&codec::BOM), flag(expected, "bom"));
+                    let written = codec::decode(&bytes).expect("written bytes decode");
+                    same_text(&context, &written.text, expected);
+                }
+                Err(error) => {
+                    assert!(!flag(expected, "ok"), "{context}: refused with {error:?}");
+                    assert_eq!(error.code(), text(expected, "code"), "{context}");
+                }
+            }
+        }
+        assert!(decode.len() >= 80 && save.len() >= 30);
+    }
+
+    #[test]
+    fn endings_patterns_and_cursors_match() {
+        let f = fixture("documents.json");
+        for case in array(&f, "eol") {
+            let exact = text(case, "text");
+            assert_eq!(
+                eol::document_eol(exact).label(),
+                text(case, "eol"),
+                "{exact:?}"
+            );
+            assert_eq!(eol::editor_text(exact), text(case, "model"), "{exact:?}");
+            assert_eq!(
+                eol::model_endings(exact),
+                text(case, "endings"),
+                "{exact:?}"
+            );
+        }
+        for case in array(&f, "patterns") {
+            let items = case.as_array().expect("triple");
+            let (model, pattern) = (items[0].as_str().unwrap(), items[1].as_str().unwrap());
+            assert_eq!(
+                eol::apply_model_endings(model, pattern),
+                items[2].as_str().unwrap(),
+                "{model:?} {pattern:?}"
+            );
+        }
+        let mut positions = 0;
+        for case in array(&f, "cursor") {
+            let exact = text(case, "text");
+            let model = eol::editor_text(exact);
+            let boundaries: Vec<usize> = std::iter::once(0)
+                .chain(model.chars().scan(0, |units, c| {
+                    *units += c.len_utf16();
+                    Some(*units)
+                }))
+                .collect();
+            for item in array(case, "positions") {
+                let p = item.as_array().expect("position");
+                let offset = p[0].as_f64().unwrap() as usize;
+                let expected = (
+                    p[1].as_f64().unwrap() as usize,
+                    p[2].as_f64().unwrap() as usize,
+                );
+                let at = status::document_cursor(exact, offset);
+                assert_eq!((at.line, at.column), expected, "{exact:?} at {offset}");
+                if boundaries.contains(&offset) {
+                    let native = status::cursor_at(&model, utf8_offset(&model, offset));
+                    assert_eq!(
+                        (native.line, native.column),
+                        expected,
+                        "{exact:?} at {offset}"
+                    );
+                }
+                positions += 1;
+            }
+        }
+        assert!(positions >= 150, "{positions} positions");
+    }
+
+    #[test]
+    fn editor_text_and_simultaneous_changes_match() {
+        let f = fixture("documents.json");
+        let editor = array(&f, "editorText");
+        for case in editor {
+            let (previous, next) = (text(case, "previous"), text(case, "next"));
+            assert_eq!(
+                apply_editor_text(previous, next),
+                text(case, "expected"),
+                "{previous:?} -> {next:?}"
+            );
+        }
+        let changes = array(&f, "changes");
+        let mut refused = 0;
+        for (index, case) in changes.iter().enumerate() {
+            let previous = text(case, "previous");
+            let model = eol::editor_text(previous);
+            let list: Vec<TextChange> = array(case, "changes")
+                .iter()
+                .map(|c| change(&model, c))
+                .collect();
+            let result = apply_document_changes(previous, &list, text(case, "fallback"));
+            match get(case, "expected") {
+                Json::Null => {
+                    assert!(result.is_err(), "change {index}: accepted {result:?}");
+                    refused += 1;
+                }
+                expected => assert_eq!(
+                    result.as_deref(),
+                    Ok(expected.as_str().expect("text")),
+                    "change {index}: {previous:?} {list:?}"
+                ),
+            }
+        }
+        assert!(editor.len() >= 150 && changes.len() >= 200 && refused >= 4);
+    }
+
+    #[test]
+    fn history_budgets_match() {
+        let f = fixture("documents.json");
+        let mut ops = 0;
+        for case in array(&f, "budgets") {
+            let (bytes, versions) = (num(case, "bytes") as i64, num(case, "versions") as i64);
+            let budget = history::DocumentHistoryBudget::new(bytes, versions);
+            if !flag(case, "valid") {
+                assert!(budget.is_err(), "{bytes}/{versions} accepted");
+                continue;
+            }
+            let mut budget = budget.unwrap_or_else(|_| panic!("{bytes}/{versions} refused"));
+            for op in array(case, "script") {
+                let items = op.as_array().expect("op");
+                let (name, id) = (items[0].as_str().unwrap(), items[1].as_str().unwrap());
+                let context = format!("{bytes}/{versions}: {}", op.stringify());
+                match name {
+                    "release" => budget.release(id),
+                    _ => {
+                        let value = items[2].as_f64().unwrap() as i64;
+                        let result = if name == "retain" {
+                            budget.retain(id, value)
+                        } else {
+                            budget.fits(id, value)
+                        };
+                        assert_eq!(result, items[3].as_bool().unwrap(), "{context}");
+                    }
+                }
+                ops += 1;
+            }
+        }
+        assert!(ops >= 150, "{ops} operations");
+    }
+
+    #[test]
+    fn draft_acceptance_matches() {
+        let f = fixture("documents.json");
+        for (index, case) in array(&f, "accept").iter().enumerate() {
+            let disk = spec_text(get(case, "disk"));
+            let value = spec_text(get(case, "value"));
+            let bom = flag(case, "bom");
+            let proposed = session::restore_disk_text(&value, &disk);
+            let accepted = session::accepts_draft(proposed, bom, 0);
+            let context = format!("accept {index}");
+            assert_eq!(accepted, flag(case, "accepted"), "{context}");
+            let draft = if accepted { proposed } else { disk.as_str() };
+            same_text(&context, draft, case);
+            assert_eq!(draft != disk, flag(case, "dirty"), "{context}: dirty");
+            match get(case, "error") {
+                Json::Null => assert!(accepted, "{context}"),
+                error => assert_eq!(error.as_str(), Some(session::DRAFT_REFUSED), "{context}"),
+            }
+        }
+    }
+
+    /// One state of the replayed model: its LF text, alternative version id and the change
+    /// (UTF-8, in the previous state's coordinates) that produced it.
+    struct State {
+        model: String,
+        id: u64,
+        change: Option<TextChange>,
+    }
+
+    #[test]
+    fn draft_sequences_match() {
+        let f = fixture("documents.json");
+        let (mut steps, mut known, mut refused) = (0, 0, 0);
+        for (index, script) in array(&f, "drafts").iter().enumerate() {
+            let disk = spec_text(get(script, "disk"));
+            let bom = flag(script, "bom");
+            let mut states = vec![State {
+                model: eol::editor_text(&disk).into_owned(),
+                id: 1,
+                change: None,
+            }];
+            let (mut at, mut issued) = (0, 1);
+            let mut exact = disk.clone();
+            let mut ledger = EndingsLedger::new(1, &disk);
+            for (number, step) in array(script, "steps").iter().enumerate() {
+                let context = format!("draft {index} step {number}");
+                let kind = text(step, "kind");
+                if step.get("skipped").is_some() {
+                    assert!(
+                        (kind == "undo" && at == 0) || (kind == "redo" && at + 1 == states.len()),
+                        "{context}: skipped"
+                    );
+                    continue;
+                }
+                let (change, model_step) = match kind {
+                    "edit" => {
+                        let model = &states[at].model;
+                        let change = change(model, get(step, "change"));
+                        let next = format!(
+                            "{}{}{}",
+                            &model[..change.offset],
+                            eol::editor_text(&change.text),
+                            &model[change.offset + change.length..]
+                        );
+                        states.truncate(at + 1);
+                        issued += 1;
+                        states.push(State {
+                            model: next,
+                            id: issued,
+                            change: Some(change.clone()),
+                        });
+                        at += 1;
+                        (change, ModelStep::Edit)
+                    }
+                    "undo" => {
+                        let forward = states[at].change.clone().expect("forward change");
+                        let before = &states[at - 1].model;
+                        at -= 1;
+                        let inverse = TextChange::new(
+                            forward.offset,
+                            eol::editor_text(&forward.text).len(),
+                            &before[forward.offset..forward.offset + forward.length],
+                        );
+                        (inverse, ModelStep::Undo)
+                    }
+                    _ => {
+                        at += 1;
+                        let forward = states[at].change.clone().expect("forward change");
+                        (forward, ModelStep::Redo)
+                    }
+                };
+                let version = states[at].id;
+                assert_eq!(version, num(step, "version") as u64, "{context}: version");
+                let candidate = ledger
+                    .candidate(
+                        &exact,
+                        &disk,
+                        &[change],
+                        model_step,
+                        version,
+                        &states[at].model,
+                    )
+                    .unwrap_or_else(|_| panic!("{context}: invalid change"));
+                known += usize::from(candidate.known);
+                let proposed = session::restore_disk_text(&candidate.text, &disk);
+                let accepted = session::accepts_draft(proposed, bom, 0);
+                assert_eq!(accepted, flag(step, "accepted"), "{context}: accepted");
+                if accepted {
+                    exact = proposed.to_owned();
+                    ledger.record(version, &exact);
+                } else {
+                    // The presentation undoes the refused change; it stays redoable.
+                    at -= 1;
+                    refused += 1;
+                }
+                same_text(&context, &exact, step);
+                assert_eq!(exact != disk, flag(step, "dirty"), "{context}: dirty");
+                steps += 1;
+            }
+        }
+        assert!(
+            steps >= 200 && known >= 30 && refused >= 5,
+            "{steps} {known} {refused}"
+        );
     }
 }

@@ -75,8 +75,10 @@ pub struct Workbench {
     pub(crate) compositions: crate::compositions_view::CompositionsUi,
     /// The selected experience and GeppIO Code's presentation state.
     pub(crate) apps: crate::app_host::AppHost,
-    /// The read-only Explorer shared by GeppIO Code and the widget.
+    /// The Explorer shared by GeppIO Code and the widget.
     pub(crate) explorer: crate::explorer_view::ExplorerUi,
+    /// The maximized Main surface (presentation only).
+    pub(crate) maximize: crate::maximize_view::MaximizeUi,
     /// Header triggers, which regain focus when their panel closes.
     pub(crate) triggers: Triggers,
     /// A text field to focus at the next render.
@@ -250,9 +252,9 @@ impl Workbench {
         .detach();
         // Closing the window (caption button, Alt+F4) passes the same seam as Ctrl+W.
         let closing = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             closing
-                .update(cx, |this, _| this.close_requested())
+                .update(cx, |this, cx| this.close_requested(window, cx))
                 .unwrap_or(true)
         });
         let splitter_focus = [cx.focus_handle(), cx.focus_handle()];
@@ -307,8 +309,10 @@ impl Workbench {
             apps: crate::app_host::AppHost::new(&chrome, cx),
             explorer: crate::explorer_view::ExplorerUi::new(
                 crate::explorer_view::protected_folders(options.profile.as_ref()),
+                options.profile.clone(),
                 cx,
             ),
+            maximize: Default::default(),
             triggers: Triggers {
                 plugins: cx.focus_handle(),
                 bell: cx.focus_handle(),
@@ -356,6 +360,8 @@ impl Workbench {
         }
         let local = this.local_json(cx);
         this.session.change_local(local);
+        // The remembered project's status (never an automatic open).
+        this.explorer_load(window, cx);
         this
     }
 
@@ -798,7 +804,7 @@ impl Workbench {
                 return true;
             }
             ("w", true) if !k.modifiers.shift => {
-                if self.close_requested() {
+                if self.close_requested(window, cx) {
                     window.remove_window();
                 }
                 return true;
@@ -829,6 +835,13 @@ impl Workbench {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_accelerator(event, window, cx) {
+            return;
+        }
+        // Keys inside the open name form stay there: Escape closes only it.
+        if self.explorer.form.is_some() {
+            if event.keystroke.key == "escape" {
+                self.explorer_form_close(window, cx);
+            }
             return;
         }
         // Keys inside the open "Remover widget?" dialog stay there: Escape closes only it.
@@ -984,7 +997,7 @@ impl Workbench {
                         WindowControlArea::Max => window.zoom_window(),
                         _ => {
                             let close = view
-                                .update(cx, |this, _| this.close_requested())
+                                .update(cx, |this, cx| this.close_requested(window, cx))
                                 .unwrap_or(true);
                             if close {
                                 window.remove_window();
@@ -1773,6 +1786,8 @@ impl Render for Workbench {
         self.viewport = (m.css(vp.width) as f64, m.css(vp.height) as f64);
         self.regions.reduced = geppui::appearance(cx).reduced_motion;
         self.metrics = m;
+        // The Explorer row's pencil shows while the tree holds the focus (`:focus-within`).
+        self.explorer.tree_focused = self.explorer.tree_focus.is_focused(window);
         // A window resize changes every measured region: a running edit gesture ends.
         if self.viewport != self.last_viewport {
             self.edit_cancel_gesture(cx);
@@ -1884,6 +1899,7 @@ impl Render for Workbench {
             main_port.h as f64,
         );
         let editing = self.editing();
+        self.maximize_sync();
         // GeppIO Code: the Workbench content leaves the frame (invisible, out of the focus
         // order and the accessibility tree); the App's panels take the same ports.
         let code = self.code_active();
@@ -1985,6 +2001,9 @@ impl Render for Workbench {
         if !code {
             let panel_layer = self.panel_layer(m, t, editing, cx);
             layers.extend(panel_layer);
+            // The maximized surface and its backdrop sit above Main's frames and panels.
+            let maximized = self.maximize_layer(m, t, now, window, cx);
+            layers.extend(maximized);
         }
         // A reveal or a committed change starts its motion while the panels are laid out,
         // after this frame's animation check: keep the frames coming.
@@ -2033,9 +2052,15 @@ impl Render for Workbench {
                     .into_any_element(),
             );
         }
-        // Pair dividers sit above their region's frames (Main 16, Bottom 36).
+        // Pair dividers sit above their region's frames (Main 16, Bottom 36); Main's are
+        // suspended while a surface is maximized.
         if !code {
-            let pair_layer = self.pair_layer(&[Region::Main, Region::Bottom], m, t, window, cx);
+            let regions: &[Region] = if self.maximized_surface().is_some() {
+                &[Region::Bottom]
+            } else {
+                &[Region::Main, Region::Bottom]
+            };
+            let pair_layer = self.pair_layer(regions, m, t, window, cx);
             layers.extend(pair_layer);
         }
         let splitters = self.splitters(&c, &s, now, window, cx);
@@ -2186,6 +2211,9 @@ impl Render for Workbench {
         layers.push(self.status_bar(&c, &s, cx).into_any_element());
         layers.push(self.header(&c, cx).into_any_element());
         layers.extend(self.overlays(m, t, window, cx));
+        if let Some(form) = self.explorer_form_dialog(m, t, window, cx) {
+            layers.push(form);
+        }
         layers.extend(self.bar_overlays(m, t, window, cx));
         layers.extend(self.composition_overlays(m, t, window, cx));
         if !code {

@@ -36,12 +36,13 @@ import { fillReservation } from '../src/geppio/src/shared/workbench/slots.ts'
 import type { SlotIntention } from '../src/geppio/src/shared/workbench/slots.ts'
 import type { ChromePatch } from '../src/geppio/src/shared/workbench/chrome.ts'
 import { COMPOSITIONS } from '../tests/fixtures/grid-compositions.ts'
-import { DirectoryStore, ExplorerFailure, explorerFailure, inspectExplorerPath, orderExplorerNodes } from '../src/geppio/src/main/explorer.ts'
+import { DirectoryStore, ExplorerDestinationExists, ExplorerFailure, explorerFailure, inspectExplorerPath, orderExplorerNodes } from '../src/geppio/src/main/explorer.ts'
 import { EXPLORER_LIMITS, safeExplorerName, validExplorerBasename } from '../src/geppio/src/shared/explorer.ts'
 import type { ExplorerBridge, ExplorerError, ExplorerNode, ExplorerResult } from '../src/geppio/src/shared/explorer.ts'
 import { ExplorerSession, findExplorerChild } from '../src/geppio/src/renderer/src/files-editor/explorer-session.ts'
 import type { ExplorerState } from '../src/geppio/src/renderer/src/files-editor/explorer-session.ts'
 import type { EditorSession } from '../src/geppio/src/renderer/src/files-editor/session.ts'
+import { parseWorkspaceRecord, WORKSPACE_RECOVERY_LIMIT, workspaceMetadataError } from '../src/geppio/src/main/workspace-recovery.ts'
 
 export const FIXTURE_DIR = 'native/crates/geppio-core/tests/fixtures'
 type Kind = 'move' | Direction
@@ -1404,6 +1405,10 @@ interface ExplorerStoreDriver {
   list(root: string, node: string): Promise<ExplorerNode[] | null>
   file(root: string, node: string): Promise<string | null>
   release(root: string): Promise<unknown>
+  /** mutationTarget + authorize (native D1a-2). */
+  target(root: string, node: string, operation: 'create-file' | 'create-directory' | 'rename-file', name: string): Promise<unknown>
+  /** A confirmed exclusive creation: target + authorize, the file appears, registerFile. */
+  create(root: string, node: string, name: string): Promise<unknown>
 }
 async function storeScenario(name: string, script: (s: ExplorerStoreDriver) => Promise<void>) {
   const fs = new FakeFs(), store = new DirectoryStore(), steps: unknown[] = [], current = () => true
@@ -1417,7 +1422,26 @@ async function storeScenario(name: string, script: (s: ExplorerStoreDriver) => P
     select: path => record({ op: 'select', path: spelled(path) }, async () => granted(await store.select(path, current)).root!, root => ({ root: nodeOut(root) })),
     list: (root, node) => record({ op: 'list', root: idOf(root), node: idOf(node) }, async () => granted(await store.list(root, node, current)).children!, listedOut),
     file: (root, node) => record({ op: 'file', root: idOf(root), node: idOf(node) }, () => store.file(root, node, current), path => ({ path })),
-    release: root => record({ op: 'release', root: idOf(root) }, async () => store.release(root), () => ({}))
+    release: root => record({ op: 'release', root: idOf(root) }, async () => store.release(root), () => ({})),
+    target: (root, node, operation, name) => writeRecord({ op: 'target', root: idOf(root), node: idOf(node), operation, name }, async () => {
+      const target = store.mutationTarget(root, node, operation, name, current)
+      await target.authorize()
+      return { parent: target.parent, parentChain: target.parentChain, destination: target.destination, source: target.source?.path ?? null, sourceChain: target.source?.chain ?? null }
+    }),
+    create: (root, node, name) => writeRecord({ op: 'create', root: idOf(root), node: idOf(node), name }, async () => {
+      const target = store.mutationTarget(root, node, 'create-file', name, current)
+      await target.authorize()
+      // The replay creates the same file itself between authorize and registerFile.
+      fs.apply({ op: 'file', path: target.destination })
+      const stat = fs.lstat(target.destination), created = target.registerFile(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}/${target.parentChain}`)
+      return { created: created ? idOf(created) : null }
+    })
+  }
+  /** Like `record`, with `exists` for a destination that is already listed. */
+  async function writeRecord(step: Record<string, unknown>, run: () => Promise<Record<string, unknown>>) {
+    let expected: Record<string, unknown>
+    try { expected = { ok: true, ...await run() } } catch (error) { expected = { ok: false, code: error instanceof ExplorerDestinationExists ? 'exists' : failureCode(error) } }
+    steps.push({ ...step, expected, nodes: retainedNodes(store) })
   }
   await onFakeWindows(fs, () => script(driver))
   return { name, steps }
@@ -1463,6 +1487,27 @@ async function explorerStores() {
       const top = await s.list(volume, volume), proj = named(top, 'proj')
       await s.list(volume, proj); await s.list(volume, named(top, 'moved'))
       s.fs({ op: 'canonical', path: 'C:\\proj', value: 'C:\\elsewhere' }); await s.list(volume, proj)
+    }),
+    await storeScenario('write-targets', async s => {
+      s.fs(...tree, { op: 'dir', path: 'C:\\proj\\con .x' }, { op: 'file', path: 'C:\\proj\\con .x\\f.txt' }, { op: 'dir', path: 'C:\\proj\\full' },
+        { op: 'many', dir: 'C:\\proj\\full', prefix: 'f', count: 512, kind: 'file' })
+      const root = (await s.select('C:\\proj'))!.id
+      const top = await s.list(root, root), src = named(top, 'src'), readme = named(top, 'README.md'), odd = named(top, 'con .x'), full = named(top, 'full')
+      await s.target(root, root, 'create-file', 'novo.txt'); await s.target(root, root, 'create-file', 'readme.MD'); await s.target(root, root, 'create-directory', 'Docs')
+      await s.target(root, root, 'create-file', 'con .txt'); await s.target(root, root, 'create-file', '.git'); await s.target(root, readme, 'create-file', 'x')
+      await s.target(root, src, 'rename-file', 'y'); await s.target(root, readme, 'rename-file', 'LEIA-ME.md'); await s.target(root, readme, 'rename-file', 'README.MD')
+      await s.target(root, named(top, 'link'), 'create-file', 'x'); await s.target(root, named(top, 'hard.txt'), 'rename-file', 'h2')
+      await s.target(forged, root, 'create-file', 'x'); await s.target(root, forged, 'create-file', 'x')
+      const inner = await s.list(root, src), a = named(inner, 'a.ts')
+      await s.target(root, a, 'rename-file', 'b.ts'); await s.target(root, src, 'create-directory', 'lib2')
+      await s.list(root, odd); await s.target(root, odd, 'create-file', 'g.txt')
+      await s.list(root, full); await s.target(root, full, 'create-file', 'one-more'); await s.target(root, named(await s.list(root, full), 'f0'), 'rename-file', 'g0')
+      await s.create(root, root, 'novo.txt'); await s.create(root, root, 'novo.txt'); await s.create(root, src, 'z.ts')
+      s.fs({ op: 'replace', path: 'C:\\proj\\src' })
+      await s.target(root, a, 'rename-file', 'c.ts'); await s.create(root, src, 'w.ts')
+      s.fs({ op: 'remove', path: 'C:\\proj\\README.md' })
+      await s.target(root, readme, 'rename-file', 'gone.md'); await s.list(root, root)
+      await s.release(root); await s.target(root, root, 'create-file', 'x')
     }),
     await storeScenario('depth', async s => {
       s.fs({ op: 'dir', path: 'C:\\deep' })
@@ -1652,10 +1697,387 @@ async function explorerFixtures() {
 /** The Explorer reference is asynchronous; it runs once while this module loads. */
 const EXPLORER_FIXTURE = await explorerFixtures()
 
+/* ---------------------------------------------------------------------------------------
+ * Remembered project (native D1a-2). main/workspace-recovery.ts parseWorkspaceRecord reads
+ * each case's bytes exactly as WorkspaceRecovery.load does (fatal UTF-8 TextDecoder, which
+ * drops a byte-order mark, then JSON.parse), with node:path and process.platform as on
+ * Windows. An accepted record is written back in the reference's field order, as
+ * WorkspaceOwner.record builds it, and named like WorkspaceOwner.status.
+ * ------------------------------------------------------------------------------------- */
+async function workspaceFixtures() {
+  const hash = '0123456789abcdef'.repeat(4)
+  const file = (names: string[], extra: Record<string, unknown> = {}) => ({ names, hash, dirty: false, language: null, selection: { start: 0, end: 3, top: 1.5, left: 0 }, ...extra })
+  const base = (patch: Record<string, unknown> = {}) => ({ schemaVersion: 1, remember: true, project: { path: 'C:\\Projetos\\app', chain: '7:2:2000/7:1:1000' }, files: [] as unknown[], active: -1, ...patch })
+  const two = [file(['a']), file(['b'])]
+  const values: unknown[] = [
+    base(), base({ remember: false, project: null }), base({ project: null }), base({ schemaVersion: 2 }), base({ schemaVersion: '1' }), base({ extra: 1 }),
+    base({ remember: 'yes' }), base({ active: 0 }), base({ active: -2 }), base({ active: 0.5 }), base({ active: '-1' }),
+    base({ project: { path: 'C:\\p\\', chain: '1' } }), base({ project: { path: '\\\\server\\share\\x', chain: '1' } }), base({ project: { path: 'C:/p', chain: '1' } }),
+    base({ project: { path: 'C:\\a\\..\\b', chain: '1' } }), base({ project: { path: 'C:\\p\u0001', chain: '1' } }), base({ project: { path: 'C:\\p\u007f', chain: '1' } }),
+    base({ project: { path: 'C:\\p', chain: 'x' } }), base({ project: { path: 'C:\\p', chain: '' } }), base({ project: { path: 'C:\\p', chain: '1', x: 1 } }),
+    base({ project: { path: 'C:\\p' } }), base({ project: { path: 'C:\\', chain: '1' } }), base({ project: { path: 'c:\\Café 😀\\x.', chain: '1:2-3/4' } }),
+    base({ project: { path: 'C:' + '\\x'.repeat(4095), chain: '1' } }), base({ project: { path: 'C:' + '\\x'.repeat(4096), chain: '1' } }),
+    base({ project: { path: 'C:\\p', chain: '1'.repeat(65536) } }), base({ project: { path: 'C:\\p', chain: '1'.repeat(65537) } }),
+    base({ remember: false, project: { path: 'C:\\p', chain: '1' } }),
+    base({ files: [file(['a.ts'])], active: 0 }), base({ files: [file(['src', 'a.ts'], { dirty: true, language: 'TypeScript' }), file(['b.md'], { language: 'Markdown' })], active: 1 }),
+    base({ files: [file(['a.ts'])], active: 1 }), base({ files: [file(['a.ts'])], active: -1 }), base({ files: [file(['.git', 'x'])], active: 0 }), base({ files: [file(['.GIT'])], active: 0 }),
+    base({ files: [file([])], active: 0 }), base({ files: [file(['a\\b'])], active: 0 }), base({ files: [file(['A.md']), file(['a.MD'])], active: 0 }),
+    base({ files: [file(['d', 'x']), file(['D', 'X'])], active: 0 }), base({ files: [file(Array.from({ length: 33 }, () => 'd'))], active: 0 }),
+    base({ files: Array.from({ length: 8 }, (_, i) => file([`f${i}`])), active: 7 }), base({ files: Array.from({ length: 9 }, (_, i) => file([`f${i}`])), active: 0 }),
+    base({ files: [file(['a'], { hash: 'A'.repeat(64) })], active: 0 }), base({ files: [file(['a'], { hash: 'a'.repeat(63) })], active: 0 }),
+    base({ files: [file(['a'], { language: 'Rust' })], active: 0 }), base({ files: [file(['a'], { dirty: 1 })], active: 0 }),
+    base({ files: [file(['a'], { selection: { start: -1, end: 0, top: 0, left: 0 } })], active: 0 }), base({ files: [file(['a'], { selection: { start: 0, end: 1048576, top: 0, left: 0 } })], active: 0 }),
+    base({ files: [file(['a'], { selection: { start: 0, end: 1048577, top: 0, left: 0 } })], active: 0 }), base({ files: [file(['a'], { selection: { start: 1.5, end: 2, top: 0, left: 0 } })], active: 0 }),
+    base({ files: [file(['a'], { selection: { start: 0, end: 0, top: 10000000, left: 0.25 } })], active: 0 }), base({ files: [file(['a'], { selection: { start: 0, end: 0, top: 10000001, left: 0 } })], active: 0 }),
+    base({ files: [file(['a'], { selection: { start: 0, end: 0, top: 0 } })], active: 0 }), base({ files: [file(['a'], { extra: true })], active: 0 }),
+    base({ remember: false, project: null, files: [file(['a'])], active: 0 }), base({ project: null, files: [file(['a'])], active: 0 }),
+    base({ files: two, active: 0, arrangement: { split: true, active: 1, sides: [[0], [1]], selected: [0, 1], pinned: [1] } }),
+    base({ files: two, active: 0, arrangement: { split: false, active: 0, sides: [[1, 0], []], selected: [1, null], pinned: [] } }),
+    base({ files: two, active: 0, arrangement: { split: false, active: 1, sides: [[0], [1]], selected: [0, 1], pinned: [] } }),
+    base({ files: two, active: 0, arrangement: { split: true, active: 0, sides: [[0], []], selected: [0, null], pinned: [] } }),
+    base({ files: two, active: 0, arrangement: { split: true, active: 0, sides: [[0, 1], [1]], selected: [0, 1], pinned: [0, 1] } }),
+    base({ files: two, active: 0, arrangement: { split: true, active: 0, sides: [[0], [1]], selected: [1, 1], pinned: [] } }),
+    base({ files: two, active: 0, arrangement: { split: true, active: 0, sides: [[0], [1]], selected: [0, 1], pinned: [2] } }),
+    base({ files: two, active: 0, arrangement: { split: true, active: 0, sides: [[0], [1]], selected: [0, 1], pinned: [], extra: 1 } }),
+    base({ files: two, active: 0, arrangement: { split: 1, active: 0, sides: [[0], [1]], selected: [0, 1], pinned: [] } }),
+    base({ files: [file(['a'])], active: 0, arrangement: { split: false, active: 0, sides: [[0, 0], []], selected: [0, null], pinned: [] } }),
+    base({ files: [file(['a'])], active: 0, arrangement: { split: false, active: 0, sides: [[0], []], selected: [null, null], pinned: [] } }),
+    base({ files: [file(['a'])], active: 0, arrangement: { split: false, active: 0, sides: [[0]], selected: [0, null], pinned: [] } }),
+    base({ project: null, arrangement: { split: false, active: 0, sides: [[], []], selected: [null, null], pinned: [] } }),
+    base({ arrangement: { split: false, active: 0, sides: [[], []], selected: [null, null], pinned: [] } }), base({ arrangement: null }),
+    [], null, 'text', 1, {}
+  ]
+  const encoder = new TextEncoder()
+  const texts = [...values.map(value => JSON.stringify(value)), '', '{', ' \n{"schemaVersion":1.0,"remember":true,"project":null,"files":[],"active":-1e0} ',
+    '{"schemaVersion":1,"remember":true,"project":null,"files":[],"active":-1,"remember":false}', '{"schemaVersion":1,"remember":true,"project":null,"files":[],"active":-0}',
+    '{"schemaVersion":1,"remember":true,"project":null,"files":[],"active":-1,"__proto__":{}}']
+  const inputs: { text?: string; bytes?: number[] }[] = [...texts.map(text => ({ text })),
+    { bytes: [0xef, 0xbb, 0xbf, ...encoder.encode(JSON.stringify(base()))] }, { bytes: [0xff, 0xfe, ...encoder.encode('{}')] },
+    { bytes: [...encoder.encode('{"schemaVersion":1,"remember":true,"project":{"path":"C:\\\\'), 0xc3, 0x28, ...encoder.encode('","chain":"1"},"files":[],"active":-1}')] }]
+  const cases: unknown[] = []
+  await onFakeWindows(new FakeFs(), async () => {
+    for (const input of inputs) {
+      const bytes = input.bytes ? Uint8Array.from(input.bytes) : encoder.encode(input.text!)
+      let expected: Record<string, unknown>
+      try {
+        const value = parseWorkspaceRecord(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)))
+        const record = { schemaVersion: 1, remember: value.remember, project: value.project && { path: value.project.path, chain: value.project.chain },
+          files: value.files.map(f => ({ names: f.names, hash: f.hash, dirty: f.dirty, language: f.language, selection: { start: f.selection.start, end: f.selection.end, top: f.selection.top, left: f.selection.left } })),
+          active: value.active, ...(value.arrangement ? { arrangement: { split: value.arrangement.split, active: value.arrangement.active, sides: value.arrangement.sides, selected: value.arrangement.selected, pinned: value.arrangement.pinned } } : {}) }
+        expected = { ok: true, json: JSON.stringify(record), name: value.project ? win32.basename(value.project.path).slice(0, 255) || 'Projeto' : null,
+          tabs: value.files.length, unsaved: value.files.filter(f => f.dirty).length }
+      } catch { expected = { ok: false } }
+      cases.push({ ...input, expected })
+    }
+  })
+  return document({ limit: WORKSPACE_RECOVERY_LIMIT, metadataError: workspaceMetadataError, cases })
+}
+const WORKSPACE_FIXTURE = await workspaceFixtures()
+
+/* ---------------------------------------------------------------------------------------
+ * Documents (native D2). The real reference functions over many inputs: runtime documents.ts
+ * (editorText, applyEditorText, the limits), document-edits.ts (applyDocumentChanges and the
+ * DocumentHistoryBudget), files-editor/model-eols.ts, shared/document-status.ts, the Main
+ * document store (decoding through inspectSearchDocument and saving through
+ * DocumentStore.save on real disposable files, untitled creation and the refusal messages)
+ * and EditorSession.editExact. `drafts` replays model edits, undos and redos through the
+ * steps of the presentation's onDidChangeContent (files-editor/monaco.ts, without the
+ * history budget, which `budgets` covers) on a minimal model whose alternative version ids
+ * behave like Monaco's; a refused edit or redo is undone like the presentation does, and an
+ * undo or redo carries the inverse or the original of the change that made its state.
+ * Offsets are UTF-16 units of the LF model, on code point boundaries. Large inputs travel as
+ * generator specs and large texts come back as UTF-16 length, UTF-8 size and FNV-1a digest.
+ * ------------------------------------------------------------------------------------- */
+const DOC = {
+  runtime: await import('@geppio/runtime/documents'),
+  edits: await import('@geppio/runtime/document-edits'),
+  main: await import('../src/geppio/src/main/documents.ts'),
+  status: await import('../src/geppio/src/shared/document-status.ts'),
+  eols: await import('../src/geppio/src/renderer/src/files-editor/model-eols.ts'),
+  session: await import('../src/geppio/src/renderer/src/files-editor/session.ts'),
+  authoring: await import('../tests/document-authoring-fixture.ts')
+}
+type DocText = string | { repeat: string; count: number; prefix?: string; suffix?: string }
+type DocBytes = { text: string } | { bytes: number[] } | { fill: number; count: number; prefix?: number[]; suffix?: number[] } | { repeat: string; count: number; prefix?: number[] }
+type DocSnapshot = import('@geppio/runtime/documents').DocumentSnapshot
+type DocChange = { rangeOffset: number; rangeLength: number; text: string }
+const DOC_LIMIT = DOC.runtime.DOCUMENT_LIMIT
+const DOC_BOM = [0xef, 0xbb, 0xbf]
+const docText = (spec: DocText) => typeof spec === 'string' ? spec : (spec.prefix ?? '') + spec.repeat.repeat(spec.count) + (spec.suffix ?? '')
+function docBytes(spec: DocBytes): Buffer {
+  if ('text' in spec) return Buffer.from(spec.text, 'utf8')
+  if ('bytes' in spec) return Buffer.from(spec.bytes)
+  if ('fill' in spec) return Buffer.concat([Buffer.from(spec.prefix ?? []), Buffer.alloc(spec.count, spec.fill), Buffer.from(spec.suffix ?? [])])
+  return Buffer.concat([Buffer.from(spec.prefix ?? []), Buffer.from(spec.repeat.repeat(spec.count), 'utf8')])
+}
+/** Short texts as themselves; long ones as UTF-16 length, UTF-8 size and FNV-1a digest. */
+const docOut = (text: string) => text.length <= 160 ? { text } : { length: text.length, size: Buffer.byteLength(text), digest: fnv1a(text) }
+/** Deterministic choices (mulberry32): `random(n)` is in [0, n). */
+function docRandom(seed: number) {
+  let state = seed >>> 0
+  return (n: number) => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), state | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) % n
+  }
+}
+/** UTF-16 offsets of the code point boundaries of `text`. */
+function docBoundaries(text: string) {
+  const out = [0]
+  for (let i = 0; i < text.length;) { i += text.codePointAt(i)! > 0xffff ? 2 : 1; out.push(i) }
+  return out
+}
+const docChangeOut = (change: DocChange) => [change.rangeOffset, change.rangeLength, change.text]
+const DOC_BASES = ['', 'a', 'abc', 'a\r\nb\nc\rd😀', 'x\r\ny\r\nz\r\n', 'l1\rl2\rl3', '😀\n😁\r\n😂', '\r\n', '\n\n\r\r\n\r\n', 'café\r\nñ\n中文\r', 'one\ntwo\nthree', '\tindent\r\n    four\r\n']
+const DOC_INSERTS = ['', 'x', 'XYZ', '\n', '\r\n', '\r', 'a\nb', 'a\r\nb\rc', '😀', 'é', '\n\n', ' ', '\t', '\r\r\n']
+function docBridge(snapshot: DocSnapshot) {
+  const same = async () => ({ ok: true as const, document: snapshot })
+  return { ...DOC.authoring.unusedDocumentAuthoring, open: same, activate: same, release: same, close: same, reload: same, save: same, onCloseRequested: () => () => {} } as unknown as ConstructorParameters<typeof DOC.session.EditorSession>[0]
+}
+async function docSession(disk: string, bom: boolean) {
+  const snapshot: DocSnapshot = { id: nodeCrypto.randomUUID(), revision: nodeCrypto.randomUUID(), name: 'fixture.txt', bom, text: disk }
+  const session = new DOC.session.EditorSession(docBridge(snapshot))
+  await session.open()
+  return { session, id: snapshot.id }
+}
+
+function docDecodeInputs(): DocBytes[] {
+  const u = (text: string) => [...Buffer.from(text, 'utf8')]
+  const texts = ['', 'abc', 'olá 😀\r\nsecond\nlast', 'a\r\nb\nc\rd', '\r\n\r\n', '\r', '\n', '\t tab\t', 'x\u0085y', '\u0080', '\u009f', 'a\ufeffb', '\u2028\u2029', '😀', '中文', 'é', '\ufffd', '\uffff', '\u{10ffff}']
+  const bytes = [[...DOC_BOM], [...DOC_BOM, ...u('abc')], [...DOC_BOM, ...DOC_BOM], [...DOC_BOM, ...DOC_BOM, ...u('x')], [0xef, 0xbb], [0xef, 0xbb, 0x41], [0xbb, 0xbf], [0xef],
+    [...DOC_BOM, ...u('olá 😀\r\nsecond\nlast')], [0], [0x61, 0, 0x62], [1], [8], [0x0b], [0x0c], [0x1b], [0x1f], [0x7f], [...DOC_BOM, 0], [...DOC_BOM, 0x7f],
+    [0x80], [0xbf], [0xc3, 0x28], [0xc3], [0xed, 0xa0, 0x80], [0xed, 0xbf, 0xbf], [0xed, 0x9f, 0xbf], [0xf4, 0x8f, 0xbf, 0xbf], [0xf4, 0x90, 0x80, 0x80], [0xc0, 0xaf], [0xc1, 0xbf],
+    [0xe0, 0x80, 0xaf], [0xe0, 0x9f, 0xbf], [0xf0, 0x80, 0x80, 0xaf], [0xf0, 0x8f, 0xbf, 0xbf], [0xe2, 0x82], [0xf0, 0x9f, 0x98], [0xf0, 0x9f, 0x98, 0x80], [0x61, 0xf0, 0x9f, 0x98, 0x61],
+    [0xff], [0xfe], [0xff, 0xfe, 0x61, 0], [0xfe, 0xff, 0, 0x61], [0xf8, 0x88, 0x80, 0x80, 0x80], [0xef, 0xbf, 0xbe], [...DOC_BOM, 0xc3, 0x28]]
+  return [...texts.map(text => ({ text })), ...bytes.map(value => ({ bytes: value })),
+    { fill: 0x78, count: DOC_LIMIT }, { fill: 0x78, count: DOC_LIMIT + 1 }, { fill: 0x78, count: DOC_LIMIT - 3, prefix: DOC_BOM }, { fill: 0x78, count: DOC_LIMIT - 2, prefix: DOC_BOM },
+    { fill: 0x78, count: DOC_LIMIT - 2, suffix: [0xc3, 0xa9] }, { fill: 0x78, count: DOC_LIMIT - 1, suffix: [0xc3, 0xa9] }, { fill: 0x78, count: DOC_LIMIT - 1, suffix: [0xc3] },
+    { fill: 0x78, count: DOC_LIMIT, suffix: [0xff] }, { fill: 0x0a, count: DOC_LIMIT }, { fill: 0x0d, count: DOC_LIMIT }, { fill: 0x78, count: DOC_LIMIT - 1, suffix: [0] },
+    { fill: 0, count: DOC_LIMIT + 1 }, { fill: 0x78, count: 4096, suffix: [0xed, 0xa0, 0x80] }, { fill: 0x0d, count: 1000, suffix: [0x0a] }, { fill: 0x20, count: 70000, prefix: DOC_BOM, suffix: [0x09] },
+    { repeat: 'ab\r\n', count: DOC_LIMIT / 4 }, { repeat: '😀', count: DOC_LIMIT / 4 }, { repeat: '😀', count: DOC_LIMIT / 4, prefix: DOC_BOM },
+    { repeat: 'é\n', count: Math.floor((DOC_LIMIT - 3) / 3), prefix: DOC_BOM }]
+}
+const DOC_SAVE_TEXTS: DocText[] = ['', 'abc', 'abc', 'a\r\nb\rc\n', 'x\u0000', '\u0001', '\u001f', '\u007f', '\u0085', 'é😀', '\ufeffinner', '\t\r\n',
+  { repeat: 'x', count: DOC_LIMIT - 3 }, { repeat: 'x', count: DOC_LIMIT - 2 }, { repeat: 'x', count: DOC_LIMIT }, { repeat: 'x', count: DOC_LIMIT + 1 },
+  { repeat: 'é', count: DOC_LIMIT / 2 }, { repeat: '😀', count: DOC_LIMIT / 4 - 1, suffix: 'abc' }, { repeat: 'x', count: DOC_LIMIT + 1, suffix: '\u0000' }]
+
+/** Decoding and saving on real files in a disposable directory, removed afterwards. */
+async function docDisk() {
+  const { main } = DOC
+  const { tmpdir } = await import('node:os')
+  const root = await fsPromises.realpath(await fsPromises.mkdtemp(join(tmpdir(), 'geppio-fixture-documents-')))
+  const control = { authorize: async () => {}, check: () => {}, consume: () => {} }
+  const failure = (error: unknown) => ({ ok: false, code: (main.documentFailure(error) as { code: string }).code })
+  try {
+    const decode: unknown[] = []
+    for (const [index, input] of docDecodeInputs().entries()) {
+      const path = join(root, `decode-${index}.txt`)
+      await fsPromises.writeFile(path, docBytes(input))
+      let expected: unknown
+      try {
+        const value = await main.inspectSearchDocument(path, control)
+        expected = { ok: true, bom: value.bom, ...docOut(value.text) }
+      } catch (error) { expected = failure(error) }
+      decode.push({ input, expected })
+      await fsPromises.unlink(path)
+    }
+    const save: unknown[] = []
+    for (const bom of [false, true]) {
+      const path = join(root, `save-${bom}.txt`)
+      await fsPromises.writeFile(path, Buffer.from((bom ? '\ufeff' : '') + 'base', 'utf8'))
+      const store = new main.DocumentStore()
+      await store.select(path, null, async () => 'cancel' as const, store.guard())
+      let current = store.snapshot!
+      for (const text of DOC_SAVE_TEXTS) {
+        let expected: unknown
+        try {
+          current = await store.save({ id: current.id, revision: current.revision, text: docText(text) }, store.guard())
+          const bytes = await fsPromises.readFile(path), marked = bytes.subarray(0, 3).equals(Buffer.from(DOC_BOM))
+          expected = { ok: true, written: bytes.length, bom: marked, ...docOut(bytes.subarray(marked ? 3 : 0).toString('utf8')) }
+        } catch (error) { expected = failure(error) }
+        save.push({ bom, text, expected })
+      }
+      store.revoke()
+    }
+    return { decode, save }
+  } finally { await fsPromises.rm(root, { recursive: true, force: true }) }
+}
+
+function docChangeCase(previous: string, changes: DocChange[], fallback: string) {
+  let expected: string | null
+  try { expected = DOC.edits.applyDocumentChanges(previous, changes, fallback) } catch { expected = null }
+  return { previous, changes: changes.map(docChangeOut), fallback, expected }
+}
+function docEdits() {
+  const { runtime } = DOC
+  const random = docRandom(0x5eed)
+  const pick = <T>(items: readonly T[]) => items[random(items.length)]!
+  const editorText: unknown[] = [], changes: unknown[] = []
+  for (const base of DOC_BASES) {
+    const model = runtime.editorText(base), points = docBoundaries(model)
+    const variants = new Set<string>([model, model + '\n', '\n' + model, ''])
+    for (let i = 0; i < 12; i++) {
+      const a = pick(points), b = pick(points), [start, end] = a <= b ? [a, b] : [b, a]
+      variants.add(model.slice(0, start) + runtime.editorText(pick(DOC_INSERTS)) + model.slice(end))
+    }
+    for (const next of variants) editorText.push({ previous: base, next, expected: runtime.applyEditorText(base, next) })
+    for (let i = 0; i < 16; i++) {
+      const count = 1 + random(3), cuts = Array.from({ length: count * 2 }, () => pick(points)).sort((x, y) => x - y)
+      const list = Array.from({ length: count }, (_, k) => ({ rangeOffset: cuts[2 * k]!, rangeLength: cuts[2 * k + 1]! - cuts[2 * k]!, text: pick(DOC_INSERTS) }))
+      for (let k = list.length - 1; k > 0; k--) { const j = random(k + 1); [list[k], list[j]] = [list[j]!, list[k]!] }
+      changes.push(docChangeCase(base, list, pick(['\n', '\r\n', '\r'])))
+    }
+  }
+  const source = 'a\r\nb\nc\rd😀', end = runtime.editorText(source).length
+  const change = (rangeOffset: number, rangeLength: number, text = ''): DocChange => ({ rangeOffset, rangeLength, text })
+  for (const [previous, list, fallback] of [
+    [source, [change(0, 1, 'A'), change(4, 1, 'C')], '\n'], [source, [change(1, 0, '\nnew')], '\n'], ['', [change(0, 0, 'replacement\n')], '\r\n'],
+    [source, [change(1, 3), change(2, 1)], '\n'], [source, [change(0, end + 1)], '\n'], [source, [change(end, 0, 'end\n')], '\n'], [source, [change(end + 1, 0, 'x')], '\n'],
+    [source, [change(2, 0, 'x'), change(2, 0, 'y')], '\n'], [source, [change(2, 1, 'x'), change(2, 0, 'y')], '\n'], [source, [change(2, 0, 'y'), change(2, 1, 'x')], '\n'],
+    [source, [], '\n'], [source, [change(0, end, '')], '\r'], ['', [change(0, 0, 'a\rb\nc\r\nd')], '\r'], ['x', [change(0, 1, '')], '\r\n'], [source, [change(3, 2, '\r\n'), change(0, 3, '\r')], '\n']
+  ] as [string, DocChange[], string][]) changes.push(docChangeCase(previous, list, fallback))
+  return { editorText, changes }
+}
+
+function docBudgets() {
+  const { DocumentHistoryBudget } = DOC.edits
+  const MAX = Number.MAX_SAFE_INTEGER
+  const random = docRandom(0xb0d6e7)
+  const values = [0, 1, 2, 10, 11, 20, 40, 50, 99, 100, 101, -1, MAX, MAX + 1, 2 ** 60]
+  const out: unknown[] = []
+  for (const [bytes, versions] of [[100, 2], [1, 1], [0, 1], [1, 0], [-1, 1], [MAX, 1], [MAX + 1, 1], [1, MAX], [100, MAX + 1], [96 * 1024 * 1024, 20000], [250, 5], [1000, 3]]) {
+    let budget: InstanceType<typeof DocumentHistoryBudget>
+    try { budget = new DocumentHistoryBudget(bytes, versions) } catch { out.push({ bytes, versions, valid: false }); continue }
+    const script: unknown[] = []
+    const fixed: [string, string, number?][] = bytes === 100 && versions === 2
+      ? [['retain', 'first', 40], ['retain', 'second', 50], ['retain', 'first', 11], ['retain', 'first', -1], ['retain', 'first', 10], ['retain', 'first', 0], ['release', 'second'],
+          ['retain', 'third', 50], ['retain', 'first', 0], ['release', 'first'], ['retain', 'first', 20], ['fits', 'first', 30], ['fits', 'first', 31], ['release', 'missing']]
+      : Array.from({ length: 24 }, () => {
+          const op = ['retain', 'retain', 'retain', 'fits', 'release'][random(5)]!, id = ['a', 'b', 'c'][random(3)]!
+          return op === 'release' ? [op, id] : [op, id, values[random(values.length)]!]
+        })
+    for (const [op, id, value] of fixed) {
+      if (op === 'release') { budget.release(id); script.push([op, id]) }
+      else script.push([op, id, value, op === 'retain' ? budget.retain(id, value!) : budget.fits(id, value!)])
+    }
+    out.push({ bytes, versions, valid: true, script })
+  }
+  return out
+}
+
+async function docAccept() {
+  const cases: [DocText, boolean, DocText][] = [
+    ['a\r\nb', false, 'a\nb'], ['a\r\nb', false, 'a\r\nb'], ['a\r\nb', false, 'a\nb\n'], ['a\rb\r\n', true, 'a\nb\n'], ['a\rb\r\n', true, 'a\rb\n'], ['', false, ''], ['', false, 'x\u0000'],
+    ['x', true, { repeat: 'x', count: DOC_LIMIT - 3 }], ['x', true, { repeat: 'x', count: DOC_LIMIT - 2 }], ['x', false, { repeat: 'x', count: DOC_LIMIT }], ['x', false, { repeat: 'x', count: DOC_LIMIT + 1 }],
+    ['x', false, { repeat: 'é', count: DOC_LIMIT / 2 }], ['x', true, { repeat: 'é', count: DOC_LIMIT / 2 }], ['x', false, { repeat: '😀', count: DOC_LIMIT / 4 }], ['x', false, { repeat: '😀', count: DOC_LIMIT / 4, suffix: 'x' }],
+    [{ repeat: 'ab\r\n', count: 1000 }, false, { repeat: 'ab\n', count: 1000 }], [{ repeat: 'ab\r\n', count: 1000 }, false, { repeat: 'ab\n', count: 999 }]]
+  const out: unknown[] = []
+  for (const [disk, bom, value] of cases) {
+    const { session } = await docSession(docText(disk), bom)
+    const accepted = session.editExact(docText(value)), state = session.snapshot()
+    out.push({ disk, bom, value, accepted, dirty: session.dirty, error: state.error, ...docOut(state.text) })
+  }
+  return out
+}
+
+/** Model edits, undos and redos through the presentation's draft steps. */
+async function docDrafts() {
+  const { runtime, edits, eols } = DOC
+  const random = docRandom(0xd0c5)
+  const pick = <T>(items: readonly T[]) => items[random(items.length)]!
+  const scripts: [DocText, boolean][] = [...DOC_BASES.map((disk): [DocText, boolean] => [disk, false]), ['a\r\nb\r\n', true], ['solo', true], ['\r\r\r', false],
+    [{ repeat: 'x', count: DOC_LIMIT - 8, suffix: '\r\n' }, true], [{ repeat: 'ab\r\n', count: DOC_LIMIT / 4 - 2 }, false]]
+  const out: unknown[] = []
+  for (const [disk, bom] of scripts) {
+    const exactDisk = docText(disk), { session, id } = await docSession(exactDisk, bom)
+    const states: { text: string; id: number; change?: DocChange }[] = [{ text: runtime.editorText(exactDisk), id: 1 }]
+    const ledger = new Map<number, string>([[1, eols.modelEndings(exactDisk)]])
+    const newline = exactDisk.match(/\r\n|\r|\n/)?.[0] ?? '\n'
+    let at = 0, issued = 1
+    const steps: unknown[] = []
+    for (let s = 0; s < 18; s++) {
+      const roll = random(10), kind = roll < 6 ? 'edit' : roll < 8 ? 'undo' : 'redo'
+      let change: DocChange
+      if (kind === 'edit') {
+        // Spans stay short in large models so undo payloads stay small.
+        const model = states[at]!.text, points = docBoundaries(model), first = random(points.length)
+        const last = Math.min(points.length - 1, first + random(model.length > 64 ? 4 : points.length))
+        change = { rangeOffset: points[first]!, rangeLength: points[last]! - points[first]!, text: pick(DOC_INSERTS) }
+        states.splice(at + 1, Infinity, { text: model.slice(0, change.rangeOffset) + runtime.editorText(change.text) + model.slice(points[last]), id: ++issued, change })
+        at++
+      } else if (kind === 'undo') {
+        if (at === 0) { steps.push({ kind, skipped: true }); continue }
+        const forward = states[at]!.change!
+        change = { rangeOffset: forward.rangeOffset, rangeLength: runtime.editorText(forward.text).length, text: states[at - 1]!.text.slice(forward.rangeOffset, forward.rangeOffset + forward.rangeLength) }
+        at--
+      } else {
+        if (at === states.length - 1) { steps.push({ kind, skipped: true }); continue }
+        at++
+        change = states[at]!.change!
+      }
+      const version = states[at]!.id, normalized = states[at]!.text
+      const exact = session.documentState(id)!.text
+      let candidate = edits.applyDocumentChanges(exact, [change], newline)
+      const pattern = ledger.get(version)
+      if (kind !== 'edit' && pattern !== undefined) candidate = eols.applyModelEndings(normalized, pattern)
+      const accepted = session.editExact(candidate, id)
+      if (accepted) ledger.set(version, eols.modelEndings(session.documentState(id)!.text))
+      else at--
+      // An undo or redo replays the model's own change; only edits carry theirs.
+      steps.push({ kind, ...(kind === 'edit' ? { change: docChangeOut(change) } : {}), version, accepted, dirty: session.dirty, ...docOut(session.documentState(id)!.text) })
+    }
+    out.push({ disk, bom, steps })
+  }
+  return out
+}
+
+async function documentFixtures() {
+  const { runtime, edits, main, status, eols } = DOC
+  const untitled: unknown[] = []
+  const store = new main.DocumentStore()
+  for (let i = 0; i < 10; i++) {
+    try { store.create(); untitled.push(store.snapshot!.name) } catch (error) { untitled.push({ code: (main.documentFailure(error) as { code: string }).code }) }
+  }
+  const kinds = ['invalid', 'stale', 'busy', 'unsupported', 'oversized', 'limit', 'unavailable', 'conflict', 'write', 'unconfirmed'] as const
+  const messages = [...kinds.map(kind => main.documentFailure(new main.DocumentFailure(kind))), main.documentFailure(new Error('C:\\private\\secret.txt'))]
+  const names = ['', '.', '..', 'a.', 'a.json', 'A.JSON', 'x.ts', 'x.tsx', 'x.TSX', 'x.mts', 'x.cts', 'x.js', 'x.jsx', 'x.mjs', 'x.cjs', 'x.md', 'x.MD', 'x.markdown', 'x.css', 'x.scss', 'x.html', 'x.htm',
+    'x.HTM', 'x.xhtml', 'json', 'ts', 'md', 'a.json.bak', 'a.bak.json', 'Makefile', '.gitignore', '.json', 'x.Ts', 'x.d.ts', 'x.JSONC', 'ﬁle.json', 'x.\u212ajs', 'İ.ts', 'x. ts', 'x.ts ',
+    'x.\u0130', 'x.json\u200b', 'x.ＪＳＯＮ', 'café 😀.ts', 'a/b.css', 'a\\b.html', 'x.ſs', 'X.JS', 'x.Js', 'noext.']
+  const eolTexts = ['', 'x', 'x\n', 'x\r\n', 'x\r', 'x\r\ny\nz\r', '\r\n\r\n', '\r\r', '\n\n', '\r\n\n', '\n\r\n', '\r\r\n', 'a\r\nb\r\nc', '😀\r', '\u2028', '\r\n\r']
+  const patternCases: [string, string][] = [['', ''], ['a', 'C'], ['\n', ''], ['\n', 'C'], ['\n', 'R'], ['\n', 'L'], ['\n', 'X'], ['\n', 'c'], ['a\nb\nc', 'CR'], ['a\nb\nc', 'RX'],
+    ['\n\n\n', 'LLL'], ['\n\n\n', 'CCCCCC'], ['\n😀\n', 'RC'], ['x', 'CCC'], ['\n\n', 'L']]
+  const cursorTexts = ['', 'a', 'a\r\nb\rc\n😀x', 'a\r\nb', '\r\n\r\n', '\r\r\n\n', '😀😀', 'é\n中\r\n😀a', 'x\ty', '\n']
+  const disk = await docDisk()
+  return document({
+    limits: { document: runtime.DOCUMENT_LIMIT, count: runtime.DOCUMENT_SESSION_LIMITS.count, bytes: runtime.DOCUMENT_SESSION_LIMITS.bytes,
+      historyBytes: edits.DOCUMENT_HISTORY_LIMITS.bytes, historyVersions: edits.DOCUMENT_HISTORY_LIMITS.versions },
+    languages: [...status.DOCUMENT_LANGUAGES],
+    messages,
+    untitled,
+    decode: disk.decode,
+    save: disk.save,
+    language: names.map(name => [name, status.documentLanguage(name)]),
+    eol: [...eolTexts, ...DOC_BASES].map(text => ({ text, eol: status.documentEOL(text), model: runtime.editorText(text), endings: eols.modelEndings(text) })),
+    patterns: patternCases.map(([normalized, pattern]) => [normalized, pattern, eols.applyModelEndings(normalized, pattern)]),
+    cursor: [...cursorTexts, ...DOC_BASES].map(text => ({ text, positions: Array.from({ length: runtime.editorText(text).length + 3 }, (_, offset) => {
+      const position = status.documentCursor(text, offset)
+      return [offset, position.line, position.column]
+    }) })),
+    ...docEdits(),
+    budgets: docBudgets(),
+    accept: await docAccept(),
+    drafts: await docDrafts()
+  })
+}
+/** The document reference reads real disposable files; it runs once while this module loads. */
+const DOCUMENTS_FIXTURE = await documentFixtures()
+
 export function buildFixtures(): Record<string, string> {
   return { 'layout.json': layoutFixtures(), 'projection.json': projectionFixtures(), 'registry.json': registryFixtures(), 'codec.json': codecFixtures(),
     'commands.json': commandFixtures(), 'history.json': historyFixtures(), 'session.json': sessionFixtures(), 'compositions.json': compositionFixtures(),
-    'presentations.json': presentationFixtures(), 'explorer.json': EXPLORER_FIXTURE }
+    'presentations.json': presentationFixtures(), 'explorer.json': EXPLORER_FIXTURE, 'workspace.json': WORKSPACE_FIXTURE,
+    'documents.json': DOCUMENTS_FIXTURE }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

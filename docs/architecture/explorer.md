@@ -113,23 +113,46 @@ and preserve existing drafts. Explorer never rolls back a native write to repair
 
 ## Native host (GPUI)
 
-The native host ports the grant and session to `geppio-core` (`explorer/`) and supplies only
-the read-only calls (`native/crates/geppio/src/explorer_fs.rs`). Every host call
+The native host ports the grant and session to `geppio-core` (`explorer/`) and supplies the
+host calls (`native/crates/geppio/src/explorer_fs.rs`). Every host call
 (`symlink_metadata`, `canonicalize`, `read_dir` and the identity query in `platform.rs`)
 receives the same verbatim spelling, `\\?\` plus the drive path the core validated. Standard
 library and identity queries therefore name the same object, and Win32 normalization never
 rewrites a component: a trailing dot or space stays part of the name and `COM1 .txt` is
 never a DOS device. Canonical results drop the prefix; UNC and device results are refused.
 
-A project may not be, or contain, a protected folder: the profile in use,
-`%APPDATA%\geppio-native` and the Electron profile `%APPDATA%\geppio`. Each one is compared
-as given and as the canonical spelling of its deepest existing ancestor plus the missing
-tail, case-insensitively, so a profile that does not exist yet behind a junction is still
-covered. Without any protected folder the Explorer refuses every project. Refusals show the
-generic "Não foi possível ler a pasta ou o item…" message, as the reference does.
+A project may not be, contain or lie inside a protected folder: the profile in use,
+`%APPDATA%\geppio-native` and the Electron profile `%APPDATA%\geppio`. The reference allows
+descendants of its own profile; the native host refuses them because the Explorer writes.
+Each one is compared as given and as the canonical spelling of its deepest existing ancestor
+plus the missing tail, case-insensitively, so a profile that does not exist yet behind a
+junction is still covered. Without any protected folder the Explorer refuses every project.
+Refusals show the generic "Não foi possível ler a pasta ou o item…" message, as the
+reference does.
 
 The time between the final target revalidation and the path-based listing is the same
 residual TOCTOU as the reference; handle-relative listing remains deferred.
+
+Writes follow `mutateExplorer`. The write target, its authorization and the new file's
+registration are core store calls (`mutation_target`, `authorize`, `verify_parent`,
+`register_file`), replayed against the reference in `fixtures/explorer.json`. File creation
+uses exclusive `create_new`, folder creation a non-recursive `create_dir`. During every
+write the receiving folder is held open as itself (no link followed, not a reparse point),
+with the identity the grant froze for it and without sharing delete access, so it cannot be
+renamed or replaced meanwhile. Creation still names the destination by path, because Win32
+has no handle-relative create without the native API. A rename is a non-replacing handle
+rename in `platform.rs`. The source must be a direct child of the held folder, by path and
+by its handle's name, and match the grant's frozen identity (single link, not a directory
+or reparse point). The new name is one bare component, renamed by
+`SetFileInformationByHandle(FileRenameInfo)` with `ReplaceIfExists = FALSE`. Win32 refuses
+a `RootDirectory` there (`ERROR_INVALID_PARAMETER`), so the destination is the held folder's
+path plus the bare name, and afterwards the renamed handle must sit under the held folder's
+current name, or the outcome is unconfirmed. The PowerShell helper is not ported (an intentional internal
+difference); its "denied" message is kept verbatim. Without an editor, a confirmed new file
+takes the tree focus instead of opening.
+
+The Explorer widget can be maximized over Main. The reference's 2px backdrop blur becomes
+the floating Sidebar's tint, because GPUI has no backdrop blur.
 
 ## Limits and remaining risks
 

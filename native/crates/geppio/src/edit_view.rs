@@ -396,6 +396,7 @@ impl Workbench {
             let open = !self.edit.catalog_open;
             self.edit.set_catalog(open, now, reduced);
         } else if self.session.begin(&self.ports.surfaces).is_ok() {
+            self.maximize_clear();
             self.pending_focus = Some(true);
             self.edit.catalog = Default::default();
             self.edit
@@ -1924,8 +1925,17 @@ impl Workbench {
             )
         });
         let entering = self.edit.entering.clone();
+        // The maximized surface is drawn by the maximize layer; while one shows, no other
+        // frame offers the button.
+        let maximized = self.maximized_surface().map(str::to_owned);
         let mut out = Vec::new();
         for f in frames.into_iter().filter(|f| f.region == region) {
+            if region == Region::Main && maximized.as_deref() == Some(f.id.as_str()) {
+                continue;
+            }
+            let maximize =
+                (region == Region::Main && maximized.is_none() && self.maximizable(&f.id))
+                    .then(|| self.maximize_button(&f.id, &f.fixture, false, m, t, cx));
             let port = self.ports.port(region);
             let (sx, sy) = self.scroll(region);
             let rect = Rect::new(
@@ -1969,6 +1979,7 @@ impl Workbench {
                 invalid: editing && self.edit.blocked.as_deref() == Some(f.id.as_str()),
                 locked: editing,
                 fill: explorer,
+                surface_actions: maximize.is_some(),
                 ..Default::default()
             };
             let frame = widgets::frame(
@@ -2000,7 +2011,8 @@ impl Workbench {
                 .group(group.clone())
                 .when_some(enter, |el, (k, _)| el.opacity(k))
                 .when(hidden, |el| el.opacity(0.0))
-                .child(frame);
+                .child(frame)
+                .children(maximize);
             if editing {
                 let (move_id, move_fixture) = (id.clone(), fixture.clone());
                 el = el.child(
@@ -3049,6 +3061,15 @@ impl Workbench {
         // The open folder's name and the visible tree (names only, never a path).
         state["project"] = serde_json::json!(self.explorer.root_name());
         state["explorer"] = self.trace_explorer();
+        // The remembered project (names only), the name form and the maximized surface.
+        state["workspace"] = self.trace_workspace();
+        state["explorerForm"] = self.trace_form(cx);
+        state["maximized"] = serde_json::json!(self.maximized_surface());
+        state["maximizePhase"] = serde_json::json!(
+            self.maximized_surface()
+                .and(self.maximize.state.state())
+                .map(|s| s.phase.as_str())
+        );
         if let Some(trace) = self.automation.trace.as_mut() {
             trace.state(now, &state);
         }

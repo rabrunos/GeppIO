@@ -14,6 +14,7 @@ mod edit_view;
 mod explorer_fs;
 mod explorer_view;
 mod i18n;
+mod maximize_view;
 mod options;
 mod pairs_view;
 mod panels;
@@ -23,6 +24,7 @@ mod presentations_view;
 mod regions;
 mod widgets;
 mod workbench;
+mod workspace_fs;
 
 use std::borrow::Cow;
 

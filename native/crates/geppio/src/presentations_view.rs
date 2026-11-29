@@ -887,6 +887,7 @@ impl Workbench {
             .as_ref()
             .filter(|d| d.started)
             .map(|d| d.id.clone());
+        let maximized = self.maximized_surface().is_some();
         let (mut docked, mut floating, mut dividers, mut raised) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (id, g) in &layout.panels {
@@ -1139,8 +1140,9 @@ impl Workbench {
                 _ if raised_now => raised.push(el),
                 _ => floating.push(el),
             }
-            // The divider of an open docked panel (`presentation-splitter`).
-            if state.presentation == Presentation::Docked && g.shown {
+            // The divider of an open docked panel (`presentation-splitter`), hidden while a
+            // surface is maximized (`[data-maximized-surface] .presentation-trigger-area`).
+            if state.presentation == Presentation::Docked && g.shown && !maximized {
                 dividers.push(self.panel_divider(id, state, window, m, t, cx));
             }
         }

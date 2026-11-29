@@ -2,6 +2,35 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.112] — 2026-11-29
+
+- **Native host: project memory, Explorer writes and maximize (D1a-2, #75).**
+  - **Project memory.**
+    - `workspace-session.v1.json` lives in the native profile (root only). It has a strict validator, held to the TypeScript `parseWorkspaceRecord` by a new differential fixture (`workspace.json`, 84 cases).
+    - Saving follows the reference sequence: witness check, exclusive staging file, sync, rename and read-back.
+    - **Popover and trigger:**
+      - "Retomar · {nome}" on the trigger;
+      - "Último projeto: {nome} · {n} aba(s)", "Restaurar projeto anterior" and "Esquecer recuperação local";
+      - "Lembrar projeto e abas salvas" is now live;
+      - the popover status line shows "Projeto fechado…" and "Recuperação local removida…".
+    - **Restore.** The identity chain is checked before and after a Windows consent dialog ("Restaurar projeto", Cancel by default). A moved folder is refused with the reference message.
+    - Startup only reads the memory, and closing the window saves it first.
+  - **Explorer writes.**
+    - "Novo arquivo" uses an exclusive create; "Nova pasta" is not recursive.
+    - Renaming works through F2, the write row and a per-row pencil, using a non-replacing handle rename (`SetFileInformationByHandle` in `platform.rs`). The PowerShell helper is not ported.
+    - The name form follows the reference rules and messages.
+    - Every write re-validates the parent's identity chain, and none deletes anything.
+  - **Maximize/restore** for the Explorer widget: "Maximizar/Restaurar {0}", the reference's 340 ms motion, and the tint backdrop (no blur in GPUI). It clears on an experience change and on entering Edit.
+  - **GeppUI:** `TextField::weight`.
+  - **Foundations of the native editor (D1b-1, not wired into the app yet).** No new crate.
+    - **`geppio-core::document`:**
+      - strict UTF-8 with BOM, a 1 MiB limit, EOL patterns kept exactly, edits, history budget, languages and status labels;
+      - held to the TypeScript runtime by a new differential fixture (`documents.json`, about 1,300 cases).
+    - **`geppui::editor`:** a project-owned editing component.
+      - LF buffer indexed in UTF-8/UTF-16;
+      - motions, selection, typing-run undo, IME composition, clipboard;
+      - only visible lines rendered.
+
 ## [0.1.0-alpha.111] — 2026-11-28
 
 - **Native host: GeppIO Code shell, project folder and read-only Explorer (D1a-1, #75).**

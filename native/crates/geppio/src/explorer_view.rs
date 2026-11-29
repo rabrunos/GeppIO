@@ -1,46 +1,100 @@
-//! The read-only Explorer (`files-editor/Explorer.tsx`) and its folder flows
+//! The Explorer (`files-editor/Explorer.tsx`) and its folder and project flows
 //! (`explorer-session.ts`, `WorkspaceControls.tsx`): one navigation session shared by
 //! GeppIO Code's Explorer activity and the `host:file-explorer` widget.
 //!
-//! - Every operation that may read the disk (opening a folder, expanding a folder that has
-//!   no listing yet, refreshing) runs off the UI thread through [`explorer_fs::run`]. The
-//!   grant travels with the operation, so exactly one is in flight; while it runs the
-//!   Explorer is busy and ignores other requests, as the reference session does. A finished
-//!   operation is applied only when its ticket is still current.
-//! - Collapsing, expanding an already listed folder and closing the folder touch memory only
-//!   and apply at once.
-//! - Files cannot open yet (no editor), and every write (new file, new folder, rename) is
-//!   shown disabled.
+//! - Every operation that may touch the disk (opening a folder, expanding a folder that has
+//!   no listing yet, refreshing, closing the folder, a write, and every remembered-project
+//!   operation) runs off the UI thread through [`explorer_fs::run`]. The grant and the
+//!   remembered project travel with the operation, so exactly one is in flight; while it
+//!   runs the Explorer is busy and ignores other requests, as the reference session does. A
+//!   finished operation is applied only when its ticket is still current.
+//! - Collapsing and expanding an already listed folder touch memory only and apply at once.
+//! - Writes come from the name form ("Criar arquivo", "Criar pasta", "Renomear arquivo").
+//!   Files cannot open yet (no editor): a created file takes the focus instead.
+//! - The remembered project is read once at startup (status only), written when a folder
+//!   opens or closes and when the window closes, and restored only after the native consent.
 use std::path::PathBuf;
 
 use geppio_core::explorer::tree::{self, Key, KeyEffect, Row};
+use geppio_core::explorer::write::{self, Mutation};
 use geppio_core::explorer::{DirectoryStore, ExplorerError, ExplorerSession, NodeId, NodeKind};
-use geppui::{Metrics, Theme, button, css_weight, icon, icon_button, titled};
+use geppio_core::workspace::{self, Project, WorkspaceStatus};
+use geppui::{
+    DialogButtonKind, Metrics, TextField, Theme, button, css_weight, dialog, dialog_button, icon,
+    icon_button, titled,
+};
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, point, prelude::FluentBuilder, px,
+    AnyElement, AnyWindowHandle, AppContext, ClickEvent, Context, Entity, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder, px,
 };
 
-use crate::explorer_fs::{self, MemoryBridge, Op, Outcome};
+use crate::explorer_fs::{self, Held, MemoryBridge, Offer, Op, Outcome};
 use crate::panels::Menu;
 use crate::workbench::Workbench;
+use crate::workspace_fs::Memory;
 
-/// The toast after "Fechar projeto" or "Fechar pasta" (`WorkspaceOwner.close`).
-const PROJECT_CLOSED: &str =
-    "Projeto fechado. As abas abertas e o Terminal continuam nesta sessão.";
 /// The Explorer's Git line when the root is not a repository (`git-failure.ts`).
 const NOT_REPOSITORY: &str = "A pasta selecionada não contém .git. Selecione a raiz exata do repositório; pastas internas não são descobertas automaticamente.";
 /// `.explorer-row` height.
 const ROW: f32 = 24.0;
+/// The longest a window close waits for an operation or the project save.
+const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The name form (`Explorer.tsx` `form`): what it writes, where, and the focus to give back
+/// when it closes (a modal dialog returns focus to the control that opened it).
+pub struct NameForm {
+    pub operation: Mutation,
+    pub root: NodeId,
+    pub node: NodeId,
+    /// The folder that lists the node (a rename's folder).
+    pub parent: Option<NodeId>,
+    /// The node's name (a rename starts from it and may not only change its case).
+    pub original: String,
+    /// The root-relative path shown ("Pasta de destino: …", "Arquivo: …").
+    pub path: String,
+    /// The write is running: the form stays, inert, until it ends.
+    pub submitting: bool,
+    return_focus: Option<FocusHandle>,
+}
+
+/// The window close while a project is open: it waits for the operation in flight, then for
+/// the project to be remembered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Closing {
+    #[default]
+    Open,
+    /// Asked while another operation held the grant.
+    Waiting,
+    /// Remembering the project.
+    Saving,
+    /// The window may close.
+    Done,
+}
+
+/// What to do when an operation ends, beyond applying it.
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Nothing,
+    /// From the project popover: a new root closes it and shows the Explorer in GeppIO Code
+    /// (`WorkspaceControls` `done`).
+    Done,
+    /// The restore check passed: ask for consent, owned by this window.
+    Consent(Option<isize>),
+    /// The write ended: close the name form.
+    Form,
+    /// The project was remembered for the window close.
+    Close,
+}
 
 /// The Explorer's session state for this window.
 pub struct ExplorerUi {
     /// The shared navigation state (root, listings, expansion, errors, focus, scroll).
     pub session: ExplorerSession,
-    /// The navigation grant; away while an operation holds it.
-    store: Option<DirectoryStore>,
-    /// An operation (or the folder picker) is running.
+    /// The navigation grant and the remembered project; away while an operation holds them.
+    held: Option<Held>,
+    /// An operation (or the folder picker, or the restore consent) is running.
     pub busy: bool,
     /// The current operation's ticket: a result with another ticket is dropped.
     ticket: u64,
@@ -48,25 +102,65 @@ pub struct ExplorerUi {
     pub has_git: Option<bool>,
     /// The roving tab stop of the tree: it sits on the focused row.
     pub tree_focus: FocusHandle,
+    /// Whether the tree held the keyboard focus when this frame began.
+    pub tree_focused: bool,
     /// The tree viewport, shared by the activity and the widget (one shows at a time).
     pub scroll: ScrollHandle,
     pub git_scroll: ScrollHandle,
     /// Folders a project may not contain (the app profile).
     protected: Vec<PathBuf>,
+    /// The project popover's status (`WorkspaceStatus`); `None` until the first read.
+    pub workspace: Option<WorkspaceStatus>,
+    /// The open name form.
+    pub form: Option<NameForm>,
+    /// Its name field ("Nome do arquivo", "Nome da pasta", "Novo nome").
+    pub form_field: Entity<TextField>,
+    /// The window close's progress, and the window it closes.
+    pub closing: Closing,
+    window: Option<AnyWindowHandle>,
+    /// A close deadline is armed.
+    deadline: bool,
+    /// The restore consent is showing.
+    consent_open: bool,
 }
 
 impl ExplorerUi {
-    pub fn new(protected: Vec<PathBuf>, cx: &mut Context<Workbench>) -> Self {
+    pub fn new(
+        protected: Vec<PathBuf>,
+        profile: Option<PathBuf>,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
+        let form_field = cx.new(|cx| {
+            TextField::new(cx)
+                .font(13.0, 18.0)
+                .weight(gpui::FontWeight::SEMIBOLD)
+        });
+        cx.subscribe(&form_field, |this, _, event, cx| match event {
+            geppui::TextFieldEvent::Submitted => this.explorer_form_submit(cx),
+            geppui::TextFieldEvent::Changed => cx.notify(),
+        })
+        .detach();
         Self {
             session: ExplorerSession::new(),
-            store: Some(DirectoryStore::new()),
+            held: Some(Held {
+                store: DirectoryStore::new(),
+                memory: Memory::new(profile),
+            }),
             busy: false,
             ticket: 0,
             has_git: None,
             tree_focus: cx.focus_handle().tab_stop(true),
+            tree_focused: false,
             scroll: ScrollHandle::new(),
             git_scroll: ScrollHandle::new(),
             protected,
+            workspace: None,
+            form: None,
+            form_field,
+            closing: Closing::Open,
+            window: None,
+            deadline: false,
+            consent_open: false,
         }
     }
 
@@ -96,9 +190,10 @@ pub fn protected_folders(profile: Option<&PathBuf>) -> Vec<PathBuf> {
 }
 
 impl Workbench {
-    /// `disabled` of the reference: busy, or Edit (`session.locked`).
+    /// `disabled` of the reference: busy, or Edit (`session.locked`); also while the window
+    /// is closing.
     pub(crate) fn explorer_disabled(&self) -> bool {
-        self.explorer.busy || self.editing()
+        self.explorer.busy || self.editing() || self.explorer.closing != Closing::Open
     }
 
     /// The name the header and the context bar show: the open folder, else the layout name.
@@ -106,6 +201,13 @@ impl Workbench {
         self.explorer
             .root_name()
             .map_or_else(|| self.project_name(), |name| name.to_owned().into())
+    }
+
+    /// The startup read of the remembered project: status only, no automatic open. It does
+    /// not show the Explorer busy.
+    pub(crate) fn explorer_load(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.explorer.window = Some(window.window_handle());
+        self.explorer_start(Op::Load, After::Nothing, cx);
     }
 
     /// "Abrir pasta" in the Explorer (`session.select`).
@@ -117,7 +219,7 @@ impl Workbench {
     /// ("Abrir projeto", "Trocar projeto"), a new root closes the popover and shows the
     /// Explorer in GeppIO Code (`WorkspaceControls.open` → `done`). Cancel keeps the folder.
     pub(crate) fn select_project_folder(&mut self, from_popover: bool, cx: &mut Context<Self>) {
-        if self.explorer_disabled() {
+        if self.explorer_disabled() || self.explorer.held.is_none() {
             return;
         }
         self.explorer.busy = true;
@@ -134,9 +236,12 @@ impl Workbench {
                 _ => None,
             };
             let _ = this.update(cx, |this, cx| match pick {
-                // The picker is modal for the window only: Edit may have started meanwhile.
-                Some(_) if this.editing() => {
+                // The picker is modal for the window only: Edit may have started meanwhile,
+                // or the window may be closing; the pick is dropped (nothing opens or is
+                // remembered) and a pending close goes on.
+                Some(_) if this.editing() || this.explorer.closing != Closing::Open => {
                     this.explorer.busy = false;
+                    this.explorer_resume_close(cx);
                     cx.notify();
                 }
                 Some(path) => {
@@ -145,14 +250,22 @@ impl Workbench {
                         .to_str()
                         .map(str::to_owned)
                         .ok_or(ExplorerError::Unsupported);
-                    this.explorer_start(Op::Select(path), from_popover, cx);
+                    let after = if from_popover {
+                        After::Done
+                    } else {
+                        After::Nothing
+                    };
+                    this.explorer_start(Op::Select(path), after, cx);
                 }
                 None => {
                     this.explorer.busy = false;
-                    if let Some(store) = this.explorer.store.as_mut() {
+                    if let Some(held) = this.explorer.held.as_mut() {
                         // A canceled picker only clears the message.
-                        this.explorer.session.select(&mut MemoryBridge(store));
+                        this.explorer
+                            .session
+                            .select(&mut MemoryBridge(&mut held.store));
                     }
+                    this.explorer_resume_close(cx);
                     cx.notify();
                 }
             });
@@ -161,83 +274,131 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Hands the grant and a copy of the session to a background operation.
-    fn explorer_start(&mut self, op: Op, done: bool, cx: &mut Context<Self>) {
-        let Some(store) = self.explorer.store.take() else {
+    /// Hands the grant, the memory and a copy of the session to a background operation.
+    fn explorer_start(&mut self, op: Op, after: After, cx: &mut Context<Self>) {
+        let Some(held) = self.explorer.held.take() else {
             // Only a running operation holds the grant; never stay busy without one.
             self.explorer.busy = false;
             cx.notify();
             return;
         };
-        self.explorer.busy = true;
+        // The startup read is silent; every other operation shows the Explorer busy.
+        if !matches!(op, Op::Load) {
+            self.explorer.busy = true;
+        }
         self.explorer.ticket += 1;
         let ticket = self.explorer.ticket;
-        let keep_view = !matches!(op, Op::Select(_));
+        // Operations that set the root or the focus themselves; the others keep what the
+        // user moved meanwhile.
+        let keep_focus = !matches!(
+            op,
+            Op::Select(_) | Op::RestoreCommit(_) | Op::Release | Op::Mutate { .. }
+        );
+        let keep_scroll = !matches!(op, Op::Select(_) | Op::RestoreCommit(_) | Op::Release);
         let before = self.explorer.session.root().map(|root| root.id);
         let session = self.explorer.session.clone();
         let protected = self.explorer.protected.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { explorer_fs::run(op, session, store, &protected) });
+            .spawn(async move { explorer_fs::run(op, session, held, &protected) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.explorer_finish(ticket, outcome, keep_view, done, before, cx)
+                this.explorer_finish(
+                    ticket,
+                    outcome,
+                    (keep_focus, keep_scroll),
+                    after,
+                    before,
+                    cx,
+                )
             });
         })
         .detach();
         cx.notify();
     }
 
-    /// Applies a finished operation if it is still current. Expanding and refreshing keep
-    /// the focus and scroll the user moved meanwhile.
+    /// Applies a finished operation if it is still current. Expanding, refreshing and the
+    /// project settings keep the focus and scroll the user moved meanwhile.
     fn explorer_finish(
         &mut self,
         ticket: u64,
         outcome: Outcome,
-        keep_view: bool,
-        done: bool,
+        (keep_focus, keep_scroll): (bool, bool),
+        after: After,
         before: Option<NodeId>,
         cx: &mut Context<Self>,
     ) {
+        let Outcome {
+            session: mut next,
+            mut held,
+            git,
+            offer,
+        } = outcome;
         if ticket != self.explorer.ticket {
             // A superseded operation: its grant comes back revoked with an empty session, so
             // the Explorer is never left busy without a grant nor shows a root it lost.
-            if self.explorer.store.is_none() {
-                let mut store = outcome.store;
-                store.revoke();
-                self.explorer.store = Some(store);
+            if self.explorer.held.is_none() {
+                held.store.revoke();
+                self.explorer.workspace = Some(held.memory.state.status());
+                self.explorer.held = Some(held);
                 self.explorer.session = ExplorerSession::new();
                 self.explorer.has_git = None;
                 self.explorer.busy = false;
+                self.explorer.form = None;
             }
             cx.notify();
             return;
         }
-        let mut session = outcome.session;
-        if keep_view {
-            session.set_focus(self.explorer.session.focus());
-            session.set_scroll(self.explorer.session.scroll());
+        if keep_focus {
+            next.set_focus(self.explorer.session.focus());
         }
-        let root = session.root().map(|root| root.id);
+        if keep_scroll {
+            next.set_scroll(self.explorer.session.scroll());
+        }
+        let root = next.root().map(|root| root.id);
         let changed = root.is_some() && root != before;
-        self.explorer.session = session;
-        self.explorer.store = Some(outcome.store);
+        self.explorer.session = next;
+        self.explorer.workspace = Some(held.memory.state.status());
+        self.explorer.held = Some(held);
         self.explorer.busy = false;
         if root.is_none() {
             self.explorer.has_git = None;
-        } else if let Some(git) = outcome.git {
+        } else if let Some(git) = git {
             self.explorer.has_git = Some(git);
         }
-        if changed {
-            self.explorer.scroll.set_offset(point(px(0.0), px(0.0)));
-            if done {
-                if self.menu == Some(Menu::Workspace) {
-                    self.set_menu(None, None, None, cx);
-                }
-                self.browse_project(cx);
-            }
+        // The form belongs to the root it was opened for.
+        if self
+            .explorer
+            .form
+            .as_ref()
+            .is_some_and(|f| Some(f.root) != root)
+        {
+            self.explorer.form = None;
         }
+        if root != before {
+            self.explorer.scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        if changed && matches!(after, After::Done) {
+            if self.menu == Some(Menu::Workspace) {
+                self.set_menu(None, None, None, cx);
+            }
+            self.browse_project(cx);
+        }
+        match after {
+            After::Consent(owner) => {
+                if let Some(offer) = offer {
+                    self.explorer_consent(offer, owner, cx);
+                }
+            }
+            After::Form => self.explorer_form_end(cx),
+            After::Close => {
+                self.explorer.closing = Closing::Done;
+                self.explorer_close_window(cx);
+            }
+            After::Nothing | After::Done => {}
+        }
+        self.explorer_resume_close(cx);
         cx.notify();
     }
 
@@ -249,13 +410,13 @@ impl Workbench {
         }
         let session = &mut self.explorer.session;
         if session.is_expanded(id) || !session.needs_listing(id) {
-            if let Some(store) = self.explorer.store.as_mut() {
-                session.toggle(id, kind, &mut MemoryBridge(store));
+            if let Some(held) = self.explorer.held.as_mut() {
+                session.toggle(id, kind, &mut MemoryBridge(&mut held.store));
             }
             cx.notify();
             return;
         }
-        self.explorer_start(Op::Toggle(id, kind), false, cx);
+        self.explorer_start(Op::Toggle(id, kind), After::Nothing, cx);
     }
 
     /// "Atualizar árvore" and "Tentar novamente" (`session.refresh`).
@@ -263,22 +424,93 @@ impl Workbench {
         if self.explorer_disabled() || self.explorer.session.root().is_none() {
             return;
         }
-        self.explorer_start(Op::Refresh, false, cx);
+        self.explorer_start(Op::Refresh, After::Nothing, cx);
     }
 
-    /// "Fechar pasta" and "Fechar projeto" (`session.release`): the grant drops at once.
+    /// "Fechar pasta" and "Fechar projeto" (`session.release` → `WorkspaceOwner.close`): the
+    /// project is remembered, then the grant drops; the popover's status line shows
+    /// "Projeto fechado…".
     pub(crate) fn release_project(&mut self, cx: &mut Context<Self>) {
         if self.explorer_disabled() || self.explorer.session.root().is_none() {
             return;
         }
-        let Some(store) = self.explorer.store.as_mut() else {
+        self.explorer_start(Op::Release, After::Nothing, cx);
+    }
+
+    /// "Lembrar projeto e abas salvas" (`configure`).
+    pub(crate) fn workspace_configure(&mut self, remember: bool, cx: &mut Context<Self>) {
+        if self.explorer_disabled() || self.explorer.workspace.is_none() {
             return;
-        };
-        self.explorer.session.release(&mut MemoryBridge(store));
-        if self.explorer.session.root().is_none() {
-            self.explorer.has_git = None;
-            self.explorer.scroll.set_offset(point(px(0.0), px(0.0)));
-            self.edit.toast(PROJECT_CLOSED, geppui::now(cx));
+        }
+        self.explorer_start(Op::Configure(remember), After::Nothing, cx);
+    }
+
+    /// "Esquecer recuperação local" (`forget`).
+    pub(crate) fn workspace_forget(&mut self, cx: &mut Context<Self>) {
+        if self.explorer_disabled() {
+            return;
+        }
+        self.explorer_start(Op::Forget, After::Nothing, cx);
+    }
+
+    /// "Restaurar projeto anterior" (`restore`): the remembered root is checked before the
+    /// consent; the consent is owned by this window, captured now while it is active.
+    pub(crate) fn workspace_restore(&mut self, cx: &mut Context<Self>) {
+        if self.explorer_disabled() || self.explorer.session.root().is_some() {
+            return;
+        }
+        let owner = crate::platform::active_window();
+        self.explorer_start(Op::RestoreCheck, After::Consent(owner), cx);
+    }
+
+    /// The native consent ("Restaurar projeto", Cancel by default) on a thread of its own;
+    /// the Explorer stays busy until it answers. "Restaurar" checks and selects the folder
+    /// again; anything else changes nothing.
+    fn explorer_consent(&mut self, offer: Offer, owner: Option<isize>, cx: &mut Context<Self>) {
+        self.explorer.busy = true;
+        self.explorer.consent_open = true;
+        let Offer {
+            name,
+            path,
+            unsaved,
+            project,
+        } = offer;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("geppio-restore-consent".into())
+            .spawn(move || {
+                let answer = crate::platform::confirm(
+                    owner,
+                    workspace::RESTORE_TITLE,
+                    &workspace::restore_question(&name),
+                    &workspace::restore_detail(&path, unsaved),
+                    workspace::RESTORE_CONFIRM,
+                    workspace::RESTORE_CANCEL,
+                );
+                let _ = sender.send(answer);
+            });
+        if spawned.is_err() {
+            self.explorer.busy = false;
+            self.explorer.consent_open = false;
+            return;
+        }
+        let answer = cx
+            .background_executor()
+            .spawn(async move { receiver.recv().unwrap_or(false) });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| this.explorer_consented(answer, project, cx));
+        })
+        .detach();
+    }
+
+    fn explorer_consented(&mut self, answer: bool, project: Project, cx: &mut Context<Self>) {
+        self.explorer.consent_open = false;
+        if answer && self.explorer.closing == Closing::Open && !self.editing() {
+            self.explorer_start(Op::RestoreCommit(project), After::Done, cx);
+        } else {
+            self.explorer.busy = false;
+            self.explorer_resume_close(cx);
         }
         cx.notify();
     }
@@ -299,8 +531,8 @@ impl Workbench {
         cx.notify();
     }
 
-    /// The tree keyboard on the focused row (`tree::key`).
-    fn explorer_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// The tree keyboard on the focused row (`tree::key`); F2 asks to rename it.
+    fn explorer_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = match e.keystroke.key.as_str() {
             "up" => Key::Up,
             "down" => Key::Down,
@@ -310,9 +542,15 @@ impl Workbench {
             "right" => Key::Right,
             "enter" => Key::Enter,
             "space" => Key::Space,
-            // F2 asks for a rename, which is not available yet.
             "f2" => {
                 cx.stop_propagation();
+                let session = &self.explorer.session;
+                let rows = tree::rows(session);
+                let focused = tree::focused(&rows, session.focus());
+                drop(rows);
+                if let Some(id) = focused {
+                    self.explorer_prompt(Mutation::RenameFile, Some(id), window, cx);
+                }
                 return;
             }
             _ => return,
@@ -377,10 +615,202 @@ impl Workbench {
         handle.set_offset(point(px(0.0), -m.px(next.max(0.0))));
     }
 
-    /// The window is closing. With a folder open and no documents it closes at once.
-    /// D1a-2 seam: open documents with drafts will ask here before the window goes.
-    pub(crate) fn close_requested(&mut self) -> bool {
-        true
+    // ---- writes ---------------------------------------------------------------------------
+
+    /// `prompt`: opens the name form for the row `id` (the focused row when `None`). A
+    /// rename needs a file (and an idle Explorer), a creation a folder.
+    pub(crate) fn explorer_prompt(
+        &mut self,
+        operation: Mutation,
+        id: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let disabled = self.explorer_disabled();
+        let session = &self.explorer.session;
+        let Some(root) = session.root().cloned() else {
+            return;
+        };
+        let rows = tree::rows(session);
+        let id = id.or_else(|| tree::focused(&rows, session.focus()));
+        let Some(row) = rows.iter().find(|row| Some(row.node.id) == id) else {
+            return;
+        };
+        let allowed = if operation.renames() {
+            write::rename_reason(disabled, Some(row.node.kind)).is_none()
+        } else {
+            !disabled && row.node.kind == NodeKind::Directory
+        };
+        if !allowed || self.explorer.form.is_some() {
+            return;
+        }
+        let form = NameForm {
+            operation,
+            root: root.id,
+            node: row.node.id,
+            parent: row.parent,
+            original: row.node.name.clone(),
+            path: if row.path.is_empty() {
+                root.name.clone()
+            } else {
+                row.path.clone()
+            },
+            submitting: false,
+            return_focus: window.focused(cx),
+        };
+        drop(rows);
+        let initial = if operation.renames() {
+            form.original.clone()
+        } else {
+            String::new()
+        };
+        self.explorer
+            .form_field
+            .update(cx, |field, cx| field.set_text(&initial, cx));
+        self.explorer.form = Some(form);
+        self.pending_text_focus = Some(self.explorer.form_field.clone());
+        cx.notify();
+    }
+
+    /// Whether the form's name may be submitted (`validName`).
+    fn explorer_form_valid(&self, cx: &gpui::App) -> bool {
+        self.explorer.form.as_ref().is_some_and(|form| {
+            let name = self.explorer.form_field.read(cx).text();
+            write::form_valid(form.operation, &form.original, name)
+        })
+    }
+
+    /// Submit (button or Enter): a valid name runs the write; the form stays, inert, until
+    /// the write ends.
+    pub(crate) fn explorer_form_submit(&mut self, cx: &mut Context<Self>) {
+        // Without the grant at hand (the startup read) nothing starts: never leave the form
+        // stuck in its running state.
+        if !self.explorer_form_valid(cx) || self.explorer_disabled() || self.explorer.held.is_none()
+        {
+            return;
+        }
+        let name = self.explorer.form_field.read(cx).text().to_owned();
+        let Some(form) = self.explorer.form.as_mut() else {
+            return;
+        };
+        if form.submitting {
+            return;
+        }
+        form.submitting = true;
+        let op = Op::Mutate {
+            operation: form.operation,
+            node: form.node,
+            parent: form.parent,
+            name,
+        };
+        self.explorer_start(op, After::Form, cx);
+    }
+
+    /// Cancel, the close button, Escape or a press outside: the form closes unless a write
+    /// is running.
+    pub(crate) fn explorer_form_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer.form.as_ref().is_some_and(|f| f.submitting) {
+            return;
+        }
+        if let Some(form) = self.explorer.form.take()
+            && let Some(focus) = form.return_focus
+        {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The write ended: the form closes and gives the focus back.
+    fn explorer_form_end(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.explorer.form.take() else {
+            return;
+        };
+        if let (Some(focus), Some(window)) = (form.return_focus, self.explorer.window) {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| window.focus(&focus, cx));
+            });
+        }
+    }
+
+    // ---- window close ---------------------------------------------------------------------
+
+    /// The window is closing (caption button, Alt+F4, Ctrl+W). With a project open and the
+    /// preference on, the project is remembered first (off the UI thread) and the window
+    /// closes when that ends, whatever the outcome; there are no documents to ask about yet.
+    /// Returns whether the window may close now.
+    pub(crate) fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.explorer.window = Some(window.window_handle());
+        self.explorer_close_flow(cx)
+    }
+
+    fn explorer_close_flow(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.explorer.closing {
+            Closing::Done => return true,
+            Closing::Saving => return false,
+            Closing::Open | Closing::Waiting => {}
+        }
+        // The operation in flight holds the grant: ask again when it ends.
+        let Some(held) = self.explorer.held.as_ref().filter(|_| !self.explorer.busy) else {
+            self.explorer.closing = Closing::Waiting;
+            self.explorer_close_deadline(cx);
+            return false;
+        };
+        if self.explorer.session.root().is_none() || !held.memory.state.record.remember {
+            self.explorer.closing = Closing::Done;
+            return true;
+        }
+        self.explorer.closing = Closing::Saving;
+        self.explorer.form = None;
+        self.explorer_start(Op::Persist, After::Close, cx);
+        self.explorer_close_deadline(cx);
+        false
+    }
+
+    /// A close never waits forever: after [`CLOSE_DEADLINE`] the window closes even if the
+    /// operation or the save has not ended (the memory is then simply not updated), unless
+    /// the restore consent is still open (its answer resumes the close).
+    fn explorer_close_deadline(&mut self, cx: &mut Context<Self>) {
+        if self.explorer.deadline {
+            return;
+        }
+        self.explorer.deadline = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLOSE_DEADLINE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.explorer.deadline = false;
+                let pending = matches!(this.explorer.closing, Closing::Waiting | Closing::Saving);
+                if !pending {
+                    return;
+                }
+                if this.explorer.consent_open {
+                    // The answer resumes the close; keep a deadline armed for afterwards.
+                    this.explorer_close_deadline(cx);
+                    return;
+                }
+                this.explorer.closing = Closing::Done;
+                this.explorer_close_window(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// A close asked while an operation ran goes on once it ended.
+    fn explorer_resume_close(&mut self, cx: &mut Context<Self>) {
+        if self.explorer.closing == Closing::Waiting
+            && !self.explorer.busy
+            && self.explorer.held.is_some()
+            && self.explorer_close_flow(cx)
+        {
+            self.explorer_close_window(cx);
+        }
+    }
+
+    fn explorer_close_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(window) = self.explorer.window {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            });
+        }
     }
 
     // ---- rendering -------------------------------------------------------------------------
@@ -487,14 +917,23 @@ impl Workbench {
                     row.path.clone()
                 })
             });
-            // `.explorer-write-actions`: shown, disabled until writes arrive.
-            let write = |id: &'static str, glyph: &'static str, label: &'static str| {
+            // `.explorer-write-actions`: the selected (focused) row's writes.
+            let selected_kind = selected.map(|row| row.node.kind);
+            let creates = !disabled && live && selected_kind == Some(NodeKind::Directory);
+            let rename_reason = write::rename_reason(disabled || !live, selected_kind);
+            let create = |id: &'static str,
+                          glyph: &'static str,
+                          label: &'static str,
+                          operation: Mutation| {
                 div().w(m.px(25.0)).flex().justify_center().child(
                     icon_button(id, glyph)
                         .label(label)
                         .size(24.0, 20.0)
                         .color(t.text)
-                        .disabled(true),
+                        .disabled(!creates)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.explorer_prompt(operation, None, window, cx)
+                        })),
                 )
             };
             panel = panel.child(
@@ -522,15 +961,29 @@ impl Workbench {
                         "explorer-selected",
                         selected_title,
                     ))
-                    .child(write("explorer-new-file", "document-plus", "Novo arquivo"))
-                    .child(write("explorer-new-folder", "folder-plus", "Nova pasta"))
+                    .child(create(
+                        "explorer-new-file",
+                        "document-plus",
+                        "Novo arquivo",
+                        Mutation::CreateFile,
+                    ))
+                    .child(create(
+                        "explorer-new-folder",
+                        "folder-plus",
+                        "Nova pasta",
+                        Mutation::CreateDirectory,
+                    ))
                     .child(
                         button("explorer-rename")
                             .plain()
                             .label("Renomear")
                             .accessible_name("Renomear arquivo")
+                            .tooltip(rename_reason.unwrap_or("Renomear arquivo (F2)"))
                             .text(12.0, 400.0)
-                            .disabled(true),
+                            .disabled(rename_reason.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.explorer_prompt(Mutation::RenameFile, None, window, cx)
+                            })),
                     ),
             );
             // The Git line only for a root without `.git`; with one, the Git status of a
@@ -661,21 +1114,30 @@ impl Workbench {
         } else {
             session.error().map(|e| SharedString::from(e.to_owned()))
         };
+        // `.explorer-feedback` (`max-height: min(20%, 4rem)`), then the last write's notice
+        // (`data-explorer-write-feedback`) in the same style.
+        let line = |id: &'static str, text: SharedString| {
+            div()
+                .id(id)
+                .role(gpui::Role::Status)
+                .flex_none()
+                .max_h(m.px((height * 0.2).min(64.0)))
+                .overflow_hidden()
+                .px(m.px(8.0))
+                .py(m.px(2.0))
+                .text_size(m.px(11.0))
+                .line_height(m.px(15.0))
+                .child(text)
+        };
+        let notice = session
+            .mutation_notice()
+            .map(|text| SharedString::from(text.to_owned()));
         panel
             .when_some(feedback, |el, text| {
-                el.child(
-                    div()
-                        .id("explorer-feedback")
-                        .role(gpui::Role::Status)
-                        .flex_none()
-                        .max_h(m.px((height * 0.2).min(64.0)))
-                        .overflow_hidden()
-                        .px(m.px(8.0))
-                        .py(m.px(2.0))
-                        .text_size(m.px(11.0))
-                        .line_height(m.px(15.0))
-                        .child(text),
-                )
+                el.child(line("explorer-feedback", text))
+            })
+            .when_some(notice, |el, text| {
+                el.child(line("explorer-write-feedback", text))
             })
             .into_any_element()
     }
@@ -717,8 +1179,10 @@ impl Workbench {
         } else {
             div().size(m.px(12.0)).into_any_element()
         };
+        let group = SharedString::from(format!("explorer-row-{}", id.0));
         let element = div()
             .id(key.clone())
+            .group(group.clone())
             .role(gpui::Role::TreeItem)
             .aria_label(SharedString::from(node.name.clone()))
             .aria_level(row.level)
@@ -747,9 +1211,9 @@ impl Workbench {
             .when(live && focused, |el| {
                 el.track_focus(&self.explorer.tree_focus)
                     .focus_visible(move |s| s.border_color(accent))
-                    .on_key_down(
-                        cx.listener(|this, e: &KeyDownEvent, _, cx| this.explorer_key(e, cx)),
-                    )
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        this.explorer_key(e, window, cx)
+                    }))
             })
             .when(live, |el| {
                 el.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
@@ -772,7 +1236,60 @@ impl Workbench {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(SharedString::from(node.name.clone())),
-            );
+            )
+            // `.explorer-row-rename`: a file row's pencil, shown on hover or focus.
+            .when(kind == NodeKind::File, |el| {
+                let reason = write::rename_reason(disabled || !live, Some(kind));
+                let pencil = SharedString::from(format!("explorer-rename-{}", id.0));
+                let label = SharedString::from(format!("Renomear {}", node.name));
+                let tip = reason.map_or_else(|| label.clone(), SharedString::from);
+                el.child(
+                    div()
+                        .ml_auto()
+                        .flex_none()
+                        .opacity(if focused && live && self.explorer.tree_focused {
+                            1.0
+                        } else {
+                            0.0
+                        })
+                        .group_hover(group.clone(), |s| s.opacity(1.0))
+                        .child(titled(
+                            div()
+                                .id(pencil.clone())
+                                .role(gpui::Role::Button)
+                                .aria_label(label)
+                                .flex()
+                                .items_center()
+                                .px(m.px(3.0))
+                                .py(m.px(1.0))
+                                .rounded(m.px(4.0))
+                                .when(reason.is_some(), |el| el.opacity(0.5))
+                                .when(reason.is_none() && live, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| s.bg(t.control_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.explorer.session.set_focus(Some(id));
+                                                window.focus(&this.explorer.tree_focus, cx);
+                                                this.explorer_prompt(
+                                                    Mutation::RenameFile,
+                                                    Some(id),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                })
+                                .child(icon("pencil-square", m).size(14.0).color(t.text)),
+                            pencil,
+                            Some(tip),
+                        )),
+                )
+            });
         titled(element, key, Some(title.into())).into_any_element()
     }
 
@@ -828,8 +1345,152 @@ impl Workbench {
                 .collect::<Vec<_>>(),
             "focus": focus,
             "error": session.error(),
+            "notice": session.mutation_notice(),
             "busy": self.explorer.busy,
             "git": self.explorer.has_git,
         })
+    }
+
+    /// The trace's view of the remembered project: the preference, the remembered folder's
+    /// name (never its path), the metadata error and the notice.
+    pub(crate) fn trace_workspace(&self) -> serde_json::Value {
+        self.explorer
+            .workspace
+            .as_ref()
+            .map_or(serde_json::Value::Null, |status| {
+                serde_json::json!({
+                    "remember": status.remember,
+                    "recovery": status.recovery.as_ref().map(|r| r.name.as_str()),
+                    "error": status.error.is_some(),
+                    "notice": status.notice,
+                })
+            })
+    }
+
+    /// The trace's view of the name form: the operation and the field's text.
+    pub(crate) fn trace_form(&self, cx: &gpui::App) -> serde_json::Value {
+        self.explorer
+            .form
+            .as_ref()
+            .map_or(serde_json::Value::Null, |form| {
+                serde_json::json!({
+                    "operation": form.operation.as_str(),
+                    "name": self.explorer.form_field.read(cx).text(),
+                    "submitting": form.submitting,
+                })
+            })
+    }
+
+    /// The name form (`Dialog` with `.explorer-name-form`): the title, the location, the
+    /// labelled field with its initial focus, the validation line, Cancelar and the submit.
+    pub(crate) fn explorer_form_dialog(
+        &self,
+        m: Metrics,
+        t: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let form = self.explorer.form.as_ref()?;
+        if self.explorer.session.root().map(|root| root.id) != Some(form.root) {
+            return None;
+        }
+        let operation = form.operation;
+        let field = self.explorer.form_field.read(cx);
+        let name = field.text().to_owned();
+        let focused = field.is_focused(window);
+        let message = write::form_message(operation, &form.original, &name);
+        let valid = write::form_valid(operation, &form.original, &name);
+        let submitting = form.submitting;
+        let view = cx.entity().downgrade();
+        let dismiss = move |window: &mut Window, cx: &mut gpui::App| {
+            let _ = view.update(cx, |this, cx| this.explorer_form_close(window, cx));
+        };
+        let ring = t.ring;
+        // `.explorer-name-form`: a grid with `gap: .7rem`; the label is a grid with
+        // `gap: .3rem`. The reference's dialog text renders semibold.
+        let body = div()
+            .id("explorer-name-form")
+            .flex()
+            .flex_col()
+            .gap(m.px(11.2))
+            .text_size(m.px(13.0))
+            .line_height(m.px(18.0))
+            .font_weight(css_weight(600.0))
+            .child(div().whitespace_normal().child(format!(
+                "{}{}",
+                operation.location(),
+                form.path
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(m.px(4.8))
+                    .child(operation.field())
+                    .child(
+                        // A borderless input: the focus ring is the browser's 2px outline,
+                        // 2px outside the field.
+                        div()
+                            .relative()
+                            .h(m.px(18.0))
+                            .when(focused, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(m.px(-4.0))
+                                        .left(m.px(-4.0))
+                                        .right(m.px(-4.0))
+                                        .bottom(m.px(-4.0))
+                                        .border(m.px(2.0))
+                                        .border_color(ring),
+                                )
+                            })
+                            .child(self.explorer.form_field.clone()),
+                    ),
+            )
+            .when_some(message, |el, message| {
+                el.child(
+                    div()
+                        .id("explorer-name-status")
+                        .role(gpui::Role::Status)
+                        .whitespace_normal()
+                        .child(message),
+                )
+            });
+        let footer = div()
+            .mt(m.px(22.0))
+            .flex()
+            .justify_end()
+            .items_center()
+            .gap(m.px(9.0))
+            .child(
+                dialog_button(
+                    "explorer-name-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                )
+                .disabled(submitting)
+                .on_click(cx.listener(|this, _, window, cx| this.explorer_form_close(window, cx))),
+            )
+            .child(
+                dialog_button(
+                    "explorer-name-submit",
+                    operation.submit(),
+                    DialogButtonKind::Primary,
+                )
+                .disabled(self.explorer_disabled() || !valid)
+                .on_click(cx.listener(|this, _, _, cx| this.explorer_form_submit(cx))),
+            );
+        let focus = gpui::Focusable::focus_handle(self.explorer.form_field.read(cx), cx);
+        Some(
+            // The reference's `Dialog` passes its title and close label through `t()`.
+            dialog("explorer-name-dialog", crate::i18n::t(operation.title()))
+                .close_label(crate::i18n::t("Fechar"))
+                .initial_focus(&focus)
+                .on_dismiss(dismiss)
+                .child(body)
+                .child(footer)
+                .into_any_element(),
+        )
     }
 }

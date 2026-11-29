@@ -1,26 +1,57 @@
-//! The host's only native calls, all read-only queries:
+//! The host's only native calls:
 //! - the Windows "Animation effects" setting, which Chromium maps to `prefers-reduced-motion`;
 //! - the user's display language (`GetUserDefaultUILanguage`), which stands in for the
 //!   browser language of the reference's "Idioma do navegador";
 //! - the local wall-clock hour and minute of an instant (`SystemTimeToTzSpecificLocalTime`
 //!   with the current time-zone rules), for the notification times that `Intl` formats in the
 //!   reference;
-//! - the identity of a file system object ([`file_identity`]: volume serial number, file
-//!   index, creation time and hard link count), which the Explorer's navigation grant freezes
-//!   and compares like the reference's `lstat` `dev`/`ino`/`birthtimeNs`.
+//! - the identity of a file system object ([`file_identity`], and [`handle_identity`] for a
+//!   file the host already opened: volume serial number, file index, creation time and hard
+//!   link count), which the Explorer's navigation grant and the remembered-project file
+//!   freeze and compare like the reference's `lstat` `dev`/`ino`/`birthtimeNs`;
+//! - the Explorer's one native write that the standard library cannot express:
+//!   [`rename_no_replace`], a rename that never replaces an existing name, on a handle that
+//!   is checked to be the expected file first;
+//! - the restore consent ([`confirm`]), a modal task dialog owned by the app window, and the
+//!   window that owns it ([`active_window`]).
 //!
-//! One piece of user-derived input crosses the boundary: the path given to [`file_identity`],
-//! a folder the user picked or an entry the Explorer listed below it, in the verbatim
-//! `\\?\C:\...` form the host uses for every Explorer call. It becomes a NUL-terminated
-//! UTF-16 buffer (a path with an interior NUL is refused before any call) and is opened
-//! with `CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
-//! FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+//! User-derived input crosses the boundary only as paths and dialog text. A path is a
+//! folder the user picked or an entry the Explorer listed below it, in the verbatim
+//! `\\?\C:\...` form the host uses for every Explorer call; it becomes a NUL-terminated
+//! UTF-16 buffer (a path with an interior NUL is refused before any call).
+//!
+//! [`file_identity`] opens the object with `CreateFileW(path, 0, FILE_SHARE_READ |
+//! FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
 //! FILE_FLAG_OPEN_REPARSE_POINT, null)`: no read, write or delete right is requested, nothing
 //! is created or truncated, a link or junction is opened as itself rather than followed, and
 //! sharing leaves every right to other processes. The one handle is queried with
 //! `GetFileInformationByHandle` and always closed by its guard (`CloseHandle`), on success
-//! and on failure. Every other buffer is a fixed-size struct on the caller's stack, and the
-//! results are plain values.
+//! and on failure.
+//!
+//! [`pin_folder`] holds the receiving folder of a write open as itself with the listing
+//! right and without sharing delete access, so it cannot be renamed, moved or deleted while
+//! held, after checking on that handle that it is a plain directory (not a reparse point)
+//! with the expected identity.
+//!
+//! [`rename_no_replace`] requires a new name that is one bare component and a source that is
+//! a direct child of the held folder. It opens the source like [`file_identity`] but with
+//! the `DELETE` right (which a rename needs, and which fails with a sharing violation while
+//! another process holds the file without `FILE_SHARE_DELETE`), checks on that very handle
+//! that it is still the expected single-link regular file (same volume, index and creation
+//! time, not a directory and not a reparse point) whose own name is the held folder's name
+//! plus the source's, and only then renames that handle with
+//! `SetFileInformationByHandle(FileRenameInfo)` and `ReplaceIfExists = FALSE`: an existing
+//! destination, including one created after the Explorer's checks, fails with
+//! `ERROR_ALREADY_EXISTS` and nothing is replaced. Win32 refuses a `RootDirectory` there
+//! (`ERROR_INVALID_PARAMETER`), so the destination is the held folder's path plus the bare
+//! name, built here; afterwards the renamed handle's name must be the held folder's current
+//! name plus the new name, or the outcome is unconfirmed. The rename buffer is built on the
+//! heap with its exact length.
+//!
+//! [`confirm`] fills a `TASKDIALOGCONFIG` (packed, as `commctrl.h` declares it) whose strings
+//! live in local buffers for the whole call, and blocks until the dialog closes; the host
+//! calls it on a thread of its own, never on the UI thread. Every other buffer is a
+//! fixed-size struct on the caller's stack, and the results are plain values.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
@@ -32,6 +63,8 @@ mod windows {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SystemParametersInfoW(action: u32, param: u32, value: *mut c_void, win_ini: u32) -> i32;
+        fn GetActiveWindow() -> *mut c_void;
+        fn IsWindow(window: *mut c_void) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -47,6 +80,19 @@ mod windows {
         ) -> *mut c_void;
         fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
         -> i32;
+        fn SetFileInformationByHandle(
+            file: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn GetLastError() -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetUserDefaultUILanguage() -> u16;
         fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *mut SystemTime) -> i32;
@@ -54,6 +100,18 @@ mod windows {
             time_zone: *const c_void,
             universal: *const SystemTime,
             local: *mut SystemTime,
+        ) -> i32;
+    }
+
+    // `comctl32.dll` version 6 (the application manifest selects it; GPUI's own prompts use
+    // the same entry point).
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn TaskDialogIndirect(
+            config: *const TaskDialogConfig,
+            button: *mut i32,
+            radio: *mut i32,
+            verification: *mut i32,
         ) -> i32;
     }
 
@@ -95,14 +153,85 @@ mod windows {
         file_index_low: u32,
     }
 
+    /// `FILE_BASIC_INFO`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileBasicInfo {
+        creation_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
+        change_time: u64,
+        file_attributes: u32,
+    }
+
+    /// `TASKDIALOG_BUTTON` (`commctrl.h` packs the task dialog structures to 1 byte).
+    #[repr(C, packed(1))]
+    struct TaskDialogButton {
+        id: i32,
+        text: *const u16,
+    }
+
+    /// `TASKDIALOGCONFIG`, packed like `commctrl.h`; the icon unions are their pointer form.
+    #[repr(C, packed(1))]
+    struct TaskDialogConfig {
+        size: u32,
+        parent: *mut c_void,
+        instance: *mut c_void,
+        flags: u32,
+        common_buttons: u32,
+        title: *const u16,
+        main_icon: *const u16,
+        main_instruction: *const u16,
+        content: *const u16,
+        button_count: u32,
+        buttons: *const TaskDialogButton,
+        default_button: i32,
+        radio_count: u32,
+        radios: *const TaskDialogButton,
+        default_radio: i32,
+        verification: *const u16,
+        expanded_information: *const u16,
+        expanded_control: *const u16,
+        collapsed_control: *const u16,
+        footer_icon: *const u16,
+        footer: *const u16,
+        callback: *const c_void,
+        callback_data: isize,
+        width: u32,
+    }
+
+    // The documented x64 size of `TASKDIALOGCONFIG`.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<TaskDialogConfig>() == 160);
+
     const FILE_SHARE_READ: u32 = 0x1;
     const FILE_SHARE_WRITE: u32 = 0x2;
     const FILE_SHARE_DELETE: u32 = 0x4;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// The standard right a rename needs on the source.
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileRenameInfo`.
+    const FILE_RENAME_INFO: i32 = 3;
+    const ERROR_INVALID_NAME: u32 = 123;
+    /// The listing right (`FILE_READ_DATA` on a directory).
+    const FILE_LIST_DIRECTORY: u32 = 0x1;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileBasicInfo` and `FileNameInfo`.
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    const FILE_NAME_INFO_CLASS: i32 = 2;
+    const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
+    const TDF_POSITION_RELATIVE_TO_WINDOW: u32 = 0x1000;
+    const TDF_SIZE_TO_CONTENT: u32 = 0x0100_0000;
+    /// `TD_INFORMATION_ICON` (`MAKEINTRESOURCEW(-3)`).
+    const TD_INFORMATION_ICON: usize = 0xFFFD;
+    /// The custom buttons' ids (`IDOK` and friends stay below 100).
+    const CONFIRM_ID: i32 = 100;
+    const CANCEL_ID: i32 = 101;
 
-    /// An open handle, closed when dropped whatever path the query took.
+    /// An open handle, closed when dropped whatever path the call took.
     struct Handle(*mut c_void);
 
     impl Drop for Handle {
@@ -113,19 +242,20 @@ mod windows {
         }
     }
 
-    /// `wide` is NUL-terminated without an interior NUL (see `super::wide_path`).
-    pub fn file_identity(wide: &[u16]) -> Option<super::Identity> {
+    /// Opens the object at `wide` as itself (a link is not followed), with `access` and
+    /// `share`; the error code on failure. `wide` must be NUL-terminated without an interior
+    /// NUL (see `super::wide_path`).
+    fn open_shared(wide: &[u16], access: u32, share: u32) -> Result<Handle, u32> {
         if wide.last() != Some(&0) || wide[..wide.len() - 1].contains(&0) {
-            return None;
+            return Err(ERROR_INVALID_NAME);
         }
         // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer; the security attributes and
-        // the template are null ("none"); no access right is requested and OPEN_EXISTING
-        // never creates or truncates.
+        // the template are null ("none"); OPEN_EXISTING never creates or truncates.
         let raw = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                access,
+                share,
                 core::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -134,21 +264,353 @@ mod windows {
         };
         // `INVALID_HANDLE_VALUE` is -1; a null handle is never valid either.
         if raw.is_null() || raw as isize == -1 {
+            // SAFETY: takes no arguments; reads this thread's last error.
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(Handle(raw))
+    }
+
+    /// [`open_shared`] with full sharing.
+    fn open(wide: &[u16], access: u32) -> Result<Handle, u32> {
+        open_shared(
+            wide,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    /// The identity and attributes of an open handle.
+    fn query(handle: *mut c_void) -> Option<(super::Identity, u32)> {
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: the caller guarantees `handle` is open for the duration of the call; `info`
+        // is a live, aligned local of the documented `#[repr(C)]` layout, which the call
+        // fills.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) } != 0;
+        ok.then(|| {
+            (
+                super::Identity {
+                    volume_serial: info.volume_serial_number,
+                    file_index: (u64::from(info.file_index_high) << 32)
+                        | u64::from(info.file_index_low),
+                    creation_time: (u64::from(info.creation_time.high) << 32)
+                        | u64::from(info.creation_time.low),
+                    links: info.number_of_links,
+                },
+                info.file_attributes,
+            )
+        })
+    }
+
+    /// The identity, attributes and change time (`FILE_BASIC_INFO.ChangeTime`) of an open
+    /// handle.
+    fn stamp(handle: *mut c_void) -> Option<super::Stamp> {
+        let (identity, attributes) = query(handle)?;
+        let mut basic = FileBasicInfo::default();
+        // SAFETY: the handle is open; `basic` is a live, aligned local of the documented
+        // `FILE_BASIC_INFO` layout and `size` is its exact size; the call fills it.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_BASIC_INFO_CLASS,
+                (&mut basic as *mut FileBasicInfo).cast(),
+                core::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        } != 0;
+        ok.then_some(super::Stamp {
+            identity,
+            attributes,
+            change_time: basic.change_time,
+        })
+    }
+
+    /// The volume-relative name of an open handle (`FILE_NAME_INFO`, e.g. `\proj\a.txt`).
+    fn handle_name(handle: *mut c_void) -> Option<Vec<u16>> {
+        // `FileNameLength` (bytes) then the name; 32,767 UTF-16 units at most.
+        let mut buffer = vec![0u32; 1 + 32_768 / 2];
+        let size = u32::try_from(buffer.len() * 4).ok()?;
+        // SAFETY: the handle is open; `buffer` is a live, 4-byte aligned buffer of `size`
+        // bytes, which the call fills with one `FILE_NAME_INFO`.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_NAME_INFO_CLASS,
+                buffer.as_mut_ptr().cast(),
+                size,
+            )
+        } != 0;
+        if !ok {
             return None;
         }
-        let handle = Handle(raw);
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: the handle is open; `info` is a live, aligned local of the documented
-        // `#[repr(C)]` layout, which the call fills.
-        let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) } != 0;
-        drop(handle);
-        ok.then(|| super::Identity {
-            volume_serial: info.volume_serial_number,
-            file_index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
-            creation_time: (u64::from(info.creation_time.high) << 32)
-                | u64::from(info.creation_time.low),
-            links: info.number_of_links,
+        let bytes: Vec<u8> = buffer.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let length = u32::from_ne_bytes(bytes[..4].try_into().ok()?) as usize;
+        let name = bytes.get(4..4 + length)?;
+        Some(
+            name.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_ne_bytes(*pair))
+                .collect(),
+        )
+    }
+
+    /// No access right is requested.
+    pub fn file_identity(wide: &[u16]) -> Option<super::Identity> {
+        let handle = open(wide, 0).ok()?;
+        query(handle.0).map(|(identity, _)| identity)
+    }
+
+    /// `handle` is the raw handle of a `std::fs::File` the caller keeps open.
+    pub fn handle_identity(handle: *mut c_void) -> Option<super::Identity> {
+        query(handle).map(|(identity, _)| identity)
+    }
+
+    /// The stamp of the object at `wide`, opened as itself without any access right.
+    pub fn file_stamp(wide: &[u16]) -> Option<super::Stamp> {
+        let handle = open(wide, 0).ok()?;
+        stamp(handle.0)
+    }
+
+    /// `handle` is the raw handle of a `std::fs::File` the caller keeps open.
+    pub fn handle_stamp(handle: *mut c_void) -> Option<super::Stamp> {
+        stamp(handle)
+    }
+
+    /// A folder held open as itself: it cannot be renamed, moved or deleted while held
+    /// (its handle reads the listing and does not share delete access); a rename's source
+    /// and destination are checked against it.
+    pub struct FolderPin {
+        handle: Handle,
+        /// The verbatim path it was opened with, without its NUL.
+        path: Vec<u16>,
+        /// Its volume-relative name, read from the handle.
+        name: Vec<u16>,
+    }
+
+    /// See `super::pin_folder`.
+    pub fn pin_folder(wide: &[u16], expected: super::Identity) -> Option<FolderPin> {
+        let handle = open_shared(
+            wide,
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )
+        .ok()?;
+        let (actual, attributes) = query(handle.0)?;
+        let same = actual.volume_serial == expected.volume_serial
+            && actual.file_index == expected.file_index
+            && actual.creation_time == expected.creation_time;
+        if !same
+            || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return None;
+        }
+        let name = handle_name(handle.0)?;
+        Some(FolderPin {
+            handle,
+            path: wide[..wide.len() - 1].to_vec(),
+            name,
         })
+    }
+
+    const SEPARATOR: u16 = b'\\' as u16;
+
+    /// `parent` + `\` + `child` (no doubled separator after a volume root).
+    fn joined(parent: &[u16], child: &[u16]) -> Vec<u16> {
+        let mut out = parent.to_vec();
+        if out.last() != Some(&SEPARATOR) {
+            out.push(SEPARATOR);
+        }
+        out.extend_from_slice(child);
+        out
+    }
+
+    /// Case-insensitive equality of two UTF-16 names (`toLowerCase()`).
+    fn same_name(a: &[u16], b: &[u16]) -> bool {
+        String::from_utf16_lossy(a).to_lowercase() == String::from_utf16_lossy(b).to_lowercase()
+    }
+
+    /// One bare component: not empty, no NUL, separator, `:`, `.` or `..`.
+    fn bare(name: &[u16]) -> bool {
+        let dot = u16::from(b'.');
+        !name.is_empty()
+            && !name
+                .iter()
+                .any(|&u| u == 0 || u == SEPARATOR || u == u16::from(b'/') || u == u16::from(b':'))
+            && name != [dot]
+            && name != [dot, dot]
+    }
+
+    /// See `super::rename_no_replace`. `source` is NUL-terminated; `name` is not.
+    pub fn rename_no_replace(
+        pin: &FolderPin,
+        source: &[u16],
+        name: &[u16],
+        expected: super::Identity,
+    ) -> super::RenameOutcome {
+        use super::RenameOutcome;
+        // The new name is one bare component, and the source is a direct child of the
+        // pinned folder, both by its path and by its handle's name.
+        if !bare(name) || source.last() != Some(&0) {
+            return RenameOutcome::Denied;
+        }
+        let source_path = &source[..source.len() - 1];
+        let Some(base) = source_path
+            .strip_prefix(joined(&pin.path, &[]).as_slice())
+            .filter(|base| bare(base))
+        else {
+            return RenameOutcome::Denied;
+        };
+        // Nothing can have changed before the handle is open and checked.
+        let Ok(handle) = open(source, DELETE) else {
+            return RenameOutcome::Denied;
+        };
+        let Some((actual, attributes)) = query(handle.0) else {
+            return RenameOutcome::Denied;
+        };
+        if actual.volume_serial != expected.volume_serial
+            || actual.file_index != expected.file_index
+            || actual.creation_time != expected.creation_time
+            || actual.links != 1
+            || attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return RenameOutcome::Denied;
+        }
+        if !handle_name(handle.0).is_some_and(|n| same_name(&n, &joined(&pin.name, base))) {
+            return RenameOutcome::Denied;
+        }
+        // The destination is the pinned folder's own path plus the bare name, built here.
+        // `SetFileInformationByHandle` refuses a `RootDirectory` (ERROR_INVALID_PARAMETER for
+        // `FileRenameInfo` and `FileRenameInfoEx`), so the new name is a full path; the
+        // folder stays held meanwhile and the landing is verified on the handles below.
+        let mut destination = joined(&pin.path, name);
+        destination.push(0);
+        // `FILE_RENAME_INFO`: the `ReplaceIfExists`/`Flags` union (zero: never replace), the
+        // pointer-aligned `RootDirectory` (null: `FileName` is a full path), the name length
+        // in bytes without its NUL, then the name and its NUL.
+        let pointer = core::mem::size_of::<*mut c_void>();
+        let Ok(length) = u32::try_from((destination.len() - 1) * 2) else {
+            return RenameOutcome::Denied;
+        };
+        let offset = 2 * pointer + 4;
+        let mut bytes = vec![0u8; offset + destination.len() * 2];
+        bytes[2 * pointer..2 * pointer + 4].copy_from_slice(&length.to_ne_bytes());
+        for (i, unit) in destination.iter().enumerate() {
+            bytes[offset + 2 * i..offset + 2 * i + 2].copy_from_slice(&unit.to_ne_bytes());
+        }
+        // An 8-byte aligned copy: the structure holds a pointer-sized field.
+        let mut aligned = vec![0u64; bytes.len().div_ceil(8)];
+        for (word, chunk) in aligned.iter_mut().zip(bytes.chunks(8)) {
+            let mut eight = [0u8; 8];
+            eight[..chunk.len()].copy_from_slice(chunk);
+            *word = u64::from_ne_bytes(eight);
+        }
+        let Ok(size) = u32::try_from(aligned.len() * 8) else {
+            return RenameOutcome::Denied;
+        };
+        // SAFETY: the source handle is open with DELETE access; `aligned` is a live, 8-byte
+        // aligned buffer of `size` bytes holding a complete `FILE_RENAME_INFO` (header and
+        // the NUL-terminated name), which the call only reads.
+        let ok = unsafe {
+            SetFileInformationByHandle(handle.0, FILE_RENAME_INFO, aligned.as_ptr().cast(), size)
+        } != 0;
+        if !ok {
+            // SAFETY: takes no arguments; reads this thread's last error.
+            return match unsafe { GetLastError() } {
+                80 | 183 => RenameOutcome::Exists,
+                2 | 3 | 5 | 32 | 33 => RenameOutcome::Denied,
+                _ => RenameOutcome::Unknown,
+            };
+        }
+        // The renamed file, by its own handle, is the new name inside the held folder, by
+        // the folder's handle; anything else is reported as unconfirmed.
+        let landed = match (handle_name(handle.0), handle_name(pin.handle.0)) {
+            (Some(file), Some(folder)) => {
+                same_name(&folder, &pin.name) && same_name(&file, &joined(&folder, name))
+            }
+            _ => false,
+        };
+        if landed {
+            RenameOutcome::Moved
+        } else {
+            RenameOutcome::Unknown
+        }
+    }
+
+    /// The calling thread's active window, if any.
+    pub fn active_window() -> Option<isize> {
+        // SAFETY: takes no arguments and returns a window handle by value.
+        let window = unsafe { GetActiveWindow() };
+        (!window.is_null()).then_some(window as isize)
+    }
+
+    /// See `super::confirm`. Every text buffer is NUL-terminated and outlives the call.
+    pub fn confirm(
+        owner: Option<isize>,
+        title: &[u16],
+        instruction: &[u16],
+        content: &[u16],
+        yes: &[u16],
+        no: &[u16],
+    ) -> bool {
+        // A window that closed meanwhile is not an owner.
+        // SAFETY: `IsWindow` accepts any value and only reports whether it names a window.
+        let parent = owner
+            .map(|w| w as *mut c_void)
+            .filter(|&w| unsafe { IsWindow(w) } != 0)
+            .unwrap_or(core::ptr::null_mut());
+        let buttons = [
+            TaskDialogButton {
+                id: CONFIRM_ID,
+                text: yes.as_ptr(),
+            },
+            TaskDialogButton {
+                id: CANCEL_ID,
+                text: no.as_ptr(),
+            },
+        ];
+        let config = TaskDialogConfig {
+            size: core::mem::size_of::<TaskDialogConfig>() as u32,
+            parent,
+            instance: core::ptr::null_mut(),
+            flags: TDF_ALLOW_DIALOG_CANCELLATION
+                | TDF_POSITION_RELATIVE_TO_WINDOW
+                | TDF_SIZE_TO_CONTENT,
+            common_buttons: 0,
+            title: title.as_ptr(),
+            main_icon: TD_INFORMATION_ICON as *const u16,
+            main_instruction: instruction.as_ptr(),
+            content: content.as_ptr(),
+            button_count: buttons.len() as u32,
+            buttons: buttons.as_ptr(),
+            default_button: CANCEL_ID,
+            radio_count: 0,
+            radios: core::ptr::null(),
+            default_radio: 0,
+            verification: core::ptr::null(),
+            expanded_information: core::ptr::null(),
+            expanded_control: core::ptr::null(),
+            collapsed_control: core::ptr::null(),
+            footer_icon: core::ptr::null(),
+            footer: core::ptr::null(),
+            callback: core::ptr::null(),
+            callback_data: 0,
+            width: 0,
+        };
+        let mut pressed: i32 = CANCEL_ID;
+        // SAFETY: `config` and `buttons` are live locals of the packed `commctrl.h` layouts;
+        // every string they point to is a NUL-terminated buffer borrowed for this call; the
+        // instance is null (no resource strings are used); only the pressed button is
+        // written back, to a live local; the radio and verification outputs are null.
+        let result = unsafe {
+            TaskDialogIndirect(
+                &config,
+                &mut pressed,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        // Escape, the close button and any failure answer like Cancel.
+        result >= 0 && pressed == CONFIRM_ID
     }
 
     /// Milliseconds between 1601-01-01 and 1970-01-01.
@@ -248,6 +710,181 @@ pub fn file_identity(path: &str) -> Option<Identity> {
     }
 }
 
+/// The identity of a file the host opened (`fstat`): the same fields as [`file_identity`],
+/// read from the handle itself, so a path replaced after the open cannot answer for it.
+pub fn handle_identity(file: &std::fs::File) -> Option<Identity> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        windows::handle_identity(file.as_raw_handle())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// The identity, attributes and change time of a file system object: the witness the
+/// remembered-project file compares on its path and on its open handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub identity: Identity,
+    /// `FILE_ATTRIBUTE_*`.
+    pub attributes: u32,
+    /// `FILE_BASIC_INFO.ChangeTime`: any metadata or content change moves it.
+    pub change_time: u64,
+}
+
+/// The [`Stamp`] of the object at `path`, opened as itself without any access right.
+pub fn file_stamp(path: &str) -> Option<Stamp> {
+    let wide = wide_path(path)?;
+    #[cfg(windows)]
+    {
+        windows::file_stamp(&wide)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wide;
+        None
+    }
+}
+
+/// The [`Stamp`] of a file the host opened, read from the handle itself.
+pub fn handle_stamp(file: &std::fs::File) -> Option<Stamp> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        windows::handle_stamp(file.as_raw_handle())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// A folder held open as itself for the duration of a write: while held it cannot be
+/// renamed, moved or deleted, and a rename's source and destination are checked against it.
+pub struct FolderPin {
+    #[cfg(windows)]
+    inner: windows::FolderPin,
+}
+
+/// Holds the folder at `path` (a verbatim path) open without following a link, provided it
+/// is a plain directory (not a reparse point) with identity `expected` (same volume, index
+/// and creation time), checked on the held handle.
+pub fn pin_folder(path: &str, expected: Identity) -> Option<FolderPin> {
+    let wide = wide_path(path)?;
+    #[cfg(windows)]
+    {
+        windows::pin_folder(&wide, expected).map(|inner| FolderPin { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (wide, expected);
+        None
+    }
+}
+
+/// How [`rename_no_replace`] ended, classified like the reference's rename helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameOutcome {
+    /// Renamed.
+    Moved,
+    /// The destination name exists (`ERROR_FILE_EXISTS`, `ERROR_ALREADY_EXISTS`): nothing
+    /// was replaced.
+    Exists,
+    /// Refused before anything changed: a new name that is not one bare component, a source
+    /// outside the pinned folder, a source that could not be opened for the rename or is no
+    /// longer the expected single-link regular file, or the system denied the rename (not
+    /// found, access denied, sharing or lock violation).
+    Denied,
+    /// Any other failure: the outcome cannot be confirmed.
+    Unknown,
+}
+
+/// Renames the file at `source` (a verbatim path directly inside the pinned folder) to the
+/// bare `name` in that same folder, without ever replacing an existing name, and only while
+/// `source` is still the file with identity `expected` (same volume, index and creation
+/// time, one link, not a directory or reparse point). The source's identity and its name
+/// under the pinned folder are checked on the very handle that is renamed; the destination
+/// path is the pinned folder's own path plus the bare name, and the renamed handle must end
+/// up under the pinned folder's current name (else the outcome is [`RenameOutcome::Unknown`]).
+pub fn rename_no_replace(
+    pin: &FolderPin,
+    source: &str,
+    name: &str,
+    expected: Identity,
+) -> RenameOutcome {
+    let Some(source) = wide_path(source) else {
+        return RenameOutcome::Denied;
+    };
+    let name: Vec<u16> = name.encode_utf16().collect();
+    #[cfg(windows)]
+    {
+        windows::rename_no_replace(&pin.inner, &source, &name, expected)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pin, source, name, expected);
+        RenameOutcome::Denied
+    }
+}
+
+/// The UI thread's active window (the app window while the user works in it), the owner of
+/// the restore consent. GPUI does not expose its window handle without a new dependency, so
+/// the host captures this on the UI thread when the action starts.
+pub fn active_window() -> Option<isize> {
+    #[cfg(windows)]
+    {
+        windows::active_window()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// NUL-terminated UTF-16 dialog text (an interior NUL would end the text early; it is
+/// dropped instead).
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16()
+        .filter(|&unit| unit != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// A modal task dialog owned by `owner` (disabled while it shows) with the window `title`,
+/// the main `instruction`, the `content`, and two buttons, `yes` and `no`, where `no` is the
+/// default and Escape or closing answers it. Blocks until the dialog closes: call it on a
+/// thread of its own, never on the UI thread. True only for `yes`.
+pub fn confirm(
+    owner: Option<isize>,
+    title: &str,
+    instruction: &str,
+    content: &str,
+    yes: &str,
+    no: &str,
+) -> bool {
+    #[cfg(windows)]
+    {
+        windows::confirm(
+            owner,
+            &wide_text(title),
+            &wide_text(instruction),
+            &wide_text(content),
+            &wide_text(yes),
+            &wide_text(no),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, wide_text(title), instruction, content, yes, no);
+        false
+    }
+}
+
 /// True when the Windows display language is Portuguese.
 pub fn portuguese_ui() -> bool {
     #[cfg(windows)]
@@ -319,5 +956,197 @@ mod identity_tests {
         assert!(a.links >= 1);
         let missing = format!("{dir}\\geppio-identity-missing-7f3a");
         assert_eq!(file_identity(&missing), None);
+    }
+
+    /// A disposable folder under the canonical temp folder. A junction made inside is
+    /// unlinked with `rmdir` (never a recursive delete through it) before the folder itself
+    /// is removed; if one cannot be unlinked, everything is left in place.
+    #[cfg(windows)]
+    struct Scratch {
+        root: std::path::PathBuf,
+        junctions: Vec<std::path::PathBuf>,
+    }
+
+    #[cfg(windows)]
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "geppio-platform-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let root = std::fs::canonicalize(std::env::temp_dir())
+                .expect("temp")
+                .join(unique);
+            std::fs::create_dir(&root).expect("scratch");
+            Self {
+                root,
+                junctions: Vec::new(),
+            }
+        }
+        /// The verbatim spelling of a child (canonical paths already carry the prefix).
+        fn path(&self, name: &str) -> String {
+            self.root.join(name).to_str().expect("unicode").to_owned()
+        }
+        /// `mklink /J link target`, both relative to the scratch folder.
+        fn junction(&mut self, link: &str, target: &str) -> bool {
+            let plain = |p: std::path::PathBuf| {
+                let text = p.to_str().expect("unicode").to_owned();
+                text.strip_prefix(r"\\?\")
+                    .map(str::to_owned)
+                    .unwrap_or(text)
+            };
+            let (link, target) = (self.root.join(link), self.root.join(target));
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(plain(link.clone()))
+                .arg(plain(target))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if made {
+                self.junctions.push(link);
+            }
+            made
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for link in self.junctions.drain(..) {
+                let text = link.to_str().unwrap_or_default();
+                let plain = text.strip_prefix(r"\\?\").unwrap_or(text).to_owned();
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "rmdir"])
+                    .arg(plain)
+                    .status();
+                if std::fs::symlink_metadata(&link).is_ok() {
+                    // The junction is still there: leave everything rather than recurse.
+                    return;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn renames_never_replace_and_check_the_identity_on_the_handle() {
+        let scratch = Scratch::new("rename");
+        let folder = scratch.root.to_str().expect("unicode").to_owned();
+        let (a, b, c) = (
+            scratch.path("a.txt"),
+            scratch.path("b.txt"),
+            scratch.path("c.txt"),
+        );
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let file = std::fs::File::open(&a).unwrap();
+        let id = handle_identity(&file).expect("handle identity");
+        let stamp = handle_stamp(&file).expect("handle stamp");
+        drop(file);
+        assert_eq!(file_identity(&a), Some(id));
+        assert_eq!(file_stamp(&a), Some(stamp));
+        let pin = pin_folder(&folder, file_identity(&folder).unwrap()).expect("pin");
+        // An existing destination is never replaced, in any case.
+        assert_eq!(
+            rename_no_replace(&pin, &a, "b.txt", id),
+            RenameOutcome::Exists
+        );
+        assert_eq!(
+            rename_no_replace(&pin, &a, "B.TXT", id),
+            RenameOutcome::Exists
+        );
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        // Another file's identity is refused before anything changes.
+        let other = file_identity(&b).unwrap();
+        assert_eq!(
+            rename_no_replace(&pin, &a, "c.txt", other),
+            RenameOutcome::Denied
+        );
+        assert!(std::fs::symlink_metadata(&c).is_err());
+        // The new name is one bare component.
+        for name in [
+            "",
+            ".",
+            "..",
+            r"sub\x.txt",
+            "sub/x.txt",
+            "x:stream",
+            r"..\x.txt",
+        ] {
+            assert_eq!(
+                rename_no_replace(&pin, &a, name, id),
+                RenameOutcome::Denied,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            rename_no_replace(&pin, &a, "c.txt", id),
+            RenameOutcome::Moved
+        );
+        assert!(std::fs::symlink_metadata(&a).is_err());
+        assert_eq!(file_identity(&c), Some(id));
+        assert_eq!(
+            rename_no_replace(&pin, &a, "d.txt", id),
+            RenameOutcome::Denied
+        );
+        // A hard-linked file is not renamed.
+        let link = scratch.path("link.txt");
+        if std::fs::hard_link(&c, &link).is_ok() {
+            let linked = file_identity(&c).unwrap();
+            assert_eq!(linked.links, 2);
+            assert_eq!(
+                rename_no_replace(&pin, &c, "d.txt", linked),
+                RenameOutcome::Denied
+            );
+        }
+    }
+
+    /// The rename lands in the pinned folder; a source outside it is refused; a folder
+    /// swapped for a junction (or another folder) behind the same path is never pinned.
+    #[cfg(windows)]
+    #[test]
+    fn renames_resolve_against_the_verified_parent_only() {
+        let mut scratch = Scratch::new("parent");
+        let (real, other) = (scratch.path("real"), scratch.path("other"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let (a, outside) = (scratch.path(r"real\a.txt"), scratch.path(r"other\o.txt"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&outside, b"o").unwrap();
+        let (real_id, a_id) = (file_identity(&real).unwrap(), file_identity(&a).unwrap());
+        let outside_id = file_identity(&outside).unwrap();
+        let pin = pin_folder(&real, real_id).expect("pin");
+        // A pinned folder cannot be renamed away meanwhile.
+        assert!(std::fs::rename(&real, scratch.path("moved")).is_err());
+        assert_eq!(
+            rename_no_replace(&pin, &outside, "x.txt", outside_id),
+            RenameOutcome::Denied
+        );
+        assert_eq!(
+            rename_no_replace(&pin, &a, "b.txt", a_id),
+            RenameOutcome::Moved
+        );
+        assert_eq!(
+            std::fs::read(scratch.path(r"real\b.txt")).ok(),
+            Some(b"a".to_vec())
+        );
+        assert!(std::fs::symlink_metadata(scratch.path(r"other\b.txt")).is_err());
+        drop(pin);
+        // Another identity at the path is refused.
+        assert!(pin_folder(&other, real_id).is_none());
+        // The folder swapped for a junction to another folder.
+        std::fs::rename(&real, scratch.path("real-old")).unwrap();
+        if scratch.junction("real", "other") {
+            assert!(pin_folder(&real, real_id).is_none());
+            let other_id = file_identity(&other).unwrap();
+            assert!(pin_folder(&real, other_id).is_none());
+        }
     }
 }

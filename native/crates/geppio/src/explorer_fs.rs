@@ -1,12 +1,17 @@
-//! The Explorer's operating-system side: the four read-only calls of
-//! [`ExplorerFs`] over the standard library and [`crate::platform::file_identity`], the
-//! bridge that serves an [`ExplorerSession`] from the [`DirectoryStore`] grant, and the one
-//! operation the host runs off the UI thread at a time ([`run`]).
+//! The Explorer's operating-system side: the four read-only calls of [`ExplorerFs`] over
+//! the standard library and [`crate::platform::file_identity`], the bridge that serves an
+//! [`ExplorerSession`] from the [`DirectoryStore`] grant, the three writes ([`write`]), the
+//! remembered-project flows (open, close, configure, forget, restore and the window close)
+//! and the one operation the host runs off the UI thread at a time ([`run`]).
 //!
-//! Nothing here writes, creates, renames or deletes: `lstat` is `symlink_metadata` plus the
-//! identity query (which opens the object itself with no access right), `realpath` is
-//! `canonicalize`, and listing is `read_dir`. Paths stay in the store; the session and the UI
-//! only see names and ids.
+//! Reading: `lstat` is `symlink_metadata` plus the identity query (which opens the object
+//! itself with no access right), `realpath` is `canonicalize`, and listing is `read_dir`.
+//! Writing (`main/explorer-write.ts`): an empty file by exclusive creation
+//! (`create_new`), a folder by non-recursive `create_dir`, and a file rename by
+//! [`crate::platform::rename_no_replace`]; each one inside the selected folder, after the
+//! grant revalidated the folder's (and the renamed file's) identity chain, and verified
+//! afterwards. Nothing is deleted, and an unverified outcome is reported, never rolled back.
+//! Paths stay in the store; the session and the UI only see names and ids.
 //!
 //! Every host call receives the same verbatim spelling (`\\?\` + the drive path the core
 //! validated), so the standard library and the identity query always name the same object,
@@ -15,11 +20,17 @@
 use std::path::{Path, PathBuf};
 
 use geppio_core::explorer::listing::{Stat, StatKind};
-use geppio_core::explorer::names::RawName;
+use geppio_core::explorer::names::{RawName, valid_basename};
+use geppio_core::explorer::store::{self, Expect};
+use geppio_core::explorer::write;
 use geppio_core::explorer::{
     DirectoryStore, ExplorerBridge, ExplorerError, ExplorerFs, ExplorerNode, ExplorerSession,
-    NodeId, NodeKind,
+    Mutation, NodeId, NodeKind, Receipt, WriteRefusal,
 };
+use geppio_core::workspace::{self, Project};
+
+use crate::platform::RenameOutcome;
+use crate::workspace_fs::Memory;
 
 /// The verbatim form of a drive path (`C:\x` → `\\?\C:\x`). The core only hands out
 /// lexical drive paths; anything else is refused rather than guessed.
@@ -115,16 +126,20 @@ fn plain_path(path: &Path) -> Option<String> {
     drive.then(|| text.to_owned())
 }
 
-/// Whether choosing `project` would expose a protected folder (an app profile): `project`
-/// is that folder or one of its ancestors. Windows paths compare without regard to case and
-/// lexically, like the reference's `path.relative(project, profile)`; the canonical
-/// spellings of the protected folders join the list beforehand ([`protected_spellings`]).
-pub fn contains_protected(project: &str, protected: &[String]) -> bool {
+/// Whether choosing `project` would touch a protected folder (an app profile): `project` is
+/// that folder, one of its ancestors, or lies inside it. The reference only refuses the
+/// first two for its own profile; with writes in the Explorer the native host also refuses
+/// a project inside any protected folder. Windows paths compare without regard to case and
+/// lexically; the canonical spellings of the protected folders join the list beforehand
+/// ([`protected_spellings`]).
+pub fn overlaps_protected(project: &str, protected: &[String]) -> bool {
     let fold = |p: &str| p.trim_end_matches('\\').to_lowercase();
     let project = fold(project);
     protected.iter().any(|dir| {
         let dir = fold(dir);
-        dir == project || dir.starts_with(&format!("{project}\\"))
+        dir == project
+            || dir.starts_with(&format!("{project}\\"))
+            || project.starts_with(&format!("{dir}\\"))
     })
 }
 
@@ -181,7 +196,7 @@ impl ExplorerBridge for HostBridge<'_> {
         // `WorkspaceOwner.validateSeparateStorage`: a plain error, which the Explorer shows
         // as its generic "could not read" message. Without any known profile folder the
         // check cannot hold, so every project is refused (fail closed).
-        if self.protected.is_empty() || contains_protected(&path, self.protected) {
+        if self.protected.is_empty() || overlaps_protected(&path, self.protected) {
             return Err(ExplorerError::Unavailable);
         }
         self.store.select(&path, &mut self.fs).map(Some)
@@ -191,6 +206,9 @@ impl ExplorerBridge for HostBridge<'_> {
     }
     fn release(&mut self, root: NodeId) -> Result<(), ExplorerError> {
         self.store.release(root)
+    }
+    fn mutate(&mut self, operation: Mutation, root: NodeId, node: NodeId, name: &str) -> Receipt {
+        write(self.store, operation, root, node, name)
     }
 }
 
@@ -211,24 +229,64 @@ impl ExplorerBridge for MemoryBridge<'_> {
     }
 }
 
-/// One Explorer operation that may read the disk.
+/// What travels with an operation: the navigation grant and the remembered project. Exactly
+/// one operation holds them at a time.
+pub struct Held {
+    pub store: DirectoryStore,
+    pub memory: Memory,
+}
+
+/// One Explorer or project operation that may touch the disk.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// Open the folder the picker returned (or the refusal of its path).
+    /// Read the remembered project once (startup): status only, nothing opens.
+    Load,
+    /// Open the folder the picker returned (or the refusal of its path), then remember it.
     Select(Result<String, ExplorerError>),
     /// Expand a folder that still needs its listing.
     Toggle(NodeId, NodeKind),
     /// List the root and the expanded folders again.
     Refresh,
+    /// "Fechar pasta" / "Fechar projeto": remember the project, then drop the grant.
+    Release,
+    /// One write from the name form.
+    Mutate {
+        operation: Mutation,
+        node: NodeId,
+        parent: Option<NodeId>,
+        name: String,
+    },
+    /// "Lembrar projeto e abas salvas".
+    Configure(bool),
+    /// "Esquecer recuperação local".
+    Forget,
+    /// "Restaurar projeto anterior", before the consent: the remembered root must be the
+    /// same folder.
+    RestoreCheck,
+    /// After the consent: the root is checked again and selected.
+    RestoreCommit(Project),
+    /// The window is closing with a project open: remember it.
+    Persist,
+}
+
+/// The consent the restore asks for: the folder's name and exact path, the remembered
+/// drafts, and the project witness the commit checks again.
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub name: String,
+    pub path: String,
+    pub unsaved: usize,
+    pub project: Project,
 }
 
 /// What a finished operation hands back to the UI thread: the session as the operation
-/// left it, the grant, and whether the open root holds a `.git` entry (`None` when the
-/// operation did not look).
+/// left it, the grant and the memory, whether the open root holds a `.git` entry (`None`
+/// when the operation did not look), and a restore's consent request.
 pub struct Outcome {
     pub session: ExplorerSession,
-    pub store: DirectoryStore,
+    pub held: Held,
     pub git: Option<bool>,
+    pub offer: Option<Offer>,
 }
 
 /// Whether the selected root holds a `.git` entry (file, folder or link), looked up
@@ -239,33 +297,179 @@ fn root_has_git(store: &DirectoryStore, root: NodeId) -> Option<bool> {
     Some(std::fs::symlink_metadata(verbatim(&git).ok()?).is_ok())
 }
 
-/// Runs `op` to completion; called on a background thread with the session copy and the
-/// grant the UI handed over.
-pub fn run(
-    op: Op,
-    mut session: ExplorerSession,
-    mut store: DirectoryStore,
-    protected: &[PathBuf],
-) -> Outcome {
+/// `WorkspaceOwner.restore` up to the consent: nothing remembered, a damaged file, an open
+/// project, a folder that is no longer a plain directory chain, a protected folder or a
+/// different identity chain refuses (the popover shows the generic refusal; the record is
+/// kept).
+fn restore_check(
+    session: &ExplorerSession,
+    store: &DirectoryStore,
+    memory: &mut Memory,
+    protected: &[String],
+) -> Option<Offer> {
+    memory.load();
+    if memory.state.error || session.root().is_some() || store.snapshot().is_some() {
+        return None;
+    }
+    let record = &memory.state.record;
+    let project = record.project.clone()?;
+    let evidence = store::inspect(&project.path, Expect::Directory, &mut HostFs).ok()?;
+    if protected.is_empty() || overlaps_protected(&project.path, protected) {
+        return None;
+    }
+    (evidence.chain == project.chain).then(|| Offer {
+        name: geppio_core::explorer::paths::basename(&project.path).to_owned(),
+        path: project.path.clone(),
+        unsaved: record.unsaved(),
+        project,
+    })
+}
+
+/// `WorkspaceOwner.restore` after the consent: the dialog never makes an old authority
+/// valid again, so the chain is compared once more, the folder is selected like an open,
+/// and the selected root must carry the remembered chain; otherwise the grant is revoked.
+fn restore_commit(
+    session: &mut ExplorerSession,
+    store: &mut DirectoryStore,
+    memory: &mut Memory,
+    project: &Project,
+    protected: &[String],
+) -> bool {
+    memory.load();
+    let record = memory.state.record.clone();
+    if memory.state.error || record.project.as_ref() != Some(project) || session.root().is_some() {
+        return false;
+    }
+    let same = store::inspect(&project.path, Expect::Directory, &mut HostFs)
+        .is_ok_and(|evidence| evidence.chain == project.chain);
+    if !same {
+        return false;
+    }
+    let mut bridge = HostBridge {
+        store,
+        fs: HostFs,
+        pick: Some(Ok(project.path.clone())),
+        protected,
+    };
+    session.select(&mut bridge);
+    let committed = session.root().is_some()
+        && store
+            .descriptor()
+            .is_some_and(|(path, chain)| path == project.path && chain == project.chain);
+    if !committed {
+        store.revoke();
+        *session = ExplorerSession::new();
+        return false;
+    }
+    // The native host has no editor yet: remembered files are not reopened.
+    memory.state.message = Some(workspace::restored_message(
+        record.files.len(),
+        0,
+        record.unsaved() > 0,
+    ));
+    true
+}
+
+/// Runs `op` to completion; called on a background thread with the session copy, the grant
+/// and the memory the UI handed over.
+pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBuf]) -> Outcome {
+    let Held {
+        mut store,
+        mut memory,
+    } = held;
     let spellings = match op {
-        Op::Select(_) => protected_spellings(protected),
+        Op::Select(_) | Op::RestoreCheck | Op::RestoreCommit(_) => protected_spellings(protected),
         _ => Vec::new(),
     };
-    let looks = !matches!(op, Op::Toggle(..));
-    {
-        let mut bridge = HostBridge {
+    let looks = matches!(op, Op::Select(_) | Op::Refresh | Op::RestoreCommit(_));
+    let mut offer = None;
+    match op {
+        Op::Load => memory.load(),
+        Op::Select(pick) => {
+            let before = session.root().map(|root| root.id);
+            let mut bridge = HostBridge {
+                store: &mut store,
+                fs: HostFs,
+                pick: Some(pick),
+                protected: &spellings,
+            };
+            session.select(&mut bridge);
+            let after = session.root().map(|root| root.id);
+            // `WorkspaceOwner.opened`: a new root clears the notice and is remembered.
+            if after.is_some() && after != before {
+                memory.load();
+                memory.state.message = None;
+                memory.persist(store.descriptor());
+            }
+        }
+        Op::Toggle(id, kind) => session.toggle(
+            id,
+            kind,
+            &mut HostBridge {
+                store: &mut store,
+                fs: HostFs,
+                pick: None,
+                protected: &spellings,
+            },
+        ),
+        Op::Refresh => session.refresh(&mut HostBridge {
             store: &mut store,
             fs: HostFs,
             pick: None,
             protected: &spellings,
-        };
-        match op {
-            Op::Select(pick) => {
-                bridge.pick = Some(pick);
-                session.select(&mut bridge);
+        }),
+        Op::Release => {
+            // `WorkspaceOwner.close`: the project is remembered first (a failure reports
+            // itself through the metadata error), then the grant drops.
+            memory.persist(store.descriptor());
+            session.release(&mut MemoryBridge(&mut store));
+            if session.root().is_none() {
+                memory.state.message = Some(workspace::PROJECT_CLOSED.to_owned());
             }
-            Op::Toggle(id, kind) => session.toggle(id, kind, &mut bridge),
-            Op::Refresh => session.refresh(&mut bridge),
+        }
+        Op::Mutate {
+            operation,
+            node,
+            parent,
+            name,
+        } => session.mutate(
+            operation,
+            node,
+            parent,
+            &name,
+            &mut HostBridge {
+                store: &mut store,
+                fs: HostFs,
+                pick: None,
+                protected: &spellings,
+            },
+        ),
+        Op::Configure(remember) => {
+            session.set_error(None);
+            if !memory.configure(remember, store.descriptor()) {
+                session.set_error(Some(workspace::REFUSED.to_owned()));
+            }
+        }
+        Op::Forget => {
+            session.set_error(None);
+            if !memory.forget() {
+                session.set_error(Some(workspace::REFUSED.to_owned()));
+            }
+        }
+        Op::RestoreCheck => {
+            session.set_error(None);
+            offer = restore_check(&session, &store, &mut memory, &spellings);
+            if offer.is_none() {
+                session.set_error(Some(workspace::REFUSED.to_owned()));
+            }
+        }
+        Op::RestoreCommit(project) => {
+            if !restore_commit(&mut session, &mut store, &mut memory, &project, &spellings) {
+                session.set_error(Some(workspace::REFUSED.to_owned()));
+            }
+        }
+        Op::Persist => {
+            memory.persist(store.descriptor());
         }
     }
     let git = session
@@ -275,34 +479,257 @@ pub fn run(
         .and_then(|root| root_has_git(&store, root));
     Outcome {
         session,
-        store,
+        held: Held { store, memory },
         git,
+        offer,
     }
+}
+
+/// The identity a frozen chain recorded for its first object (`volume:index:creation`).
+fn frozen_identity(chain: &str) -> Option<crate::platform::Identity> {
+    let mut parts = chain.split('/').next()?.split(':');
+    let identity = crate::platform::Identity {
+        volume_serial: parts.next()?.parse().ok()?,
+        file_index: parts.next()?.parse().ok()?,
+        creation_time: parts.next()?.parse().ok()?,
+        links: 1,
+    };
+    parts.next().is_none().then_some(identity)
+}
+
+/// The text form of an identity in a chain (the reference's `dev:ino:birthtimeNs`).
+fn identity_text(id: crate::platform::Identity) -> String {
+    format!(
+        "{}:{}:{}",
+        id.volume_serial, id.file_index, id.creation_time
+    )
+}
+
+/// Why a write attempt stopped.
+enum Fail {
+    Explorer(ExplorerError),
+    Exists,
+    Io(std::io::Error),
+}
+
+impl From<ExplorerError> for Fail {
+    fn from(error: ExplorerError) -> Self {
+        Fail::Explorer(error)
+    }
+}
+
+impl From<WriteRefusal> for Fail {
+    fn from(refusal: WriteRefusal) -> Self {
+        match refusal {
+            WriteRefusal::Explorer(error) => Fail::Explorer(error),
+            WriteRefusal::Exists => Fail::Exists,
+        }
+    }
+}
+
+/// The operating-system refusals that prove nothing was written (`knownRefusal`).
+fn known_refusal(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        AlreadyExists
+            | PermissionDenied
+            | NotFound
+            | NotADirectory
+            | IsADirectory
+            | ReadOnlyFilesystem
+            | InvalidFilename
+            | InvalidInput
+    )
+}
+
+/// `mutateExplorer` (`main/explorer-write.ts`) for the native host: one create-file,
+/// create-directory or rename-file through the grant, with the reference's checks and
+/// receipts. There is no open document yet, so no binding is checked. The rename is the
+/// platform's non-replacing handle rename instead of the reference's PowerShell helper.
+pub fn write(
+    store: &mut DirectoryStore,
+    operation: Mutation,
+    root: NodeId,
+    node: NodeId,
+    name: &str,
+) -> Receipt {
+    if !valid_basename(name) {
+        return Receipt::refused(write::INVALID);
+    }
+    // Set once a write may have happened: every later failure is unconfirmed, never
+    // rolled back.
+    let mut possible = false;
+    match attempt(store, operation, root, node, name, &mut possible) {
+        Ok(receipt) => receipt,
+        Err(_) if possible => Receipt::unconfirmed(),
+        Err(Fail::Exists) => Receipt::collision(),
+        Err(Fail::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Receipt::collision(),
+        Err(Fail::Explorer(error)) => Receipt::refused(error.message()),
+        Err(Fail::Io(_)) => Receipt::refused(write::REFUSED),
+    }
+}
+
+fn attempt(
+    store: &mut DirectoryStore,
+    operation: Mutation,
+    root: NodeId,
+    node: NodeId,
+    name: &str,
+    possible: &mut bool,
+) -> Result<Receipt, Fail> {
+    let fs = &mut HostFs;
+    let target = store.mutation_target(root, node, operation, name)?;
+    store.authorize(&target, fs)?;
+    let destination = verbatim(&target.destination)?;
+    // The receiving folder is held open, as the identity the grant froze for it, through
+    // the write: it cannot be renamed, moved or replaced meanwhile. Creation still names
+    // the destination by path (Win32 has no handle-relative create without the native API).
+    let parent_identity =
+        frozen_identity(&target.parent_chain).ok_or(Fail::Explorer(ExplorerError::Stale))?;
+    let pin = crate::platform::pin_folder(&verbatim(&target.parent)?, parent_identity);
+    if pin.is_none() && operation != Mutation::RenameFile {
+        return Err(Fail::Explorer(ExplorerError::Stale));
+    }
+    let chain = match operation {
+        Mutation::RenameFile => {
+            let source = target
+                .source
+                .clone()
+                .ok_or(Fail::Explorer(ExplorerError::Invalid))?;
+            let expected =
+                frozen_identity(&source.chain).ok_or(Fail::Explorer(ExplorerError::Stale))?;
+            let from = verbatim(&source.path)?;
+            // The reference's helper authorizes once more right before it submits.
+            match store.authorize(&target, fs) {
+                Ok(()) => {}
+                Err(WriteRefusal::Exists) => return Ok(Receipt::collision()),
+                Err(WriteRefusal::Explorer(_)) => {
+                    return Ok(Receipt::refused(write::RENAME_DENIED));
+                }
+            }
+            // The folder the grant authorized, held as itself; the new name resolves
+            // against it.
+            let Some(pin) = pin else {
+                return Ok(Receipt::refused(write::RENAME_DENIED));
+            };
+            *possible = true;
+            match crate::platform::rename_no_replace(&pin, &from, &target.name, expected) {
+                RenameOutcome::Moved => {}
+                RenameOutcome::Exists => return Ok(Receipt::collision()),
+                RenameOutcome::Denied => return Ok(Receipt::refused(write::RENAME_DENIED)),
+                RenameOutcome::Unknown => return Ok(Receipt::unconfirmed()),
+            }
+            source.chain
+        }
+        Mutation::CreateFile => {
+            // Exclusive creation is the collision guarantee.
+            let file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+            {
+                Ok(file) => file,
+                Err(e) if known_refusal(&e) => return Err(Fail::Io(e)),
+                Err(_) => return Ok(Receipt::unconfirmed()),
+            };
+            *possible = true;
+            let id = crate::platform::handle_identity(&file);
+            let meta = file.metadata().ok();
+            drop(file);
+            match (id, meta) {
+                (Some(id), Some(meta)) if meta.is_file() && id.links == 1 && meta.len() == 0 => {
+                    format!("{}/{}", identity_text(id), target.parent_chain)
+                }
+                _ => return Ok(Receipt::unconfirmed()),
+            }
+        }
+        Mutation::CreateDirectory => {
+            // Non-recursive: a missing parent is a refusal, never created.
+            match std::fs::create_dir(&destination) {
+                Ok(()) => {}
+                Err(e) if known_refusal(&e) => return Err(Fail::Io(e)),
+                Err(_) => return Ok(Receipt::unconfirmed()),
+            }
+            *possible = true;
+            store::inspect(&target.destination, Expect::Directory, fs)?.chain
+        }
+    };
+    store.verify_parent(&target, fs)?;
+    let expect = if operation == Mutation::CreateDirectory {
+        Expect::Directory
+    } else {
+        Expect::File
+    };
+    let last = store::inspect(&target.destination, expect, fs)?;
+    if !last.chain.ends_with(&format!("/{}", target.parent_chain)) || chain != last.chain {
+        return Ok(Receipt::unconfirmed());
+    }
+    if let Some(source) = &target.source {
+        match std::fs::symlink_metadata(verbatim(&source.path)?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(Receipt::unconfirmed()),
+        }
+    }
+    if operation == Mutation::CreateFile {
+        let meta = std::fs::symlink_metadata(&destination).ok();
+        let id = crate::platform::file_identity(&destination);
+        let same = match (meta, id) {
+            (Some(meta), Some(id)) => {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && id.links == 1
+                    && meta.len() == 0
+                    && last.chain == format!("{}/{}", identity_text(id), target.parent_chain)
+            }
+            _ => false,
+        };
+        if !same {
+            return Ok(Receipt::unconfirmed());
+        }
+        let created = store.register_file(&target, &last.chain);
+        return Ok(Receipt::confirmed(operation, created));
+    }
+    Ok(Receipt::confirmed(operation, None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A fresh grant with a memory that has no profile: nothing is ever written there.
+    fn held() -> Held {
+        Held {
+            store: DirectoryStore::new(),
+            memory: Memory::new(None),
+        }
+    }
+
     #[test]
-    fn a_project_may_not_contain_the_profile() {
-        let protected = [r"C:\Users\Dev\AppData\Roaming\geppio-native".to_owned()];
+    fn a_project_may_not_be_contain_or_lie_inside_a_profile() {
+        let protected = [
+            r"C:\Users\Dev\AppData\Roaming\geppio-native".to_owned(),
+            r"C:\Users\Dev\AppData\Roaming\geppio".to_owned(),
+        ];
         for project in [
             r"C:\",
             r"C:\Users",
             r"c:\users\dev",
             r"C:\Users\Dev\AppData\Roaming\GEPPIO-NATIVE",
             r"C:\Users\Dev\AppData\Roaming\geppio-native\",
+            // Inside a protected folder (the reference allows its own profile's descendants).
+            r"C:\Users\Dev\AppData\Roaming\geppio-native\plugins",
+            r"c:\users\dev\appdata\roaming\GEPPIO\Partitions\x",
         ] {
-            assert!(contains_protected(project, &protected), "{project}");
+            assert!(overlaps_protected(project, &protected), "{project}");
         }
         for project in [
-            r"C:\Users\Dev\AppData\Roaming\geppio-native\plugins",
-            r"C:\Users\Dev\AppData\Roaming\geppio",
+            r"C:\Users\Dev\AppData\Roaming\geppio-nativeX",
+            r"C:\Users\Dev\AppData\Roaming\geppio2\x",
             r"C:\Users\Dev\Projects",
             r"D:\",
         ] {
-            assert!(!contains_protected(project, &protected), "{project}");
+            assert!(!overlaps_protected(project, &protected), "{project}");
         }
     }
 
@@ -344,7 +771,7 @@ mod tests {
         let refused = run(
             Op::Select(Ok(r"C:\Projetos".to_owned())),
             ExplorerSession::new(),
-            DirectoryStore::new(),
+            held(),
             &[],
         );
         assert!(refused.session.root().is_none());
@@ -437,7 +864,7 @@ mod tests {
         run(
             Op::Select(Ok(path)),
             ExplorerSession::new(),
-            DirectoryStore::new(),
+            held(),
             &[scratch.root.with_extension("profile")],
         )
     }
@@ -466,14 +893,14 @@ mod tests {
         let outcome = run(
             Op::Select(Ok(temp)),
             ExplorerSession::new(),
-            DirectoryStore::new(),
+            held(),
             &[PathBuf::from(r"Z:\geppio-explorer-test-profile")],
         );
         // The temp folder may sit under a link on some machines; either way the result is a
         // root or a typed message, never a panic or a write.
         if let Some(root) = outcome.session.root() {
             assert!(outcome.session.is_expanded(root.id));
-            assert!(outcome.store.snapshot().is_some());
+            assert!(outcome.held.store.snapshot().is_some());
             assert!(outcome.git.is_some());
         } else {
             assert!(outcome.session.error().is_some());
@@ -482,7 +909,7 @@ mod tests {
         let refused = run(
             Op::Select(Ok(drive)),
             ExplorerSession::new(),
-            DirectoryStore::new(),
+            held(),
             &[std::env::temp_dir()],
         );
         assert!(refused.session.root().is_none());
@@ -587,13 +1014,159 @@ mod tests {
         let refused = run(
             Op::Select(Ok(scratch.text("data"))),
             ExplorerSession::new(),
-            DirectoryStore::new(),
+            held(),
             &[profile],
         );
         assert!(refused.session.root().is_none());
         assert_eq!(
             refused.session.error(),
             Some(ExplorerError::Unavailable.message())
+        );
+    }
+    /// The id of the root's child `name`.
+    #[cfg(windows)]
+    fn child(outcome: &Outcome, name: &str) -> NodeId {
+        let root = outcome.session.root().expect("root").id;
+        outcome
+            .session
+            .children(root)
+            .and_then(|nodes| nodes.iter().find(|node| node.name == name))
+            .map(|node| node.id)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+    }
+
+    /// One write through the session, as the name form submits it.
+    #[cfg(windows)]
+    fn mutate(
+        scratch: &Scratch,
+        outcome: Outcome,
+        operation: Mutation,
+        node: NodeId,
+        parent: Option<NodeId>,
+        name: &str,
+    ) -> Outcome {
+        run(
+            Op::Mutate {
+                operation,
+                node,
+                parent,
+                name: name.to_owned(),
+            },
+            outcome.session,
+            outcome.held,
+            &[scratch.root.with_extension("profile")],
+        )
+    }
+
+    /// The three writes on a real folder: exclusive creation, non-recursive folder
+    /// creation and the non-replacing rename, with their receipts, the refreshed listing and
+    /// the focus; collisions and case-only or invalid names change nothing.
+    #[cfg(windows)]
+    #[test]
+    fn writes_create_and_rename_inside_the_selected_folder() {
+        let Some(scratch) = Scratch::new("write") else {
+            return;
+        };
+        scratch.dir("src");
+        scratch.file("LEIA-ME.md");
+        let outcome = select(&scratch, scratch.text(""));
+        let Some(root) = outcome.session.root().map(|root| root.id) else {
+            // The temp folder sits under a link on this machine: nothing to write.
+            return;
+        };
+        let o = mutate(
+            &scratch,
+            outcome,
+            Mutation::CreateFile,
+            root,
+            None,
+            "novo.txt",
+        );
+        assert_eq!(o.session.mutation_notice(), Some("Arquivo criado."));
+        let created = scratch.root.join("novo.txt");
+        assert_eq!(std::fs::metadata(&created).map(|m| m.len()).ok(), Some(0));
+        assert_eq!(o.session.focus(), Some(child(&o, "novo.txt")));
+        assert!(o.session.is_expanded(root));
+
+        let o = mutate(&scratch, o, Mutation::CreateFile, root, None, "NOVO.TXT");
+        assert_eq!(o.session.mutation_notice(), Some(write::COLLISION));
+        let o = mutate(&scratch, o, Mutation::CreateDirectory, root, None, "Src");
+        assert_eq!(o.session.mutation_notice(), Some(write::COLLISION));
+
+        let o = mutate(&scratch, o, Mutation::CreateDirectory, root, None, "docs");
+        assert_eq!(o.session.mutation_notice(), Some("Pasta criada."));
+        assert!(scratch.root.join("docs").is_dir());
+        assert_eq!(o.session.focus(), Some(child(&o, "docs")));
+
+        let leia = child(&o, "LEIA-ME.md");
+        let o = mutate(
+            &scratch,
+            o,
+            Mutation::RenameFile,
+            leia,
+            Some(root),
+            "README.md",
+        );
+        assert_eq!(o.session.mutation_notice(), Some("Arquivo renomeado."));
+        assert!(!scratch.root.join("LEIA-ME.md").exists());
+        assert_eq!(
+            std::fs::read(scratch.root.join("README.md")).ok(),
+            Some(b"x".to_vec())
+        );
+        let readme = child(&o, "README.md");
+        assert_eq!(o.session.focus(), Some(readme));
+
+        // Onto an existing name, only in case, or with a refused name: nothing changes.
+        let o = mutate(
+            &scratch,
+            o,
+            Mutation::RenameFile,
+            readme,
+            Some(root),
+            "novo.txt",
+        );
+        assert_eq!(o.session.mutation_notice(), Some(write::COLLISION));
+        let o = mutate(
+            &scratch,
+            o,
+            Mutation::RenameFile,
+            readme,
+            Some(root),
+            "readme.MD",
+        );
+        assert_eq!(o.session.mutation_notice(), Some(write::CHECK_NAME));
+        let o = mutate(&scratch, o, Mutation::CreateFile, root, None, "con .txt");
+        assert_eq!(o.session.mutation_notice(), Some(write::CHECK_NAME));
+        assert!(scratch.root.join("README.md").exists());
+        assert!(!scratch.root.join("con .txt").exists());
+
+        // A file is never a creation target, a folder never renamed.
+        let src = child(&o, "src");
+        let o = mutate(&scratch, o, Mutation::RenameFile, src, Some(root), "lib");
+        assert_eq!(o.session.mutation_notice(), Some(write::CHECK_NAME));
+        let o = mutate(&scratch, o, Mutation::CreateFile, readme, Some(root), "x");
+        assert_eq!(o.session.mutation_notice(), Some(write::CHECK_NAME));
+        assert!(scratch.root.join("src").is_dir());
+
+        // A file replaced behind the grant's back is refused before any rename.
+        std::fs::remove_file(scratch.root.join("README.md")).unwrap();
+        std::fs::write(scratch.root.join("README.md"), b"y").unwrap();
+        let o = mutate(
+            &scratch,
+            o,
+            Mutation::RenameFile,
+            readme,
+            Some(root),
+            "outro.md",
+        );
+        assert_eq!(
+            o.session.mutation_notice(),
+            Some(ExplorerError::Stale.message())
+        );
+        assert!(!scratch.root.join("outro.md").exists());
+        assert_eq!(
+            std::fs::read(scratch.root.join("README.md")).ok(),
+            Some(b"y".to_vec())
         );
     }
 }

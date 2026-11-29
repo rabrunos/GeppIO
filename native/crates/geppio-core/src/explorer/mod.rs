@@ -9,7 +9,9 @@
 //! - `src/geppio/src/renderer/src/files-editor/explorer-session.ts`: the shared navigation
 //!   state `ExplorerSession` ([`session`]).
 //! - `src/geppio/src/renderer/src/files-editor/Explorer.tsx`: visible rows and the roving
-//!   tree keyboard ([`tree`]).
+//!   tree keyboard ([`tree`]), the name form and rename rules ([`write`]).
+//! - `src/geppio/src/main/explorer-write.ts`: the write target and its revalidation
+//!   ([`DirectoryStore::mutation_target`]) and the receipts ([`write`]).
 //!
 //! No filesystem access happens here. [`store::ExplorerFs`] is the seam where the host
 //! supplies `lstat`, `realpath` and directory enumeration; [`session::ExplorerBridge`] is the
@@ -25,10 +27,12 @@ pub mod session;
 pub mod sort;
 pub mod store;
 pub mod tree;
+pub mod write;
 
 pub use limits::ExplorerError;
 pub use session::{ExplorerBridge, ExplorerSession};
-pub use store::{DirectoryStore, ExplorerFs};
+pub use store::{DirectoryStore, ExplorerFs, MutationTarget, WriteRefusal};
+pub use write::{Mutation, Outcome, Receipt};
 
 /// An opaque node identity, valid only inside the [`DirectoryStore`] that issued it.
 ///

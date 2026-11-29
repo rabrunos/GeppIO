@@ -248,6 +248,11 @@ impl TextField {
         self.line_height = line_height;
         self
     }
+    /// The text's weight (a field inherits its container's in the reference).
+    pub fn weight(mut self, weight: FontWeight) -> Self {
+        self.weight = weight;
+        self
+    }
     pub fn text(&self) -> &str {
         &self.text
     }

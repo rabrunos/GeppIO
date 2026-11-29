@@ -2,9 +2,11 @@
 //! shared by the Explorer activity panel and its widget, driven through the grant by an
 //! [`ExplorerBridge`].
 //!
-//! Only the navigation part is ported: root, cached listings, expansion, per-folder errors,
-//! the confirmed active file, focus and scroll. The editor following, workspace and
-//! mutation flows stay with their owners. The reference ignores every operation while it,
+//! The navigation part is ported: root, cached listings, expansion, per-folder errors,
+//! the confirmed active file, focus and scroll, plus the session's half of a write
+//! ([`ExplorerSession::mutate`]: the request check, the receipt's notice, the folder's new
+//! listing and the focus). The editor following and the workspace flows stay with their
+//! owners. The reference ignores every operation while it,
 //! the editor or edit mode is busy; that gate belongs to the host, which calls these
 //! operations one at a time. The bridge returns typed refusals; the reference's extra
 //! messages for a bridge that throws (an IPC failure) have no native counterpart.
@@ -12,6 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::limits::ExplorerError;
+use super::names::valid_basename;
+use super::write::{self, Mutation, Outcome, Receipt};
 use super::{ExplorerNode, NodeId, NodeKind};
 
 /// The navigation calls of the reference's `ExplorerBridge`, normally served by a
@@ -23,6 +27,12 @@ pub trait ExplorerBridge {
     fn list(&mut self, root: NodeId, id: NodeId) -> Result<Vec<ExplorerNode>, ExplorerError>;
     /// `release`: drops the grant.
     fn release(&mut self, root: NodeId) -> Result<(), ExplorerError>;
+    /// `createFile`, `createDirectory` or `renameFile`: one write and its receipt. A bridge
+    /// without writes refuses every request.
+    fn mutate(&mut self, operation: Mutation, root: NodeId, node: NodeId, name: &str) -> Receipt {
+        let _ = (operation, root, node, name);
+        Receipt::refused(write::INVALID)
+    }
 }
 
 /// The shared navigation state (`ExplorerState` plus the session's `focus` and `scroll`).
@@ -35,6 +45,7 @@ pub struct ExplorerSession {
     error: Option<String>,
     active: Option<NodeId>,
     disk_version: u64,
+    mutation_notice: Option<String>,
     focus: Option<NodeId>,
     scroll: f64,
 }
@@ -79,6 +90,15 @@ impl ExplorerSession {
     /// The panel-level feedback message.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+    /// Replaces the panel-level message (a project operation's refusal, or `None` when one
+    /// starts), as the reference's `workspaceAction` does.
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+    /// The last write's message (`mutationNotice`), cleared by a new root and a refresh.
+    pub fn mutation_notice(&self) -> Option<&str> {
+        self.mutation_notice.as_deref()
     }
     /// The file whose open was confirmed (the selected tree item).
     pub fn active(&self) -> Option<NodeId> {
@@ -142,6 +162,7 @@ impl ExplorerSession {
     }
 
     fn reset(&mut self, root: Option<ExplorerNode>) {
+        self.mutation_notice = None;
         self.root = root;
         self.children.clear();
         self.expanded.clear();
@@ -183,6 +204,7 @@ impl ExplorerSession {
             return;
         };
         self.error = None;
+        self.mutation_notice = None;
         self.disk_version += 1;
         self.visit(root, bridge);
         self.prune();
@@ -264,6 +286,96 @@ impl ExplorerSession {
                 self.disk_version += 1;
             }
         }
+    }
+}
+
+impl ExplorerSession {
+    /// A write requested from the name form (`mutate`), run through `bridge`.
+    ///
+    /// The node must still be listed where the form found it (the root, or a child of
+    /// `parent`) with the operation's kind, the name must be allowed and a rename needs its
+    /// parent and a name that differs in more than case; otherwise only the notice
+    /// [`write::CHECK_NAME`] is set. The receipt's message becomes the notice. Unless it was
+    /// refused, the receiving folder is listed again and expanded (its refusal appends
+    /// [`write::TREE_NOT_UPDATED`]). A confirmed folder or rename moves the focus to the new
+    /// name (or the folder). A confirmed file takes the focus when the new listing shows the
+    /// very node the write registered, else [`write::NOT_OPENED`] is appended; the reference
+    /// opens that file in the editor, which the native host does not have yet.
+    pub fn mutate(
+        &mut self,
+        operation: Mutation,
+        node: NodeId,
+        parent: Option<NodeId>,
+        name: &str,
+        bridge: &mut impl ExplorerBridge,
+    ) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let target = if node == root.id {
+            Some(root.clone())
+        } else {
+            parent
+                .and_then(|parent| self.children.get(&parent))
+                .and_then(|children| children.iter().find(|child| child.id == node))
+                .cloned()
+        };
+        let rename = operation.renames();
+        let refused = match &target {
+            None => true,
+            Some(target) => {
+                !valid_basename(name)
+                    || target.kind != operation.source_kind()
+                    || rename && (parent.is_none() || write::same_folded(&target.name, name))
+            }
+        };
+        if refused {
+            self.mutation_notice = Some(write::CHECK_NAME.to_owned());
+            return;
+        }
+        let directory = if rename {
+            parent.unwrap_or(root.id)
+        } else {
+            node
+        };
+        self.error = None;
+        self.mutation_notice = None;
+        let receipt = bridge.mutate(operation, root.id, node, name);
+        self.mutation_notice = Some(receipt.message.clone());
+        if receipt.outcome == Outcome::Refused {
+            return;
+        }
+        self.disk_version += 1;
+        self.load(directory, bridge);
+        if self.errors.contains_key(&directory) {
+            self.notice_append(write::TREE_NOT_UPDATED);
+            return;
+        }
+        self.expanded.insert(directory);
+        let Outcome::Confirmed { created } = receipt.outcome else {
+            return;
+        };
+        let child = self
+            .children
+            .get(&directory)
+            .and_then(|children| find_child(children, name, false))
+            .cloned();
+        if operation != Mutation::CreateFile {
+            self.focus = Some(child.map_or(directory, |child| child.id));
+            return;
+        }
+        match child {
+            Some(child) if child.kind == NodeKind::File && Some(child.id) == created => {
+                self.focus = Some(child.id);
+            }
+            _ => self.notice_append(write::NOT_OPENED),
+        }
+    }
+
+    fn notice_append(&mut self, tail: &str) {
+        let mut notice = self.mutation_notice.take().unwrap_or_default();
+        notice.push_str(tail);
+        self.mutation_notice = Some(notice);
     }
 }
 
