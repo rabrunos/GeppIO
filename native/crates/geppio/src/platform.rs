@@ -20,6 +20,7 @@
 //!   changes, overwrite, reload), modal task dialogs owned by the app window, and the window
 //!   that owns them ([`active_window`]);
 //! - the terminal's pseudoconsole and shell process ([`Pty`]).
+//! - the Git process tree's kill-on-close job ([`adopt_suspended`], [`ProcessJob`]).
 //!
 //! User-derived input crosses the boundary only as paths and dialog text. A path is a
 //! folder the user picked or an entry the Explorer listed below it, in the verbatim
@@ -1908,6 +1909,280 @@ impl Pty {
         {
             let _ = bound;
             None
+        }
+    }
+}
+
+/// The Git process tree of one invocation: `Git\cmd\git.exe` is a launcher that runs the
+/// real Git as its child, so stopping the launcher alone would leave that child working.
+/// The launcher starts suspended (`CREATE_SUSPENDED`), joins a new job object, and only then
+/// runs, so the child it starts is in the job too. A read's job also kills every member
+/// when it is closed (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`); the index write's job does not,
+/// so a write in flight is never cut off by the app closing (it is still ended explicitly at
+/// its own bound).
+///
+/// The job is created with no name and default security; the only process handle used is
+/// the one the standard library holds for the child. The suspended threads are found with a
+/// `TH32CS_SNAPTHREAD` snapshot filtered by the child's process id and resumed with
+/// `THREAD_SUSPEND_RESUME` handles; every handle is closed by its guard.
+pub struct ProcessJob {
+    #[cfg(windows)]
+    job: job::Job,
+}
+
+impl ProcessJob {
+    /// Ends every process of the tree (the deadline, a cancellation or the output cap);
+    /// `false` when the system refused.
+    pub fn terminate(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.terminate()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+/// `CREATE_SUSPENDED`: the process the caller adopts with [`adopt_suspended`].
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Puts `child` (started with [`CREATE_SUSPENDED`]) into a new job (killing its members when
+/// closed if `kill_on_close`) and resumes it. `None` fails closed: the job could not be made
+/// or assigned (the child is still suspended), or the child could not be resumed (the job
+/// was ended); the caller kills the child and refuses the operation.
+pub fn adopt_suspended(child: &std::process::Child, kill_on_close: bool) -> Option<ProcessJob> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        let job = job::Job::new(kill_on_close)?;
+        if !job.assign(child.as_raw_handle()) {
+            return None;
+        }
+        if !job::resume(child.id()) {
+            job.terminate();
+            return None;
+        }
+        Some(ProcessJob { job })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (child, kill_on_close);
+        None
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod job {
+    use core::ffi::c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    /// `ResumeThread`'s failure value (`(DWORD)-1`).
+    const RESUME_FAILED: u32 = u32::MAX;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimit {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        flags: u32,
+        minimum_working_set: usize,
+        maximum_working_set: usize,
+        active_processes: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: [u64; 6],
+        process_memory: usize,
+        job_memory: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        thread: u32,
+        owner: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    // The documented sizes of `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (x64) and
+    // `THREADENTRY32`, checked when the host compiles.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<ExtendedLimit>() == 144);
+    const _: () = assert!(core::mem::size_of::<ThreadEntry>() == 28);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
+        fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, thread: u32) -> *mut c_void;
+        fn ResumeThread(thread: *mut c_void) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// A handle closed exactly once when dropped.
+    struct Owned(*mut c_void);
+
+    impl Owned {
+        /// `None` for a null or `INVALID_HANDLE_VALUE` result.
+        fn new(raw: *mut c_void) -> Option<Self> {
+            (!raw.is_null() && raw as isize != -1).then_some(Self(raw))
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful call that returned it to us, and is
+            // closed exactly once, here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A job object; with kill-on-close, closing it (drop) ends any member still running.
+    pub struct Job(Owned);
+
+    impl Job {
+        pub fn new(kill_on_close: bool) -> Option<Self> {
+            // SAFETY: null attributes and a null name create an anonymous job.
+            let job =
+                Owned::new(unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) })?;
+            if !kill_on_close {
+                return Some(Self(job));
+            }
+            let mut limit = ExtendedLimit::default();
+            limit.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `limit` is a live, aligned local of the documented
+            // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` layout and its exact size is passed.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&limit as *const ExtendedLimit).cast(),
+                    core::mem::size_of::<ExtendedLimit>() as u32,
+                )
+            };
+            (ok != 0).then_some(Self(job))
+        }
+
+        /// Puts the process `handle` (owned and kept open by the caller) into the job.
+        pub fn assign(&self, process: *mut c_void) -> bool {
+            // SAFETY: both handles are open for the duration of the call.
+            unsafe { AssignProcessToJobObject(self.0.0, process) != 0 }
+        }
+
+        pub fn terminate(&self) -> bool {
+            // SAFETY: the job handle is open; the exit code is a plain value.
+            unsafe { TerminateJobObject(self.0.0, 1) != 0 }
+        }
+    }
+
+    /// Resumes every thread of the process `id` (a suspended process has its main thread);
+    /// `true` only when at least one was resumed and none failed.
+    pub fn resume(id: u32) -> bool {
+        // SAFETY: the flags select a thread snapshot; the process id is ignored for it.
+        let Some(snapshot) = Owned::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })
+        else {
+            return false;
+        };
+        let mut entry = ThreadEntry {
+            size: core::mem::size_of::<ThreadEntry>() as u32,
+            ..ThreadEntry::default()
+        };
+        let (mut resumed, mut failed) = (0usize, false);
+        // SAFETY: `entry` is a live, aligned `THREADENTRY32` whose `dwSize` is set.
+        let mut more = unsafe { Thread32First(snapshot.0, &mut entry) } != 0;
+        while more {
+            if entry.owner == id {
+                // SAFETY: a plain thread id; the handle is owned by the guard.
+                match Owned::new(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.thread) }) {
+                    Some(thread) => {
+                        // SAFETY: the handle is open with the resume right.
+                        if unsafe { ResumeThread(thread.0) } == RESUME_FAILED {
+                            failed = true;
+                        } else {
+                            resumed += 1;
+                        }
+                    }
+                    None => failed = true,
+                }
+            }
+            // SAFETY: as for `Thread32First`.
+            more = unsafe { Thread32Next(snapshot.0, &mut entry) } != 0;
+        }
+        resumed > 0 && !failed
+    }
+}
+
+#[cfg(all(test, windows))]
+mod job_tests {
+    use super::*;
+    use std::io::Read as _;
+
+    fn suspended_ping() -> Option<std::process::Child> {
+        use std::os::windows::process::CommandExt as _;
+        std::process::Command::new("cmd")
+            .args(["/c", "ping -n 30 127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000 | CREATE_SUSPENDED)
+            .spawn()
+            .ok()
+    }
+
+    /// Ending the job ends the whole tree: a grandchild holding the output pipe goes too,
+    /// so the pipe closes, which killing the direct child alone would not do. This holds
+    /// for the write's job too (without kill-on-close it is only ended explicitly).
+    #[test]
+    fn terminating_the_job_ends_the_grandchild() {
+        for kill_on_close in [true, false] {
+            let Some(mut child) = suspended_ping() else {
+                return;
+            };
+            let job = adopt_suspended(&child, kill_on_close).expect("a job for the tree");
+            let mut stdout = child.stdout.take().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut sink = Vec::new();
+                let _ = stdout.read_to_end(&mut sink);
+                let _ = sender.send(());
+            });
+            assert!(job.terminate());
+            let _ = child.wait();
+            assert!(
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok(),
+                "the pipe closed: no member of the tree survived ({kill_on_close})"
+            );
         }
     }
 }

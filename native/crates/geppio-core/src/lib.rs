@@ -31,6 +31,8 @@ pub mod document;
 pub mod explorer;
 pub mod freeform;
 pub mod geometry;
+/// The first-party Git pilot: status, index, history, labels and the comparison.
+pub mod git;
 pub mod json;
 pub mod layout;
 pub mod shell;

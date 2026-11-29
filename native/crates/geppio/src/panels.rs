@@ -1168,6 +1168,7 @@ impl Workbench {
                     "project-copy-path",
                     "project-info",
                     "project-export",
+                    "project-git-window",
                 ]
                 .map(SharedString::from)
                 .to_vec(),
@@ -1252,6 +1253,28 @@ impl Workbench {
                             .t("Ação de demonstração. Nenhum arquivo foi exportado.");
                         demo(this, &text, cx)
                     })),
+            )
+            // The shared views' windows (`openWindow`); only Git has its window here, the
+            // project search and reports windows are shown and unavailable.
+            .child(
+                menu_item("project-git-window", geppio_core::git::OPEN_WINDOW)
+                    .icon("git")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        // The window owns the focus; closing it returns to "Mais opções".
+                        let opener = this.triggers.more.clone();
+                        this.git_open_window(Some(opener), cx);
+                    })),
+            )
+            .child(
+                menu_item("project-search-window", "Abrir busca em janela")
+                    .icon("magnifying-glass")
+                    .disabled(true),
+            )
+            .child(
+                menu_item("project-tools-window", "Abrir relatórios do projeto")
+                    .icon("document-chart-bar")
+                    .disabled(true),
             )
             .into_any_element()
     }

@@ -1969,6 +1969,10 @@ impl Workbench {
             } else if f.fixture == widgets::TERMINAL {
                 // Main or Bottom, single view: one live copy; inert while editing.
                 self.terminal_panel(editing, m, t, cx)
+            } else if f.fixture == widgets::GIT_CHANGES {
+                // One live copy: a docked Sidebar painted under the floating peek is static.
+                let live = !(region == Region::Sidebar && self.regions.floating);
+                self.git_panel(crate::git_view::Surface::Widget, live, editing, m, t, cx)
             } else {
                 widgets::content(
                     &f.fixture,
@@ -2270,8 +2274,11 @@ impl Workbench {
             let scroll = self.scroll_handle(&format!("floating-{}", f.id));
             let props = self.props_handler(cx);
             let explorer = f.fixture == widgets::FILE_EXPLORER;
+            let git = f.fixture == widgets::GIT_CHANGES;
             let content = if explorer {
                 self.explorer_panel(f.rect.w - 2.0, f.rect.h - 2.0 - 42.0, true, false, m, t, cx)
+            } else if git {
+                self.git_panel(crate::git_view::Surface::Widget, true, false, m, t, cx)
             } else {
                 widgets::content(
                     &f.fixture,
@@ -2300,7 +2307,7 @@ impl Workbench {
                         content,
                         &scroll,
                         widgets::FrameLook {
-                            fill: explorer,
+                            fill: explorer || git,
                             ..Default::default()
                         },
                     ))
@@ -3079,6 +3086,8 @@ impl Workbench {
         // The terminal: phase, shell name, size and exit code (never a path or output).
         state["terminal"] = self.trace_terminal(cx);
         state["maximized"] = serde_json::json!(self.maximized_surface());
+        // Git: repository, branch, counts, mode and the floating window (names only).
+        state["git"] = self.trace_git();
         state["maximizePhase"] = serde_json::json!(
             self.maximized_surface()
                 .and(self.maximize.state.state())

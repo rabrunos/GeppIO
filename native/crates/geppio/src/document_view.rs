@@ -519,7 +519,11 @@ impl Workbench {
     /// `disabled` of the toolbar: an operation or dialog, Edit (`session.locked`) or the
     /// window close (the drafts' decisions, then the project's memory until the window goes).
     pub(crate) fn documents_disabled(&self) -> bool {
-        self.documents.busy || self.editing() || self.window_closing() || self.explorer_writing()
+        self.documents.busy
+            || self.editing()
+            || self.window_closing()
+            || self.explorer_writing()
+            || self.git.index_writing()
     }
 
     /// An Explorer write is running (`busy` is one flag in the reference): no document may
@@ -1520,6 +1524,8 @@ impl Workbench {
         self.documents.disk_version += 1;
         self.document_sync_editing(cx);
         self.documents_changed(cx);
+        // The saved disk changed: the Git status follows (`diskVersion`).
+        self.git_sync(Some(crate::git_view::DiskChange::Saved), cx);
         cx.notify();
     }
 

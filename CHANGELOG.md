@@ -2,6 +2,35 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.116] — 2026-11-29
+
+- **Native host: Git (D2b, #75).** One new crate: `similar =3.2.1` in `geppio-core` (only its `std` feature, no I/O; adoption record on #75).
+  - **Isolated `git.exe` (`git_process.rs`):**
+    - only `%ProgramW6432%` (else `%ProgramFiles%`) `\Git\cmd\git.exe`, an ordinary file in a plain folder chain whose canonical spelling is that path; never `PATH`, the current folder or the repository;
+    - a cleared environment that is exactly `gitEnvironment(home)`: a private temporary home, no system or global configuration, no system attributes, no optional locks, no replace objects, no prompt, no protocol, literal pathspecs, the C locale, and only `SystemRoot`, `WINDIR`, `TEMP` and `TMP` inherited;
+    - no shell, a hidden window, `--no-optional-locks --no-pager`, a 512 KiB output cap, the 15-second deadline and cancellation; stderr is never shown;
+    - the launcher starts suspended inside a kill-on-close job (`platform.rs`: `adopt_suspended`), so a stop ends the real Git it starts, and a result waits for both pipes to close.
+  - **The reference's `GitStore` (`git_fs.rs`):**
+    - an exact top-level `.git` only; linked worktrees, shallow clones, alternates, grafts, replace refs, links and special files refuse;
+    - a private copy of `HEAD`, `index`, `packed-refs`, `refs/`, loose objects and pack/idx pairs under the host's temporary folder, with a configuration rebuilt from validated `core` values, so hooks, fsmonitor, filters, aliases and includes never run;
+    - the working tree walked breadth-first with Git's own ignores, and witnesses checked around status and the write;
+    - "Preparar" and "Despreparar" through one full-index binary patch and `apply --cached` on the real index, checked entry by entry afterwards; anything after the write started is "uncertain";
+    - first-parent history (50 per page, 500 per snapshot) with checked `cat-file` frames, commit details and historical comparisons;
+    - the root's identity chain is revalidated before, after every command and after cleanup.
+  - **"Alterações Git":** GeppIO Code's Git activity, the `host:git-changes` widget (catalog, maximizable) and the floating window share one session:
+    - the groups "Preparadas (índice)", "Não preparadas", "Não rastreados" and "Conflitos", with labels, actions and reasons;
+    - "Histórico" with the expanded commit and its files, "HEAD destacado." and "O repositório ainda não tem commits.";
+    - "Comparação Git · {arquivo}": a read-only side-by-side dialog with line and character highlights in Monaco's colours;
+    - the window ("Abrir Git em janela", also in "Mais opções do projeto"): 460×390, kept only while open, moved with "Mover janela" (arrows, Shift, Enter, Escape) or its title.
+  - **Around the app:** the Explorer's Git line with "Atualizar", file and folder badges with their descriptions, and the context bar's branch and state chips. Queries run when a project opens, on "Atualizar", after an index action and after an Explorer refresh or write or a document save; there is no polling.
+  - **Tests:** status, history, index, labels, diff, environment and arguments, plus Windows tests that build a repository with `git.exe`, stage, unstage, compare and read history; prove that a hostile `core.fsmonitor`, hooks and `hooksPath` never run while plain Git does run them; refuse a held index lock, a shallow clone, alternates and a visible junction; and end a whole process tree through its job.
+  - **Independent security review:** no High. Fixed: M1 (a device-form link target must name a drive path), M2 (the process tree job), L1 (cleanup retries, failure reported), L2 (index actions lock the Explorer and the documents), L3 (closing the window or releasing the folder cancels Git work), L4 (`write-tree` names and the private `HEAD` checked before use).
+  - **Second independent security review:** no High; all fixed.
+    - M1: a started `apply --cached` is never cut by cancel, the deadline or the window close. It needs 5 s of budget to start, has its own 30 s bound, and the close waits for it.
+    - M2: listings are read lazily, with the deadline, cancel and entry budget checked per entry.
+    - Lows: a failed job adoption refuses the run; the pipe wait is bounded; stale private copies are swept (marked folders only, links never followed); invisible and bidi characters show as boxed escapes in the comparison; `similar` keeps only its `std` feature; and the FFI size asserts and result checks are in place.
+- **Terminal:** before any session, an unfocused terminal shows no cursor, as xterm does.
+
 ## [0.1.0-alpha.115] — 2026-11-29
 
 - **Native host: the terminal (D2a, #75).** One new dependency, `alacritty_terminal` `=0.26.0` (default features off; adoption record on #75), used only for the grid and parser.

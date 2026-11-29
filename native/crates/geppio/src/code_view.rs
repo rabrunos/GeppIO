@@ -7,11 +7,10 @@
 //!   (`terminal/TerminalView.tsx`, the live session of [`crate::terminal_view`]).
 //!
 //! Each panel sits exactly on the Workbench region port it replaces. Controls that need the
-//! project tools, Git or floating windows are shown in place and disabled.
-use geppio_core::apps::code::{self, CodeActivity, GitMode};
-use geppui::{
-    Metrics, Rect, TextField, Theme, button, checkbox, css_weight, disclosure, icon_button,
-};
+//! project tools or the other floating windows are shown in place and disabled; the Git
+//! activity is the live "Alterações Git" panel ([`crate::git_view`]).
+use geppio_core::apps::code::{self, CodeActivity};
+use geppui::{Metrics, Rect, TextField, Theme, button, checkbox, disclosure, icon_button};
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -40,7 +39,6 @@ pub struct CodeUi {
     pub match_case: bool,
     pub filters_open: bool,
     pub excluded_open: bool,
-    pub git_mode: GitMode,
     pub rail_scroll: ScrollHandle,
     pub search_scroll: ScrollHandle,
 }
@@ -82,7 +80,6 @@ impl CodeUi {
             match_case: false,
             filters_open: false,
             excluded_open: false,
-            git_mode: GitMode::Changes,
             rail_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
         }
@@ -235,7 +232,9 @@ impl Workbench {
                 self.explorer_panel(width - 2.0, height - 2.0, true, false, m, t, cx)
             }
             CodeActivity::Search => self.code_search(m, t, window, cx),
-            CodeActivity::Git => self.code_git(m, t, cx).into_any_element(),
+            CodeActivity::Git => {
+                self.git_panel(crate::git_view::Surface::Activity, true, false, m, t, cx)
+            }
         };
         Some(
             card(m, t)
@@ -400,93 +399,6 @@ impl Workbench {
                     .child(content),
             )
             .into_any_element()
-    }
-
-    /// `GitChanges` without a folder: the header actions, the content switch and the hint.
-    fn code_git(&self, m: Metrics, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let git_mode = self.apps.ui.git_mode;
-        let action = |id: &'static str, label: &'static str| {
-            button(id).label(label).text(12.0, 400.0).disabled(true)
-        };
-        let mode_button = |id: &'static str, label: &'static str, mode: GitMode| {
-            let pressed = git_mode == mode;
-            // `.git-modes button[aria-pressed=true]`: 650 and a 2px accent line inside the
-            // bottom edge.
-            div()
-                .relative()
-                .child(
-                    button(id)
-                        .plain()
-                        .label(label)
-                        .text(12.0, if pressed { 650.0 } else { 400.0 })
-                        .pressed(pressed)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apps.ui.git_mode = mode;
-                            cx.notify();
-                        })),
-                )
-                .when(pressed, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(m.px(2.0))
-                            .bg(t.accent),
-                    )
-                })
-        };
-        div()
-            .id("code-git")
-            .role(gpui::Role::Region)
-            .aria_label("Alterações Git")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(m.px(8.0))
-            .p(m.px(10.0))
-            .overflow_hidden()
-            .text_size(m.px(12.0))
-            .line_height(m.px(16.0))
-            .text_color(t.text)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(m.px(6.0))
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_weight(css_weight(700.0))
-                            .child("Git"),
-                    )
-                    .child(action("code-git-refresh", git_mode.refresh_label()))
-                    .child(action("code-git-window", "Abrir Git em janela")),
-            )
-            .child(
-                div()
-                    .id("code-git-modes")
-                    .role(gpui::Role::Group)
-                    .aria_label("Conteúdo Git")
-                    .flex()
-                    .flex_wrap()
-                    .gap(m.px(4.0))
-                    .child(mode_button(
-                        "code-git-changes",
-                        "Alterações",
-                        GitMode::Changes,
-                    ))
-                    .child(mode_button(
-                        "code-git-history",
-                        "Histórico",
-                        GitMode::History,
-                    )),
-            )
-            .child(div().child("Abra uma pasta no Explorador para consultar sua raiz Git."))
     }
 
     /// `FileEditor` on the Main port (`.direct-file-editor`): the window's documents in a

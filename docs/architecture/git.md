@@ -1,5 +1,36 @@
 # First-party Git pilot — Issues #50–52, #55, #67
 
+## Native host — alpha.116
+
+The Rust/GPUI host (#75, D2b) ports the pilot with the same boundary. `git_process.rs` resolves
+only `%ProgramW6432%` (else `%ProgramFiles%`) `\Git\cmd\git.exe` as `resolveGitExecutable` does
+and starts it with a cleared environment that is exactly `gitEnvironment(home)`, no shell,
+`CREATE_NO_WINDOW`, `--no-optional-locks --no-pager`, the 512 KiB output cap and the 15-second
+deadline. The launcher starts suspended and joins a kill-on-close job object before it runs
+(`platform.rs`, the only FFI file), so a stop also ends the real Git it starts; a result is
+returned only once both pipes closed, as the reference's `close` event. `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` are added only for the validated real
+index and objects of the one index write; the `check-ignore` query alone drops
+`GIT_LITERAL_PATHSPECS` and may exit with 1. `git_fs.rs` ports `GitStore`: the metadata
+checks, the private copy (`HEAD`, `index`, `packed-refs`, `refs/`, loose objects and pack/idx
+pairs; no accelerators, alternates or hooks), the configuration rebuilt from validated `core`
+values, the breadth-first working-tree walk with Git's ignores, the witnesses around status and
+the write, the patch through `apply --cached`, and first-parent history. The root's identity
+chain (the Explorer's grant) is revalidated before, after every command and after cleanup.
+`geppio-core::git` holds the pure parsers (porcelain status, ordinary index, `cat-file` batches,
+commits, raw tree comparisons), the labels and badges, and the side-by-side comparison
+(`similar` Myers line diff with character highlights, 5-second deadline). SHA-1 and SHA-256 are
+project-owned. Messages are the reference's fixed, path-free texts; stderr is never shown.
+
+"Alterações Git" is one session shared by GeppIO Code's activity, the `host:git-changes` widget
+(catalog, maximizable) and the floating window (460×390, position kept only while open, "Mover
+janela" with arrows, Shift, Enter and Escape, and a title drag). Queries run when a project
+opens, on "Atualizar", after a confirmed index action and after an Explorer refresh or write or
+a document save, waiting for the Explorer, the documents and Edit; there is no watcher.
+"Comparação Git" is a read-only dialog with Monaco's diff colours in both themes; Escape closes
+it and focus returns to its row. Known differences: no syntax colouring and no horizontal
+scrolling in the comparison, and the project menu's search and reports windows stay
+unavailable.
+
 ## First-parent history — alpha.67
 
 The Code sidebar, Workbench widget and floating Git window share the **Alterações**

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 geppui-board.workspace = true
+similar.workspace = true
 
 [lints]
 workspace = true

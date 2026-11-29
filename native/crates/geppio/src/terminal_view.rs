@@ -1015,9 +1015,12 @@ impl Element for TerminalGrid {
         let cursor_point = content.cursor.point;
         let cursor_row = cursor_point.line.0 + offset;
         let cursor_shape = content.cursor.shape;
+        // Before any session an unfocused terminal is empty, as xterm shows it (S77/S78); a
+        // focused one shows its cursor ("Mostrar Terminal", S54).
         let show_cursor = cursor_shape != CursorShape::Hidden
             && (0..rows as i32).contains(&cursor_row)
-            && cursor_point.column.0 < cols;
+            && cursor_point.column.0 < cols
+            && (focused || t.state.phase != Phase::None);
         let solid_cursor = show_cursor && active && cursor_shape == CursorShape::Block;
         let selection_range = content.selection;
         let color = |hex: u32, dim: bool| rgba(hex, if dim { 0.5 } else { 1.0 });

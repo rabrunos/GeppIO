@@ -81,6 +81,8 @@ pub struct Workbench {
     pub(crate) documents: crate::document_view::DocumentUi,
     /// The terminal shared by GeppIO Code's Bottom card and the terminal widget.
     pub(crate) terminal: Entity<crate::terminal_view::Terminal>,
+    /// "Alterações Git": the session shared by the Git activity, the widget and the window.
+    pub(crate) git: crate::git_view::GitUi,
     /// The maximized Main surface (presentation only).
     pub(crate) maximize: crate::maximize_view::MaximizeUi,
     /// Header triggers, which regain focus when their panel closes.
@@ -333,6 +335,7 @@ impl Workbench {
                 cx,
             ),
             terminal,
+            git: crate::git_view::GitUi::new(),
             maximize: Default::default(),
             triggers: Triggers {
                 plugins: cx.focus_handle(),
@@ -860,6 +863,11 @@ impl Workbench {
         if self.menu_accelerator(event, window, cx) {
             return;
         }
+        // Keys inside the read-only comparison stay there: Escape closes it and Ctrl+S never
+        // saves a hidden draft.
+        if self.git_comparison_key(event, window, cx) {
+            return;
+        }
         // Keys inside the open name form stay there: Escape closes only it.
         if self.explorer.form.is_some() {
             if event.keystroke.key == "escape" {
@@ -1356,16 +1364,24 @@ impl Workbench {
             })
             // `.project-actions` is hidden while an App presents (`showLayoutActions`).
             .when(!self.code_active(), |el| {
-                el.child(self.project_actions(m, explorer, cx))
+                el.child(self.project_actions(m, c.r.narrow, explorer, cx))
             })
     }
 
-    /// "Ver arquivos", "Editar layout" and "Mais opções do projeto" (Workbench only).
-    fn project_actions(&self, m: Metrics, explorer: geppui::Button, cx: &mut Context<Self>) -> Div {
+    /// The project's Git chips (an open project, wider than 1100px), "Ver arquivos",
+    /// "Editar layout" and "Mais opções do projeto" (Workbench only).
+    fn project_actions(
+        &self,
+        m: Metrics,
+        narrow: bool,
+        explorer: geppui::Button,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let editing = self.editing();
         div()
             .flex()
             .items_center()
+            .when(!narrow, |el| el.children(self.git_chips(m)))
             .child(explorer.on_click(cx.listener(|this, _, _, cx| this.browse_project(cx))))
             .child(
                 div().ml(m.px(11.0)).child(
@@ -1859,6 +1875,11 @@ impl Render for Workbench {
             let handle = gpui::Focusable::focus_handle(&field, cx);
             window.focus(&handle, cx);
         }
+        // A Git query waits for the Explorer, the documents and Edit: once they settled,
+        // the deferred one starts.
+        if self.git_wants_drain() {
+            cx.defer_in(window, |this, _, cx| this.git_drain(cx));
+        }
         if let Some(save) = self.pending_focus.take() {
             let handle = if save {
                 self.save_focus.clone()
@@ -2253,10 +2274,17 @@ impl Render for Workbench {
         // Splitters stay usable in Edit (resize without collapsing).
         layers.extend(splitters);
         layers.push(self.status_bar(&c, &s, cx).into_any_element());
+        // The floating Git window, over the work area and under the menus and dialogs.
+        if let Some(floating) = self.git_window_layer(m, t, window, cx) {
+            layers.push(floating);
+        }
         layers.push(self.header(&c, cx).into_any_element());
         layers.extend(self.overlays(m, t, window, cx));
         if let Some(form) = self.explorer_form_dialog(m, t, window, cx) {
             layers.push(form);
+        }
+        if let Some(comparison) = self.git_comparison_dialog(m, t, cx) {
+            layers.push(comparison);
         }
         layers.extend(self.bar_overlays(m, t, window, cx));
         layers.extend(self.composition_overlays(m, t, window, cx));
@@ -2293,6 +2321,9 @@ impl Render for Workbench {
                 .with_priority(5)
                 .into_any_element(),
             );
+        }
+        if let Some(cover) = self.git_drag_cover(cx) {
+            layers.push(cover);
         }
         if self.automation.trace.is_some() {
             self.trace_edit_state(now, window, cx);
@@ -2331,6 +2362,7 @@ impl Render for Workbench {
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     let pressed = e.pressed_button == Some(MouseButton::Left);
                     if !this.document_divider_move(pos, pressed, cx)
+                        && !this.git_window_move(pos, pressed, cx)
                         && !this.pair_move(pos, pressed, cx)
                         && !this.swap_move(pos, pressed, cx)
                         && !this.panel_move(pos, pressed, cx)
@@ -2348,6 +2380,7 @@ impl Render for Workbench {
                     let m = this.metrics;
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     if !this.document_divider_up(cx)
+                        && !this.git_window_up(cx)
                         && !this.pair_up(pos, cx)
                         && !this.swap_up(pos, cx)
                         && !this.panel_up(pos, cx)
@@ -2367,6 +2400,7 @@ impl Render for Workbench {
                     let m = this.metrics;
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     if !this.document_divider_up(cx)
+                        && !this.git_window_up(cx)
                         && !this.pair_up(pos, cx)
                         && !this.swap_up(pos, cx)
                         && !this.panel_up(pos, cx)

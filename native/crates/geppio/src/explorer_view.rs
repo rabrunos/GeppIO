@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use geppio_core::explorer::tree::{self, Key, KeyEffect, Row};
 use geppio_core::explorer::write::{self, Mutation};
 use geppio_core::explorer::{DirectoryStore, ExplorerError, ExplorerSession, NodeId, NodeKind};
+use geppio_core::git;
 use geppio_core::workspace::{self, Project, WorkspaceStatus};
 use geppui::{
     DialogButtonKind, Metrics, TextField, Theme, button, css_weight, dialog, dialog_button, icon,
@@ -33,12 +34,11 @@ use gpui::{
 };
 
 use crate::explorer_fs::{self, Held, MemoryBridge, Offer, Op, Outcome};
+use crate::git_view::DiskChange;
 use crate::panels::Menu;
 use crate::workbench::Workbench;
 use crate::workspace_fs::Memory;
 
-/// The Explorer's Git line when the root is not a repository (`git-failure.ts`).
-const NOT_REPOSITORY: &str = "A pasta selecionada não contém .git. Selecione a raiz exata do repositório; pastas internas não são descobertas automaticamente.";
 /// `.explorer-row` height.
 const ROW: f32 = 24.0;
 /// The longest a window close waits for an operation or the project save.
@@ -177,6 +177,15 @@ impl ExplorerUi {
             .map(|(path, _)| path.to_owned())
     }
 
+    /// The selected root's native folder and frozen identity chain, while no operation
+    /// holds the grant (the Git operations revalidate both).
+    pub fn root_descriptor(&self) -> Option<(String, String)> {
+        self.held
+            .as_ref()
+            .and_then(|held| held.store.descriptor())
+            .map(|(path, chain)| (path.to_owned(), chain.to_owned()))
+    }
+
     pub fn root_name(&self) -> Option<&str> {
         self.session.root().map(|root| root.name.as_str())
     }
@@ -221,6 +230,8 @@ impl Workbench {
             || self.documents.busy
             || self.editing()
             || self.explorer.closing != Closing::Open
+            // "Preparar"/"Despreparar" holds the disk like the reference's `indexWriting`.
+            || self.git.index_writing()
     }
 
     /// The name the header and the context bar show: the open folder, else the layout name.
@@ -323,6 +334,12 @@ impl Workbench {
         );
         let keep_scroll = !matches!(op, Op::Select(_) | Op::RestoreCommit(_) | Op::Release);
         let before = self.explorer.session.root().map(|root| root.id);
+        // What the operation may change on disk for the Git status (`diskVersion`).
+        let disk = match op {
+            Op::Refresh => Some(DiskChange::Saved),
+            Op::Mutate { .. } => Some(DiskChange::Written),
+            _ => None,
+        };
         let session = self.explorer.session.clone();
         let protected = self.explorer.protected.clone();
         let task = cx
@@ -335,7 +352,7 @@ impl Workbench {
                     ticket,
                     outcome,
                     (keep_focus, keep_scroll),
-                    after,
+                    (after, disk),
                     before,
                     cx,
                 )
@@ -352,7 +369,7 @@ impl Workbench {
         ticket: u64,
         outcome: Outcome,
         (keep_focus, keep_scroll): (bool, bool),
-        after: After,
+        (after, disk): (After, Option<DiskChange>),
         before: Option<NodeId>,
         cx: &mut Context<Self>,
     ) {
@@ -386,6 +403,7 @@ impl Workbench {
                 self.explorer.busy = false;
                 self.explorer.form = None;
             }
+            self.git_sync(None, cx);
             cx.notify();
             return;
         }
@@ -445,6 +463,8 @@ impl Workbench {
         self.explorer_resume_close(cx);
         // A finished write unlocks the editors.
         self.document_sync_editing(cx);
+        // A new root, a refresh or a write: the Git status follows.
+        self.git_sync(disk, cx);
         cx.notify();
     }
 
@@ -480,6 +500,8 @@ impl Workbench {
         if self.explorer_disabled() || self.explorer.session.root().is_none() {
             return;
         }
+        // Releasing revokes the grant: the running Git query stops at once (`guard()`).
+        self.git.cancel();
         self.explorer_start(Op::Release, After::Nothing, cx);
     }
 
@@ -833,6 +855,13 @@ impl Workbench {
             Closing::Saving => return false,
             Closing::Open | Closing::Waiting => {}
         }
+        // A started index write finishes before the window goes (bounded): a cut-off
+        // `apply` could leave `index.lock` in the user's repository.
+        if self.git.index_writing() {
+            self.explorer.closing = Closing::Waiting;
+            self.explorer_close_deadline(cx);
+            return false;
+        }
         // The operation in flight holds the grant: ask again when it ends.
         let Some(held) = self.explorer.held.as_ref().filter(|_| !self.explorer.busy) else {
             self.explorer.closing = Closing::Waiting;
@@ -871,6 +900,11 @@ impl Workbench {
                     this.explorer_close_deadline(cx);
                     return;
                 }
+                // An index write in flight gets its own bound before the window goes.
+                if this.git.index_writing() && !this.git.write_wait_over() {
+                    this.explorer_close_deadline(cx);
+                    return;
+                }
                 this.explorer.closing = Closing::Done;
                 this.explorer_close_window(cx);
             });
@@ -878,8 +912,8 @@ impl Workbench {
         .detach();
     }
 
-    /// A close asked while an operation ran goes on once it ended.
-    fn explorer_resume_close(&mut self, cx: &mut Context<Self>) {
+    /// A close asked while an operation (or a Git index write) ran goes on once it ended.
+    pub(crate) fn explorer_resume_close(&mut self, cx: &mut Context<Self>) {
         if self.explorer.closing == Closing::Waiting
             && !self.explorer.busy
             && self.explorer.held.is_some()
@@ -890,6 +924,8 @@ impl Workbench {
     }
 
     fn explorer_close_window(&mut self, cx: &mut Context<Self>) {
+        // The window's Git work ends with it (the reference aborts on destruction).
+        self.git.cancel();
         if let Some(window) = self.explorer.window {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -1070,56 +1106,58 @@ impl Workbench {
                             })),
                     ),
             );
-            // The Git line only for a root without `.git`; with one, the Git status of a
-            // later step is not shown yet.
-            if self.explorer.has_git == Some(false) {
-                let max = (height * 0.2).min(64.0);
-                panel = panel.child(
-                    div()
-                        .id("explorer-git-status")
-                        .role(gpui::Role::Status)
-                        .flex_none()
-                        .max_h(m.px(max))
-                        .border_b(m.border(1.0))
-                        .border_color(t.border)
-                        .text_size(m.px(11.0))
-                        .line_height(m.px(15.0))
-                        .text_color(t.text_muted)
-                        .child(
-                            geppui::scroll_area("explorer-git-scroll", &self.explorer.git_scroll)
-                                .thin()
-                                .arrows(true)
-                                .locked(!interactive)
-                                .child(
-                                    div()
-                                        .px(m.px(8.0))
-                                        .py(m.px(3.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_end()
-                                        // Full width so the message wraps inside the panel
-                                        // (GPUI has no inline flow for the trailing button).
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .child(format!("Git: {NOT_REPOSITORY}")),
-                                        )
-                                        .child(
-                                            div().ml(m.px(6.0)).child(
-                                                button("explorer-git-refresh")
-                                                    .plain()
-                                                    .label("Atualizar")
-                                                    .accessible_name("Atualizar Git no Explorador")
-                                                    .text(11.0, 400.0)
-                                                    .foreground(t.text_muted)
-                                                    .disabled(true),
-                                            ),
+            // `.explorer-git-status`: the session's state for this root and "Atualizar".
+            let git = &self.git;
+            let status = git.status_of(Some(root.id));
+            let line = git::labels::explorer_line(git.busy, git.error.as_deref(), status);
+            let title = git::labels::explorer_title(git.error.as_deref());
+            let max = (height * 0.2).min(64.0);
+            panel = panel.child(titled(
+                div()
+                    .id("explorer-git-status")
+                    .role(gpui::Role::Status)
+                    .flex_none()
+                    .max_h(m.px(max))
+                    .border_b(m.border(1.0))
+                    .border_color(t.border)
+                    .text_size(m.px(11.0))
+                    .line_height(m.px(15.0))
+                    .text_color(t.text_muted)
+                    .child(
+                        geppui::scroll_area("explorer-git-scroll", &self.explorer.git_scroll)
+                            .thin()
+                            .arrows(true)
+                            .locked(!interactive)
+                            .child(
+                                div()
+                                    .px(m.px(8.0))
+                                    .py(m.px(3.0))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_end()
+                                    // The message and "Atualizar" flow like inline text:
+                                    // the button stays on the line while both fit, and
+                                    // a longer message wraps with the button below it.
+                                    .child(div().min_w_0().flex_shrink(1.0).child(line))
+                                    .child(
+                                        div().ml(m.px(6.0)).child(
+                                            button("explorer-git-refresh")
+                                                .plain()
+                                                .label("Atualizar")
+                                                .accessible_name("Atualizar Git no Explorador")
+                                                .text(11.0, 400.0)
+                                                .foreground(t.text_muted)
+                                                .disabled(git.busy || disabled || !live)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.git_refresh(cx)
+                                                })),
                                         ),
-                                ),
-                        ),
-                );
-            }
+                                    ),
+                            ),
+                    ),
+                "explorer-git-status",
+                Some(SharedString::from(title)),
+            ));
         } else {
             panel = panel.child(
                 div()
@@ -1142,11 +1180,21 @@ impl Workbench {
                     ),
             );
         }
+        // The Git badges of this root's snapshot (`gitDecorations`).
+        let decorations =
+            git::labels::decorations(self.git.status_of(root.as_ref().map(|root| root.id)));
         let tree = root.as_ref().map(|_| {
             let mut items: Vec<AnyElement> = Vec::new();
             for row in &rows {
                 let focus = Some(row.node.id) == focused;
-                items.push(self.explorer_row(row, focus, width, live, disabled, m, t, cx));
+                let decoration = match row.node.kind {
+                    NodeKind::Directory => decorations.folders.get(&row.path),
+                    NodeKind::File => decorations.files.get(&row.path),
+                    NodeKind::Blocked => None,
+                };
+                items.push(
+                    self.explorer_row(row, focus, decoration, width, live, disabled, m, t, cx),
+                );
                 let id = row.node.id;
                 if row.node.kind == NodeKind::Directory && session.is_expanded(id) {
                     if let Some(error) = session.error_of(id) {
@@ -1232,6 +1280,7 @@ impl Workbench {
         &self,
         row: &Row<'_>,
         focused: bool,
+        decoration: Option<&git::labels::Decoration>,
         width: f32,
         live: bool,
         disabled: bool,
@@ -1249,10 +1298,10 @@ impl Workbench {
         let indent = tree::indent(row.level, f64::from(width)) as f32;
         let accent = t.accent;
         let key = SharedString::from(format!("explorer-node-{}", id.0));
-        let title = if blocked {
-            format!("{} — item não suportado", node.name)
-        } else {
-            node.name.clone()
+        let title = match decoration {
+            _ if blocked => format!("{} — item não suportado", node.name),
+            Some(d) => format!("{} — {}", node.name, d.description),
+            None => node.name.clone(),
         };
         let chevron = if folder {
             icon("chevron-right", m)
@@ -1269,6 +1318,9 @@ impl Workbench {
             .group(group.clone())
             .role(gpui::Role::TreeItem)
             .aria_label(SharedString::from(node.name.clone()))
+            .when_some(decoration, |el, d| {
+                el.aria_description(SharedString::from(d.description.clone()))
+            })
             .aria_level(row.level)
             .aria_position_in_set(row.position)
             .aria_size_of_set(row.count)
@@ -1321,58 +1373,91 @@ impl Workbench {
                     .text_ellipsis()
                     .child(SharedString::from(node.name.clone())),
             )
-            // `.explorer-row-rename`: a file row's pencil, shown on hover or focus.
-            .when(kind == NodeKind::File, |el| {
-                let reason = write::rename_reason(disabled || !live, Some(kind));
-                let pencil = SharedString::from(format!("explorer-rename-{}", id.0));
-                let label = SharedString::from(format!("Renomear {}", node.name));
-                let tip = reason.map_or_else(|| label.clone(), SharedString::from);
-                el.child(
-                    div()
-                        .ml_auto()
-                        .flex_none()
-                        .opacity(if focused && live && self.explorer.tree_focused {
-                            1.0
-                        } else {
-                            0.0
-                        })
-                        .group_hover(group.clone(), |s| s.opacity(1.0))
-                        .child(titled(
+            // The trailing `.explorer-git-badge` and `.explorer-row-rename` (a file row's
+            // pencil, shown on hover or focus; hidden, it takes no room, as `display: none`).
+            .child({
+                let badge = decoration.map(|d| {
+                    let badge_id = SharedString::from(format!("explorer-badge-{}", id.0));
+                    titled(
+                        div()
+                            .id(badge_id.clone())
+                            .aria_label(SharedString::from(d.description.clone()))
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .min_w(m.px(14.0))
+                            .px(m.px(3.0))
+                            .rounded(m.px(3.0))
+                            .border(m.border(1.0))
+                            .border_color(t.border)
+                            .text_size(m.px(11.0))
+                            .line_height(m.px(15.0))
+                            .font_weight(css_weight(600.0))
+                            .text_color(t.accent)
+                            .child(SharedString::from(d.badge.clone())),
+                        badge_id,
+                        Some(SharedString::from(d.description.clone())),
+                    )
+                });
+                let gap = if badge.is_some() { 4.0 } else { 0.0 };
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .children(badge)
+                    .when(kind == NodeKind::File, |el| {
+                        let reason = write::rename_reason(disabled || !live, Some(kind));
+                        let pencil = SharedString::from(format!("explorer-rename-{}", id.0));
+                        let label = SharedString::from(format!("Renomear {}", node.name));
+                        let tip = reason.map_or_else(|| label.clone(), SharedString::from);
+                        let shown = focused && live && self.explorer.tree_focused;
+                        el.child(
                             div()
-                                .id(pencil.clone())
-                                .role(gpui::Role::Button)
-                                .aria_label(label)
-                                .flex()
-                                .items_center()
-                                .px(m.px(3.0))
-                                .py(m.px(1.0))
-                                .rounded(m.px(4.0))
-                                .when(reason.is_some(), |el| el.opacity(0.5))
-                                .when(reason.is_none() && live, |el| {
-                                    el.cursor_pointer()
-                                        .hover(move |s| s.bg(t.control_hover))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                this.explorer.session.set_focus(Some(id));
-                                                window.focus(&this.explorer.tree_focus, cx);
-                                                this.explorer_prompt(
-                                                    Mutation::RenameFile,
-                                                    Some(id),
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
+                                .flex_none()
+                                .overflow_hidden()
+                                .when(shown, |el| el.ml(m.px(gap)))
+                                .when(!shown, |el| el.w(m.px(0.0)).opacity(0.0))
+                                .group_hover(group.clone(), move |s| {
+                                    s.w_auto().ml(m.px(gap)).opacity(1.0)
                                 })
-                                .child(icon("pencil-square", m).size(14.0).color(t.text)),
-                            pencil,
-                            Some(tip),
-                        )),
-                )
+                                .child(titled(
+                                    div()
+                                        .id(pencil.clone())
+                                        .role(gpui::Role::Button)
+                                        .aria_label(label)
+                                        .flex()
+                                        .items_center()
+                                        .px(m.px(3.0))
+                                        .py(m.px(1.0))
+                                        .rounded(m.px(4.0))
+                                        .when(reason.is_some(), |el| el.opacity(0.5))
+                                        .when(reason.is_none() && live, |el| {
+                                            el.cursor_pointer()
+                                                .hover(move |s| s.bg(t.control_hover))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.explorer.session.set_focus(Some(id));
+                                                        window.focus(&this.explorer.tree_focus, cx);
+                                                        this.explorer_prompt(
+                                                            Mutation::RenameFile,
+                                                            Some(id),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                        })
+                                        .child(icon("pencil-square", m).size(14.0).color(t.text)),
+                                    pencil,
+                                    Some(tip),
+                                )),
+                        )
+                    })
             });
         titled(element, key, Some(title.into())).into_any_element()
     }

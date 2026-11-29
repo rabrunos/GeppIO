@@ -29,7 +29,12 @@ use crate::widgets;
 use crate::workbench::Workbench;
 
 /// The widget types this host can show maximized.
-const MAXIMIZE_TYPES: [&str; 3] = ["host:file-explorer", "host:file-editor", "host:terminal"];
+const MAXIMIZE_TYPES: [&str; 4] = [
+    "host:file-explorer",
+    "host:file-editor",
+    "host:terminal",
+    geppio_core::git::WIDGET_TYPE,
+];
 
 /// The maximize presentation of this window.
 #[derive(Default)]
@@ -230,6 +235,8 @@ impl Workbench {
                 .into_any_element()
         } else if frame.fixture == widgets::TERMINAL {
             self.terminal_panel(false, m, t, cx)
+        } else if frame.fixture == widgets::GIT_CHANGES {
+            self.git_panel(crate::git_view::Surface::Widget, true, false, m, t, cx)
         } else {
             self.explorer_panel(shown.w - 2.0, shown.h - 2.0 - 42.0, true, false, m, t, cx)
         };

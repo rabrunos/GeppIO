@@ -24,6 +24,8 @@ pub const FILE_EXPLORER: &str = "file-explorer";
 pub const FILE_EDITOR: &str = "file-editor";
 /// The render key of the host terminal widget (`host:terminal`).
 pub const TERMINAL: &str = "terminal";
+/// The render key of "Alterações Git" (`host:git-changes`).
+pub const GIT_CHANGES: &str = "git-changes";
 
 /// What this host draws for a widget type: a demo fixture, or a host widget it renders
 /// itself (the Explorer, the file editor, the terminal). Other host and plugin types (no fixture) are not
@@ -34,13 +36,14 @@ pub fn render_key(t: &geppio_core::workbench::WidgetType) -> Option<String> {
         "host:file-explorer" => Some(FILE_EXPLORER.to_owned()),
         "host:file-editor" => Some(FILE_EDITOR.to_owned()),
         "host:terminal" => Some(TERMINAL.to_owned()),
+        geppio_core::git::WIDGET_TYPE => Some(GIT_CHANGES.to_owned()),
         _ => None,
     })
 }
 
 /// Whether the host draws this render key's content itself (it scrolls itself).
 pub fn host_drawn(key: &str) -> bool {
-    key == FILE_EXPLORER || key == FILE_EDITOR || key == TERMINAL
+    key == FILE_EXPLORER || key == FILE_EDITOR || key == TERMINAL || key == GIT_CHANGES
 }
 
 pub fn title(id: &str) -> &'static str {
@@ -52,6 +55,9 @@ pub fn title(id: &str) -> &'static str {
     }
     if id == TERMINAL {
         return "Terminal";
+    }
+    if id == GIT_CHANGES {
+        return geppio_core::git::TITLE;
     }
     DEMO.iter()
         .find(|(k, _)| *k == id)
