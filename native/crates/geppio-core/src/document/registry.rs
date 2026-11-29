@@ -7,7 +7,10 @@
 //!   fit [`SESSION_BYTES`] ([`admits_document`]).
 //! - Tabs follow the opening order; a new or opened document becomes active. Closing the
 //!   active one selects the previous tab, else the next (`release`, `closeOccurrence`).
-//! - Untitled documents are named "Sem título N" with a counter that never repeats.
+//! - Untitled documents are named "Sem título N" with a counter that never repeats; a
+//!   recovered copy reopens untitled under its own name without advancing it.
+//! - Every confirmed disk state (open, save, reload, rename) gets a new revision, which the
+//!   draft recovery binds copies to (`DocumentSnapshot.revision`).
 //! - A draft edit is accepted only within the draft limits ([`accepts_draft`]); an exact
 //!   proposal whose LF model equals the disk text becomes the disk text, so returning to it
 //!   is clean ([`restore_disk_text`]).
@@ -67,6 +70,8 @@ pub struct Document {
     pub name: String,
     /// `parent/name` (the tab's tooltip without a project location).
     pub label: String,
+    /// Changes with every confirmed disk state (`DocumentSnapshot.revision`).
+    pub revision: u64,
     pub untitled: bool,
     pub location: Option<Location>,
     /// The confirmed exact text on disk (empty for an untitled document).
@@ -151,6 +156,7 @@ pub struct Registry {
     active: Option<DocumentId>,
     issued: u64,
     untitled: usize,
+    revisions: u64,
 }
 
 impl Registry {
@@ -191,27 +197,65 @@ impl Registry {
         DocumentId(self.issued)
     }
 
+    fn revise(&mut self) -> u64 {
+        self.revisions += 1;
+        self.revisions
+    }
+
+    /// The open documents in opening order (the `ids` the editor groups synchronise with).
+    pub fn ids(&self) -> Vec<DocumentId> {
+        self.documents.iter().map(|d| d.id).collect()
+    }
+
     /// "Novo documento": an empty untitled document, active.
     pub fn create(&mut self) -> Result<DocumentId, DocumentError> {
         admits_untitled(self.documents.len())?;
         self.untitled += 1;
-        let id = self.issue();
         let name = untitled_name(self.untitled);
+        Ok(self.push_untitled(name, false))
+    }
+
+    /// A recovered copy reopened as an untitled document with its own name and mark
+    /// (`DocumentStore.create({ name, bom })`), active; the untitled counter stays.
+    pub fn create_recovered(&mut self, name: &str, bom: bool) -> Result<DocumentId, DocumentError> {
+        admits_untitled(self.documents.len())?;
+        Ok(self.push_untitled(name.to_owned(), bom))
+    }
+
+    fn push_untitled(&mut self, name: String, bom: bool) -> DocumentId {
+        let id = self.issue();
+        let revision = self.revise();
         self.documents.push(Document {
             id,
             label: name.clone(),
             name,
+            revision,
             untitled: true,
             location: None,
             disk: String::new(),
-            bom: false,
+            bom,
             draft: String::new(),
             language: None,
             error: None,
             code: None,
         });
         self.active = Some(id);
-        Ok(id)
+        id
+    }
+
+    /// `adoptRecoveredText(id, revision, text)`: an untitled document at `revision` whose
+    /// draft is empty or already `text` takes the recovered text (within the draft limits).
+    pub fn adopt_recovered(&mut self, id: DocumentId, revision: u64, text: &str) -> bool {
+        let Some(document) = self.get(id) else {
+            return false;
+        };
+        if !document.untitled
+            || document.revision != revision
+            || !document.draft.is_empty() && document.draft != text
+        {
+            return false;
+        }
+        self.propose(id, text)
     }
 
     /// Whether a file of `bytes` (with its mark) may open: eight documents and 8 MiB of the
@@ -236,10 +280,12 @@ impl Registry {
         bom: bool,
     ) -> DocumentId {
         let id = self.issue();
+        let revision = self.revise();
         self.documents.push(Document {
             id,
             name,
             label,
+            revision,
             untitled: false,
             location,
             draft: text.clone(),
@@ -320,8 +366,10 @@ impl Registry {
         text: String,
         destination: Option<(String, String, Option<Location>)>,
     ) {
+        let revision = self.revise();
         if let Some(document) = self.get_mut(id) {
             document.disk = text;
+            document.revision = revision;
             document.untitled = false;
             document.error = None;
             document.code = None;
@@ -342,10 +390,12 @@ impl Registry {
         label: String,
         location: Option<Location>,
     ) {
+        let revision = self.revise();
         if let Some(document) = self.get_mut(id) {
             document.name = name;
             document.label = label;
             document.location = location;
+            document.revision = revision;
             document.error = None;
             document.code = None;
         }
@@ -353,7 +403,9 @@ impl Registry {
 
     /// A confirmed reload: the disk text and mark replace both texts.
     pub fn reloaded(&mut self, id: DocumentId, text: String, bom: bool) {
+        let revision = self.revise();
         if let Some(document) = self.get_mut(id) {
+            document.revision = revision;
             document.draft = text.clone();
             document.disk = text;
             document.bom = bom;
@@ -428,6 +480,47 @@ mod tests {
         assert_eq!(r.admit(0), Err(DocumentError::Limit));
         assert!(r.reorder(d, 3));
         assert_eq!(r.index_of(d), Some(3));
+    }
+
+    #[test]
+    fn revisions_and_recovered_documents() {
+        let mut r = Registry::new();
+        let a = opened(&mut r, "a.txt", "x");
+        let first = r.get(a).unwrap().revision;
+        r.saved(a, "y".into(), None);
+        assert_ne!(
+            r.get(a).unwrap().revision,
+            first,
+            "a save is a new disk state"
+        );
+        let b = r.create_recovered("notes.md", true).unwrap();
+        let doc = r.get(b).unwrap().clone();
+        assert_eq!(
+            (doc.name.as_str(), doc.untitled, doc.bom),
+            ("notes.md", true, true)
+        );
+        assert_eq!(r.active_id(), Some(b));
+        assert!(
+            !r.adopt_recovered(b, doc.revision + 1, "t"),
+            "another revision"
+        );
+        assert!(r.adopt_recovered(b, doc.revision, "texto"));
+        assert!(
+            r.adopt_recovered(b, doc.revision, "texto"),
+            "the same text again"
+        );
+        assert!(!r.adopt_recovered(b, doc.revision, "outro"));
+        assert!(
+            !r.adopt_recovered(a, r.get(a).unwrap().revision, "z"),
+            "not untitled"
+        );
+        let c = r.create().unwrap();
+        assert_eq!(
+            r.get(c).unwrap().name,
+            "Sem título 1",
+            "recoveries keep the counter"
+        );
+        assert_eq!(r.ids(), vec![a, b, c]);
     }
 
     #[test]

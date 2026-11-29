@@ -17,6 +17,12 @@
 //! - [`registry`]: the window's open documents (tabs, active, drafts, scopes) without I/O.
 //! - [`session`]: open-document and draft limits, untitled names and tab labels
 //!   (`main/documents.ts`, `files-editor/session.ts`).
+//! - [`groups`]: the two editor groups, the tab arrangement and the session's group and tab
+//!   decisions (`files-editor/editor-groups.ts`, `session.ts`, `shared/workspace.ts`,
+//!   `FileEditor.tsx`).
+//! - [`recovery`]: draft recovery copies: the file codec, the slot policy, the coordinator,
+//!   the editor side and the controls (`main/draft-storage.ts`, `main/draft-recovery.ts`,
+//!   `files-editor/draft-recovery.ts`, `DraftRecoveryControls.tsx`).
 //!
 //! Offsets are UTF-8 byte offsets into the LF-normalized model unless a name says UTF-16;
 //! the reference counts UTF-16 units and the tests convert at their boundary.
@@ -25,8 +31,10 @@ pub mod dialogs;
 pub mod draft;
 pub mod edits;
 pub mod eol;
+pub mod groups;
 pub mod history;
 pub mod language;
+pub mod recovery;
 pub mod registry;
 pub mod session;
 pub mod status;

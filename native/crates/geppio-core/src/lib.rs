@@ -21,7 +21,10 @@
 
 /// The App Host: official Apps, the experience transition and GeppIO Code's presentation.
 pub mod apps;
-/// Text documents: codec, line endings, draft edits, history budget, languages and status.
+/// SHA-256 (FIPS 180-4), project-owned.
+pub mod digest;
+/// Text documents: codec, line endings, draft edits, history budget, languages, status,
+/// editor groups and draft recovery.
 pub mod document;
 pub mod explorer;
 pub mod freeform;

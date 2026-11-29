@@ -3067,6 +3067,9 @@ impl Workbench {
         state["explorer"] = self.trace_explorer();
         // The documents (names, dirty marks, scopes, feedback and status; never a path).
         state["documents"] = self.trace_documents(cx);
+        // Draft recovery: the control's phase (`data-draft-state`), whether it is enabled
+        // and the copies waiting (names only).
+        state["recovery"] = self.documents.recovery.trace();
         // The remembered project (names only), the name form and the maximized surface.
         state["workspace"] = self.trace_workspace();
         state["explorerForm"] = self.trace_form(cx);

@@ -2073,11 +2073,847 @@ async function documentFixtures() {
 /** The document reference reads real disposable files; it runs once while this module loads. */
 const DOCUMENTS_FIXTURE = await documentFixtures()
 
+/* ---------------------------------------------------------------------------------------
+ * Editor groups (native D1b-2). files-editor/editor-groups.ts EditorGroups over seeded random
+ * operation scripts; shared/workspace.ts validTabArrangement and mapTabArrangement; and the
+ * group and tab operations of EditorSession (files-editor/session.ts) over a bridge backed by
+ * the real Main DocumentStore (create, activate, release; a release of a listed document
+ * answers like an unsaved-changes "Cancelar"). Session ids are the untitled names.
+ * FileEditor.tsx is React and cannot be imported: `tabActions` and `splitGeometry` quote its
+ * TabActions items and its divider expressions verbatim.
+ * ------------------------------------------------------------------------------------- */
+const GROUPS = {
+  groups: await import('../src/geppio/src/renderer/src/files-editor/editor-groups.ts'),
+  workspace: await import('../src/geppio/src/shared/workspace.ts')
+}
+type GroupSide = 0 | 1
+type Arrangement = import('../src/geppio/src/shared/workspace.ts').TabArrangement<string>
+type EditorGroupsModel = InstanceType<typeof GROUPS.groups.EditorGroups>
+
+/** A seeded Fisher-Yates shuffle. */
+function shuffled<T>(items: readonly T[], random: (n: number) => number): T[] {
+  const out = [...items]
+  for (let i = out.length - 1; i > 0; i--) { const j = random(i + 1); [out[i], out[j]] = [out[j]!, out[i]!] }
+  return out
+}
+
+function groupScripts() {
+  const pool = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
+  const scripts: unknown[] = []
+  for (let s = 0; s < 24; s++) {
+    const random = docRandom(0x96a0 + s)
+    const groups = new GROUPS.groups.EditorGroups()
+    const saved: Arrangement[] = []
+    const ops: unknown[] = []
+    for (let step = 0; step < 32; step++) {
+      const roll = random(100), side = random(2) as GroupSide, any = pool[random(pool.length)]!
+      const tabs = groups.sides[side].tabs
+      const shown = tabs.length && random(4) ? tabs[random(tabs.length)]! : any
+      let op: unknown[]
+      if (roll < 28) {
+        const ids = shuffled(pool.filter(() => random(3) > 0), random)
+        const pick = random(6)
+        const selected = pick === 0 ? null : pick === 1 ? any : ids.length ? ids[random(ids.length)]! : null
+        groups.sync(ids, selected); op = ['sync', ids, selected]
+      } else if (roll < 40) {
+        const index = random(tabs.length + 3) - 1
+        op = ['reorder', side, shown, index, groups.reorder(side, shown, index)]
+      } else if (roll < 50) { groups.remove(side, shown); op = ['remove', side, shown] }
+      else if (roll < 64) { const move = random(2) === 1; groups.send(shown, move); op = ['send', shown, move] }
+      else if (roll < 72) { groups.merge(); op = ['merge'] }
+      else if (roll < 84) { if (groups.pinned.has(shown)) groups.pinned.delete(shown); else groups.pinned.add(shown); op = ['pin', shown] }
+      else if (roll < 92 && saved.length) { const value = saved[random(saved.length)]!; groups.restore(value); op = ['restore', value] }
+      else { groups.active = side; op = ['active', side] }
+      const snapshot = groups.snapshot()
+      saved.push(snapshot)
+      ops.push([...op, snapshot])
+    }
+    scripts.push(ops)
+  }
+  return scripts
+}
+
+function arrangementCases() {
+  const base = { split: true, active: 1, sides: [['a'], ['b']], selected: ['a', 'b'], pinned: ['b'] }
+  const ab = ['a', 'b']
+  const cases: [unknown, (string | number)[]][] = [
+    [base, ab], [{ ...base, split: false }, ab], [{ ...base, active: 0 }, ab], [{ ...base, active: 2 }, ab], [{ ...base, active: '1' }, ab],
+    [{ ...base, split: 'true' }, ab], [{ ...base, extra: 1 }, ab], [{ split: true, active: 1, sides: [['a'], ['b']], selected: ['a', 'b'] }, ab],
+    [{ ...base, sides: [['a', 'b'], []], selected: ['b', null], split: false, active: 0 }, ab], [{ ...base, sides: [['a', 'b'], []], selected: ['b', 'a'] }, ab],
+    [{ ...base, sides: [['a', 'b'], ['b']], selected: ['a', 'b'] }, ab], [{ ...base, sides: [['a', 'a'], ['b']] }, ab], [{ ...base, sides: [['a'], ['b'], []] }, ab],
+    [{ ...base, sides: [['a']] }, ab], [{ ...base, selected: ['a'] }, ab], [{ ...base, selected: ['b', 'b'] }, ab], [{ ...base, selected: [null, 'b'] }, ab],
+    [{ ...base, pinned: ['c'] }, ab], [{ ...base, pinned: ['a', 'a'] }, ab], [{ ...base, pinned: 'a' }, ab], [{ ...base, pinned: [] }, ab], [base, ['a']], [base, ['a', 'b', 'c']],
+    [{ ...base, sides: [['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'], []], selected: ['a', null], split: false, active: 0 }, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']],
+    [{ ...base, sides: [['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], []], selected: ['h', null], split: false, active: 0, pinned: ['h', 'a'] }, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']],
+    [{ split: false, active: 0, sides: [[], []], selected: [null, null], pinned: [] }, []], [{ split: false, active: 0, sides: [[], []], selected: [null, 'x'], pinned: [] }, []],
+    [{ split: true, active: 1, sides: [[], []], selected: [null, null], pinned: [] }, []], [[], ab], [null, ab], ['x', ab],
+    [{ split: true, active: 0, sides: [[0], [1]], selected: [0, 1], pinned: [1] }, [0, 1]], [{ split: true, active: 0, sides: [[0], [1]], selected: [0, 1.5], pinned: [] }, [0, 1]],
+    [{ split: true, active: 0, sides: [[0], ['1']], selected: [0, '1'], pinned: [] }, [0, 1]], [{ split: false, active: 0, sides: [[1, 0], []], selected: [0, null], pinned: [0, 1] }, [0, 1]],
+    [{ split: false, active: 0, sides: [[2], []], selected: [2, null], pinned: [] }, [0, 1]], [{ split: true, active: 1, sides: [[0], [0]], selected: [0, 0], pinned: [] }, [0]]
+  ]
+  return cases.map(([value, available]) => ({ value, available, valid: GROUPS.workspace.validTabArrangement(value, available) }))
+}
+
+function mappedArrangements() {
+  const input: Arrangement = { split: true, active: 1, sides: [['a', 'b'], ['c']], selected: ['b', 'c'], pinned: ['c', 'a'] }
+  const cases: [Arrangement, [string, string][], string[]][] = [
+    [input, [['a', 'A'], ['b', 'B'], ['c', 'C']], ['A', 'B', 'C']], [input, [['a', 'A'], ['c', 'C']], ['A', 'C', 'D']],
+    [input, [], ['X', 'Y']], [{ ...input, active: 0 }, [['b', 'B']], ['B', 'Z']], [{ ...input, selected: [null, null] }, [['a', 'A'], ['c', 'C']], ['A', 'C']]
+  ]
+  return cases.map(([value, mapping, all]) => ({ input: value, mapping, all, output: GROUPS.workspace.mapTabArrangement(value, new Map(mapping), all) }))
+}
+
+/** FileEditor.tsx TabActions, quoted: [label, enabled, title] per item. */
+function tabActions(groups: EditorGroupsModel, busy: boolean) {
+  const side = groups.active, current = groups.sides[side].selected, tabs = groups.sides[side].tabs
+  const index = current ? tabs.indexOf(current) : -1
+  const item = (label: string, allowed: boolean, reason: string) => [label, !(busy || !allowed), busy ? 'Aguarde a operação em andamento.' : allowed ? label : reason]
+  const unpinned = (id: string) => !groups.pinned.has(id)
+  return [item('Mover aba para a esquerda', index > 0, 'A aba já está no início do grupo.'),
+    item('Mover aba para a direita', index >= 0 && index < tabs.length - 1, 'A aba já está no fim do grupo.'),
+    item(current && groups.pinned.has(current) ? 'Desafixar aba' : 'Fixar aba', !!current, 'Selecione uma aba.'),
+    item('Fechar outras abas', tabs.some(id => id !== current && unpinned(id)), 'As demais abas estão fixadas ou o grupo tem apenas uma aba.'),
+    item('Fechar grupo', tabs.some(unpinned), 'O grupo está vazio ou só contém abas fixadas.'),
+    item('Fechar todas as abas', groups.sides.some(g => g.tabs.some(unpinned)), 'Há apenas abas fixadas ou nenhum documento aberto.')]
+}
+
+type SessionOp = { kind: 'create' } | { kind: 'focus'; side: GroupSide; id?: string | null } | { kind: 'close'; side: GroupSide; id?: string } | { kind: 'closeTabs'; scope: 'others' | 'group' | 'all' } |
+  { kind: 'pin'; id: string } | { kind: 'reorder'; side: GroupSide; id: string; index: number } | { kind: 'send'; move: boolean } | { kind: 'merge' } | { kind: 'cancel'; id: string }
+
+async function groupSessions() {
+  const out: unknown[] = []
+  for (let s = 0; s < 18; s++) {
+    const random = docRandom(0x5e5510 + s)
+    const store = new DOC.main.DocumentStore()
+    const names = new Map<string, string>(), canceled = new Set<string>()
+    const unexpected = () => { throw new Error('Unexpected document operation') }
+    const remember = (result: import('@geppio/runtime/documents').DocumentResult) => {
+      for (const doc of result.documents ?? []) names.set(doc.id, doc.name)
+      return result
+    }
+    const bridge = { ...DOC.authoring.unusedDocumentAuthoring, create: async () => remember(store.create()), activate: async (id: string) => store.activate(id),
+      release: async (draft: import('@geppio/runtime/documents').DocumentDraft) => canceled.has(names.get(draft.id)!) ? store.result(true)
+        : store.release(draft, async () => 'discard' as const, () => true),
+      open: unexpected, save: unexpected, reload: unexpected, close: unexpected, onCloseRequested: () => () => {} } as unknown as ConstructorParameters<typeof DOC.session.EditorSession>[0]
+    const session = new DOC.session.EditorSession(bridge)
+    const idOf = (name: string) => [...names].find(([, value]) => value === name)![0]
+    const nameOf = (id: string | null | undefined) => id ? names.get(id)! : null
+    const named = (a: Arrangement) => ({ active: a.active, split: a.split, sides: [a.sides[0].map(nameOf), a.sides[1].map(nameOf)],
+      selected: [nameOf(a.selected[0]), nameOf(a.selected[1])], pinned: a.pinned.map(nameOf) })
+    const steps: unknown[] = []
+    for (let step = 0; step < 44; step++) {
+      const groups = session.groups, open = session.snapshot().tabs.map(tab => tab.document.name)
+      const side = random(2) as GroupSide, tabs = groups.sides[side].tabs.map(id => nameOf(id)!)
+      const anyOpen = open.length ? open[random(open.length)]! : null
+      const roll = random(100)
+      let op: SessionOp
+      if (roll < 16 && open.length < 8 || !open.length) op = { kind: 'create' }
+      else if (roll < 34) { const pick = random(4); op = { kind: 'focus', side, ...(pick === 0 ? {} : pick === 1 ? { id: null } : { id: tabs.length && pick === 2 ? tabs[random(tabs.length)]! : anyOpen }) } }
+      else if (roll < 48) { const pick = random(3); op = { kind: 'close', side, ...(pick === 0 || !tabs.length ? {} : { id: tabs[random(tabs.length)]! }) } }
+      else if (roll < 54) op = { kind: 'closeTabs', scope: (['others', 'group', 'all'] as const)[random(3)]! }
+      else if (roll < 62) op = { kind: 'pin', id: anyOpen! }
+      else if (roll < 72) op = { kind: 'reorder', side, id: tabs.length ? tabs[random(tabs.length)]! : anyOpen!, index: random(tabs.length + 3) - 1 }
+      else if (roll < 84) op = { kind: 'send', move: random(2) === 1 }
+      else if (roll < 91) op = { kind: 'merge' }
+      else op = { kind: 'cancel', id: anyOpen! }
+      let result: unknown = null
+      const before = session.snapshot().notice
+      if (op.kind === 'create') result = await session.create()
+      else if (op.kind === 'focus') result = await session.focusGroup(op.side, op.id === undefined ? undefined : op.id === null ? null : idOf(op.id))
+      else if (op.kind === 'close') result = await session.closeOccurrence(op.side, op.id === undefined ? undefined : idOf(op.id))
+      else if (op.kind === 'closeTabs') result = await session.closeTabs(op.scope)
+      else if (op.kind === 'pin') session.togglePin(idOf(op.id))
+      else if (op.kind === 'reorder') result = session.reorderTab(op.side, idOf(op.id), op.index)
+      else if (op.kind === 'send') session.sendToOtherGroup(op.move)
+      else if (op.kind === 'merge') await session.mergeGroups()
+      else if (canceled.has(op.id)) canceled.delete(op.id)
+      else canceled.add(op.id)
+      const state = session.snapshot()
+      steps.push({ op, result: result ?? null, current: nameOf(state.document?.id), arrangement: named(session.groups.snapshot()), menu: tabActions(session.groups, false),
+        ...(state.notice !== before ? { notice: state.notice } : {}) })
+    }
+    out.push(steps)
+  }
+  return out
+}
+
+/** FileEditor.tsx's divider, quoted: the columns, the ARIA values and the ratio each key and drag sets. */
+function splitGeometry() {
+  const out: unknown[] = []
+  const setRatio = (ratio: number) => Math.min(0.85, Math.max(0.15, ratio))
+  for (const width of [0, 1, 8, 238, 300, 467, 468, 476, 700, 1008, 1366.5, 2560]) {
+    for (const ratio of [0.15, 0.3, 0.5, 0.515, 0.85]) {
+      const usable = Math.max(1, width - 8), first = Math.max(230, Math.min(usable - 230, usable * ratio))
+      const key = (name: string) => setRatio((name === 'Home' ? 230 : name === 'End' ? usable - 230 : first + (name === 'ArrowLeft' ? -16 : 16)) / usable)
+      out.push({ width, ratio, usable, first, valueMin: Math.round(230 / usable * 100), valueMax: Math.round((usable - 230) / usable * 100), valueNow: Math.round(first / usable * 100),
+        keys: ['ArrowLeft', 'ArrowRight', 'Home', 'End'].map(key), drags: [0, 4, 120.5, 400, 5000].map(offset => setRatio((offset - 4) / usable)) })
+    }
+  }
+  return out
+}
+
+async function groupFixtures() {
+  const menuGroups = new GROUPS.groups.EditorGroups()
+  menuGroups.sync(['a', 'b', 'c'], 'b'); menuGroups.pinned.add('a')
+  return document({
+    scripts: groupScripts(),
+    arrangements: arrangementCases(),
+    mapped: mappedArrangements(),
+    sessions: await groupSessions(),
+    busyMenu: tabActions(menuGroups, true),
+    split: splitGeometry()
+  })
+}
+const GROUPS_FIXTURE = await groupFixtures()
+
+/* ---------------------------------------------------------------------------------------
+ * Draft recovery (native D1b-2). main/draft-storage.ts encodeGeneration and decodeGeneration
+ * over valid, over-quota and invalid generations and damaged files; node:crypto SHA-256 over
+ * the padding boundaries; documentToken; main/draft-recovery.ts DraftRecovery scripts over a
+ * scripted storage and a fake document store with node:crypto randomUUID issuing
+ * `recoveryToken(1)`, `recoveryToken(2)`… (document ids and revisions use their own token
+ * families); and files-editor/draft-recovery.ts EditorRecovery over a fake editor, a
+ * scripted bridge and a fake clock (Date.now, setTimeout, clearTimeout). The recovery IPC
+ * handler of main/document-bridge.ts lives inside its registration closure: `bridgeSnapshot`,
+ * `bridgeRestore` and `bridgeConfigure` quote it. DraftRecoveryControls.tsx is React and
+ * cannot be imported: `controlLabel` and `recoveryPopover` quote its expressions verbatim.
+ * ------------------------------------------------------------------------------------- */
+const RECOVERY = {
+  storage: await import('../src/geppio/src/main/draft-storage.ts'),
+  main: await import('../src/geppio/src/main/draft-recovery.ts'),
+  editor: await import('../src/geppio/src/renderer/src/files-editor/draft-recovery.ts'),
+  shared: await import('../src/geppio/src/shared/draft-recovery.ts')
+}
+type RecoveryStatusValue = import('../src/geppio/src/shared/draft-recovery.ts').RecoveryStatus
+type Generation = import('../src/geppio/src/main/draft-storage.ts').DraftGeneration
+type Draft = import('@geppio/runtime/documents').DocumentDraft
+const recoveryToken = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const recoveryDoc = (n: number) => `00000000-0000-4000-9000-${String(n).padStart(12, '0')}`
+const recoveryRevision = (n: number) => `00000000-0000-4000-a000-${String(n).padStart(12, '0')}`
+const tokenNumber = (token: string) => Number(token.slice(24))
+const sha256 = (bytes: Uint8Array) => nodeCrypto.createHash('sha256').update(bytes).digest('hex')
+const bytesOut = (bytes: Uint8Array) => bytes.length <= 4096 ? { hex: Buffer.from(bytes).toString('hex') } : { size: bytes.length, sha256: sha256(bytes) }
+
+type RecordSpec = { key: string; version: string; name: string; bom: boolean; text: DocText }
+type GenerationSpec = { enabled: boolean; records: RecordSpec[] }
+const generationOf = (spec: GenerationSpec): Generation => ({ enabled: spec.enabled, records: spec.records.map(r => ({ ...r, text: docText(r.text) })) })
+const generationOut = (value: Generation) => ({ enabled: value.enabled, records: value.records.map(r => ({ key: r.key, version: r.version, name: r.name, bom: r.bom, ...docOut(r.text) })) })
+const copy = (n: number, name: string, text: DocText, bom = false): RecordSpec => ({ key: recoveryToken(n), version: recoveryToken(100 + n), name, bom, text })
+
+function encodeCases(): GenerationSpec[] {
+  const big = DOC_LIMIT
+  return [
+    { enabled: true, records: [] }, { enabled: false, records: [] },
+    { enabled: true, records: [copy(1, 'a.txt', 'abc')] }, { enabled: true, records: [copy(1, 'notes.md', 'olá\r\nmundo 😀', true)] },
+    { enabled: true, records: [copy(1, 'Sem título 1', ''), copy(2, 'Rascunho', '﻿inner "quoted" \\ \u0001\t\n'), copy(3, '中文 名.ts', ' é')] },
+    { enabled: true, records: Array.from({ length: 8 }, (_, i) => copy(i + 1, `f${i}.txt`, `text ${i}`)) },
+    { enabled: true, records: Array.from({ length: 9 }, (_, i) => copy(i + 1, `f${i}.txt`, '')) },
+    { enabled: false, records: [copy(1, 'a.txt', 'x')] }, { enabled: true, records: [copy(1, 'a.txt', 'x'), copy(1, 'b.txt', 'y')] },
+    { enabled: true, records: [{ ...copy(1, 'a.txt', 'x'), key: recoveryToken(1).toUpperCase() }] }, { enabled: true, records: [{ ...copy(1, 'a.txt', 'x'), version: 'v1' }] },
+    ...['', '.git', '.GIT', 'con', 'CON.txt', 'nul .txt', 'conin$', 'lpt¹', 'a/b', 'a\\b', 'x.', 'x ', 'a~1', 'a:b', 'x'.repeat(256)].map((name): GenerationSpec => ({ enabled: true, records: [copy(1, name, 'x')] })),
+    { enabled: true, records: [copy(1, 'x'.repeat(255), 'x'), copy(2, 'ok.txt', '')] },
+    { enabled: true, records: [copy(1, 'big.txt', { repeat: 'x', count: big })] }, { enabled: true, records: [copy(1, 'big.txt', { repeat: 'x', count: big }, true)] },
+    { enabled: true, records: [copy(1, 'big.txt', { repeat: 'x', count: big - 3 }, true)] }, { enabled: true, records: [copy(1, 'big.txt', { repeat: 'é', count: big / 2 + 1 })] },
+    { enabled: true, records: Array.from({ length: 8 }, (_, i) => copy(i + 1, `f${i}.txt`, { repeat: 'x', count: big - 3 }, true)) },
+    { enabled: true, records: [copy(1, 'big.txt', { repeat: 'x', count: big + 1 }), copy(2, 'con', 'x')] },
+    { enabled: true, records: [copy(1, 'con', 'x'), copy(2, 'big.txt', { repeat: 'x', count: big + 1 })] }
+  ]
+}
+
+type Part = { hex: string } | { text: string } | { fill: number; count: number } | { u32: number }
+function partsBytes(parts: Part[]) {
+  return Buffer.concat(parts.map(part => {
+    if ('hex' in part) return Buffer.from(part.hex, 'hex')
+    if ('text' in part) return Buffer.from(part.text, 'utf8')
+    if ('fill' in part) return Buffer.alloc(part.count, part.fill)
+    const prefix = Buffer.alloc(4); prefix.writeUInt32BE(part.u32); return prefix
+  }))
+}
+/** A file with `header` (an object, or raw text) and raw body parts. */
+function framed(header: unknown, ...body: Part[]): Part[] {
+  const text = typeof header === 'string' ? header : JSON.stringify(header)
+  return [{ u32: Buffer.byteLength(text) }, { text }, ...body]
+}
+function decodeCases(): ({ encoded: number } | { parts: Part[] })[] {
+  const valid = encodeCases().map((spec, index) => ({ spec, index })).filter(({ spec }) => {
+    try { RECOVERY.storage.encodeGeneration(generationOf(spec)); return true } catch { return false }
+  })
+  const item = (text: string, patch: Record<string, unknown> = {}) => ({ key: recoveryToken(1), version: recoveryToken(2), name: 'a.txt', bom: false, length: Buffer.byteLength(text), hash: sha256(Buffer.from(text)), ...patch })
+  const one = (patch: Record<string, unknown> = {}, text = 'abc', header: Record<string, unknown> = {}) => framed({ schemaVersion: 1, enabled: true, records: [item(text, patch)], ...header }, { text })
+  const raw = (bytes: number[]) => ({ hex: Buffer.from(bytes).toString('hex') })
+  const rawItem = (bytes: number[]) => ({ ...item(''), length: bytes.length, hash: sha256(Uint8Array.from(bytes)) })
+  const cases: Part[][] = [
+    [], [{ hex: '000000' }], [{ u32: 0 }], [{ u32: 2 }, { text: '{}' }], [{ u32: 16385 }, { fill: 0x20, count: 16385 }], [{ u32: 10 }, { text: '{}' }],
+    framed({ schemaVersion: 1, enabled: true, records: [] }, { fill: 0x20, count: RECOVERY_FILE_LIMIT - 47 }),
+    framed('{"schemaVersion":1,"enabled":true,"records":[]}'), framed(' {"schemaVersion" : 1.0, "enabled":true,\n"records":[ ]} '),
+    framed('{"schemaVersion":1,"enabled":false,"records":[],"enabled":true}'), framed('{"schemaVersion":1,"enabled":true,"records":[]'),
+    [{ u32: 50 }, { hex: 'efbbbf' }, { text: '{"schemaVersion":1,"enabled":true,"records":[]}' }], [{ u32: 4 }, { hex: '7bc3287d' }],
+    framed([]), framed(null), framed('"x"'), framed({ schemaVersion: 1, enabled: true, records: [], extra: 1 }), framed({ schemaVersion: 1, enabled: true }),
+    framed({ schemaVersion: 1, enabled: true, records: {} }), framed({ schemaVersion: 1, enabled: 'true', records: [] }), framed({ schemaVersion: 2, enabled: true, records: [] }),
+    framed({ schemaVersion: '1', enabled: true, records: [] }), framed({ enabled: true, records: [] }),
+    framed({ schemaVersion: 1, enabled: true, records: Array.from({ length: 9 }, (_, i) => ({ ...item(''), key: recoveryToken(i + 1) })) }),
+    one(), one({}, 'olá 😀\r\n'), one({ extra: 1 }), one({ hash: undefined }), one({ key: recoveryToken(1).toUpperCase() }), one({ version: '1' }), one({ name: '.git' }),
+    one({ name: 'con' }), one({ name: '' }), one({ bom: 1 }), one({ length: -1 }), one({ length: 1.5 }), one({ length: '3' }), one({ length: 4 }), one({ length: 2 }),
+    one({ hash: sha256(Buffer.from('abd')) }), one({ hash: sha256(Buffer.from('abc')).toUpperCase() }), one({ hash: 1 }), one({}, 'abc', { enabled: false }),
+    framed({ schemaVersion: 1, enabled: true, records: [item('a'), item('b')] }, { text: 'ab' }),
+    framed({ schemaVersion: 1, enabled: true, records: [item('a'), { ...item('b'), key: recoveryToken(3) }] }, { text: 'ab' }),
+    framed({ schemaVersion: 1, enabled: true, records: [item('abc')] }, { text: 'abcd' }), framed({ schemaVersion: 1, enabled: true, records: [item('abc')] }, { text: 'ab' }),
+    framed({ schemaVersion: 1, enabled: true, records: [rawItem([0xff])] }, raw([0xff])), framed({ schemaVersion: 1, enabled: true, records: [rawItem([0xed, 0xa0, 0x80])] }, raw([0xed, 0xa0, 0x80])),
+    framed({ schemaVersion: 1, enabled: true, records: [rawItem([0xc0, 0xaf])] }, raw([0xc0, 0xaf])), framed({ schemaVersion: 1, enabled: true, records: [rawItem([0xef, 0xbb, 0xbf, 0x78])] }, raw([0xef, 0xbb, 0xbf, 0x78])),
+    framed({ schemaVersion: 1, enabled: true, records: [rawItem([0xef, 0xbf, 0xbf, 0xf4, 0x8f, 0xbf, 0xbf])] }, raw([0xef, 0xbf, 0xbf, 0xf4, 0x8f, 0xbf, 0xbf])),
+    framed({ schemaVersion: 1, enabled: true, records: [{ ...item(''), length: DOC_LIMIT - 2, bom: true, hash: sha256(Buffer.alloc(DOC_LIMIT - 2, 0x78)) }] }, { fill: 0x78, count: DOC_LIMIT - 2 }),
+    framed({ schemaVersion: 1, enabled: true, records: [{ ...item(''), length: DOC_LIMIT - 3, bom: true, hash: sha256(Buffer.alloc(DOC_LIMIT - 3, 0x78)) }] }, { fill: 0x78, count: DOC_LIMIT - 3 }),
+    framed('{"schemaVersion":1,"enabled":true,"records":[{"key":"' + recoveryToken(1) + '","version":"' + recoveryToken(2) + '","name":"a.txt","bom":false,"length":0,"hash":"' + sha256(new Uint8Array()) + '","__proto__":{}}]}'),
+    framed('{"schemaVersion":1,"enabled":true,"records":[{"key":"' + recoveryToken(1) + '","version":"' + recoveryToken(2) + '","name":"a\\u002etxt","bom":false,"length":0,"hash":"' + sha256(new Uint8Array()) + '"}]}')
+  ]
+  return [...valid.map(({ index }) => ({ encoded: index })), ...cases.map(parts => ({ parts }))]
+}
+const RECOVERY_FILE_LIMIT = DOC.runtime.DOCUMENT_SESSION_LIMITS.bytes + 16 * 1024 + 4
+
+function codecFixtureCases() {
+  const { encodeGeneration, decodeGeneration, RecoveryQuota } = RECOVERY.storage
+  const specs = encodeCases()
+  const encode = specs.map(spec => {
+    try { return { spec, ...bytesOut(encodeGeneration(generationOf(spec))) } } catch (error) { return { spec, error: error instanceof RecoveryQuota ? 'quota' : 'invalid' } }
+  })
+  const decode = decodeCases().map(input => {
+    const bytes = 'encoded' in input ? encodeGeneration(generationOf(specs[input.encoded]!)) : partsBytes(input.parts)
+    try { return { input, ok: true, ...generationOut(decodeGeneration(bytes)) } } catch { return { input, ok: false } }
+  })
+  return { encode, decode }
+}
+
+function digestCases() {
+  const random = docRandom(0x5a256)
+  const lengths = [0, 1, 2, 3, 31, 32, 55, 56, 57, 63, 64, 65, 111, 112, 119, 120, 127, 128, 129, 191, 192, 200, 447, 1000]
+  return lengths.map(length => {
+    const bytes = Uint8Array.from({ length }, () => random(256))
+    return [Buffer.from(bytes).toString('hex'), sha256(bytes)]
+  })
+}
+
+/** document-bridge.ts `fail()`. */
+const bridgeFail = (): RecoveryStatusValue => ({ epoch: '', enabled: false, choices: [], error: 'Pedido de recuperação expirado. Confira o estado das cópias.' })
+type Recovery = InstanceType<typeof RECOVERY.main.DraftRecovery>
+interface FakeDocument { id: string; revision: string; name: string; untitled?: true; bom: boolean; text: string }
+class FakeDocuments {
+  list: FakeDocument[] = []
+  private ids = 0
+  private revisions = 0
+  get snapshots() { return this.list.map(doc => ({ ...doc })) }
+  activate(id: string) { const doc = this.list.find(d => d.id === id); if (!doc) throw new Error('stale'); return { ok: true as const, document: { ...doc } } }
+  create(recovered: { name: string; bom: boolean }) {
+    if (this.list.length >= 8) throw new Error('limit')
+    return this.add({ name: recovered.name, bom: recovered.bom, text: '', untitled: true })
+  }
+  add(doc: Omit<FakeDocument, 'id' | 'revision'>) {
+    const created = { ...doc, id: recoveryDoc(++this.ids), revision: recoveryRevision(++this.revisions) }
+    this.list.push(created)
+    return { ok: true as const, document: { ...created }, documents: this.snapshots }
+  }
+  save(id: string, text: string) { const doc = this.list.find(d => d.id === id)!; doc.text = text; doc.revision = recoveryRevision(++this.revisions); delete doc.untitled }
+  close(id: string) { this.list = this.list.filter(d => d.id !== id) }
+}
+/** The storage DraftRecovery drives, with scripted outcomes: `ok`, `fail` or `stale` for a write (after the real encodeGeneration), `expected`, `attempted` or `fail` for a reconciliation. */
+class ScriptedStorage {
+  interrupted: boolean
+  outcomes: string[] = []
+  used: string[] = []
+  private loaded: Generation | null
+  constructor(loaded: Generation | null, interrupted: boolean) { this.loaded = loaded; this.interrupted = interrupted }
+  async load() { if (!this.loaded) throw new Error('damaged'); return this.loaded }
+  async write(generation: Generation, current: () => boolean) {
+    try { RECOVERY.storage.encodeGeneration(generation) } catch (error) { this.used.push(error instanceof RECOVERY.storage.RecoveryQuota ? 'write:quota' : 'write:invalid'); throw error }
+    const outcome = this.outcomes.shift() ?? 'ok'
+    this.used.push('write:' + outcome)
+    if (!current() || outcome === 'stale') throw new RECOVERY.storage.RecoveryStale()
+    if (outcome === 'fail') throw new Error('disk')
+  }
+  async reconcile(expected: Generation, current: () => boolean, attempted?: Generation) {
+    const outcome = this.outcomes.shift() ?? 'expected'
+    this.used.push('reconcile:' + outcome)
+    if (!current()) throw new RECOVERY.storage.RecoveryStale()
+    if (outcome === 'fail') throw new Error('disk')
+    return outcome === 'attempted' && attempted ? attempted : expected
+  }
+}
+async function withTokens<T>(run: () => Promise<T>): Promise<T> {
+  const crypto = nodeCrypto as unknown as Record<string, unknown>, saved = crypto.randomUUID
+  let issued = 0
+  crypto.randomUUID = () => recoveryToken(++issued)
+  syncBuiltinESMExports()
+  try { return await run() } finally { crypto.randomUUID = saved; syncBuiltinESMExports() }
+}
+const statusOut = (status: RecoveryStatusValue | 'stale') => status === 'stale' ? status : {
+  epoch: status.epoch, enabled: status.enabled, choices: status.choices.map(c => [c.key, c.name, c.bom]), error: status.error,
+  ...(status.staleIds ? { staleIds: status.staleIds.map(tokenNumber) } : {}) }
+interface RecoveryDriver {
+  docs: FakeDocuments
+  epoch(): string
+  snapshot(sequence: number, drafts: [number, DocText][], options?: { epoch?: string; storage?: string[] }): Promise<void>
+  capture(name: string): void
+  retire(ids: number[], captured: string, resolved: [number, string][], storage?: string[]): Promise<void>
+  restore(key: string, epoch?: string): Promise<void>
+  configure(operation: 'configure' | 'clear', enabled: boolean, confirm: boolean, storage?: string[]): Promise<void>
+  revoke(): void
+  note(label: string): void
+}
+async function recoveryScenario(name: string, loaded: GenerationSpec | null, interrupted: boolean, script: (s: RecoveryDriver) => Promise<void>) {
+  return await withTokens(async () => {
+    const docs = new FakeDocuments(), storage = new ScriptedStorage(loaded && generationOf(loaded), interrupted)
+    const recovery: Recovery = new RECOVERY.main.DraftRecovery('', docs as unknown as ConstructorParameters<typeof RECOVERY.main.DraftRecovery>[1], storage as unknown as ConstructorParameters<typeof RECOVERY.main.DraftRecovery>[2])
+    const steps: unknown[] = [], captures = new Map<string, Map<string, number>>()
+    const live = () => docs.list.map(d => [tokenNumber(d.id), tokenNumber(d.revision), d.name, !!d.untitled, d.bom, d.text])
+    const draft = ([id, text]: [number, DocText]): Draft => ({ id: recoveryDoc(id), revision: docs.list.find(d => d.id === recoveryDoc(id))?.revision ?? recoveryRevision(999), text: docText(text) })
+    const record = async (op: Record<string, unknown>, reply: unknown) => {
+      const status = await recovery.read()
+      steps.push({ ...op, docs: live(), storage: storage.used.splice(0), reply, status: statusOut(status), data: generationOut((recovery as unknown as { data: Generation }).data) })
+    }
+    const driver: RecoveryDriver = {
+      docs,
+      epoch: () => recovery.status().epoch,
+      async snapshot(sequence, drafts, options = {}) {
+        storage.outcomes.push(...options.storage ?? [])
+        const epoch = options.epoch ?? recovery.status().epoch, values = drafts.map(draft)
+        // document-bridge.ts `recovery:snapshot`, quoted.
+        const reply = await (async () => {
+          if (!RECOVERY.shared.validRecoveryRequest('snapshot', [epoch, sequence, values])) return bridgeFail()
+          const status = await recovery.read()
+          if (status.epoch !== epoch) return bridgeFail()
+          try { return await recovery.snapshot(epoch, sequence, values, () => true) } catch (error) {
+            if (error instanceof RECOVERY.storage.RecoveryStale) {
+              const current = docs.snapshots
+              return { ...recovery.status(), staleIds: values.filter(d => !current.some(doc => doc.id === d.id && doc.revision === d.revision)).map(d => d.id) }
+            }
+            return bridgeFail()
+          }
+        })()
+        await record({ op: 'snapshot', epoch: options.epoch ?? 'current', sequence, drafts: values.map((d, i) => [tokenNumber(d.id), tokenNumber(d.revision), drafts[i]![1]]) }, statusOut(reply))
+      },
+      capture(label) { captures.set(label, recovery.capture()); steps.push({ op: 'capture', name: label }) },
+      async retire(ids, captured, resolved, outcomes = []) {
+        storage.outcomes.push(...outcomes)
+        const values = resolved.map(draft)
+        await recovery.retire(ids.map(recoveryDoc), captures.get(captured)!, () => true, values)
+        await record({ op: 'retire', ids, captured, resolved: values.map(d => [tokenNumber(d.id), tokenNumber(d.revision), d.text]) }, null)
+      },
+      async restore(key, epoch) {
+        const at = epoch ?? recovery.status().epoch, before = new Set(docs.list.map(d => d.id))
+        // document-bridge.ts `recovery:restore`, quoted.
+        const reply = await (async () => {
+          const status = await recovery.read()
+          if (!RECOVERY.shared.validRecoveryRequest('restore', [at, key]) || status.epoch !== at) return 'stale' as const
+          try {
+            const { result, text } = await recovery.restore(at, key, () => true)
+            const document = result.ok ? result.document : null
+            if (!document) return 'stale' as const
+            return { target: before.has(document.id) ? { activate: tokenNumber(document.id) } : { create: [document.name, document.bom] }, id: tokenNumber(document.id), text }
+          } catch { return 'stale' as const }
+        })()
+        await record({ op: 'restore', key, epoch: epoch === undefined ? 'current' : epoch }, reply)
+      },
+      async configure(operation, enabledArg, confirm, outcomes = []) {
+        storage.outcomes.push(...outcomes)
+        const epoch = recovery.status().epoch
+        // document-bridge.ts `recovery:configure` / `recovery:clear`, quoted (the dialog answers `confirm`).
+        const reply = await (async () => {
+          const status = await recovery.read()
+          if (status.epoch !== epoch) return bridgeFail()
+          try {
+            const enabled = operation === 'clear' ? status.enabled : enabledArg
+            if (operation === 'configure' && enabled === status.enabled) return await recovery.reconcile(epoch, () => true)
+            if ((operation === 'clear' || !enabled) && !confirm) return status
+            return await recovery.configure(epoch, enabled, () => true)
+          } catch { return bridgeFail() }
+        })()
+        await record({ op: operation, enabled: enabledArg, confirm }, statusOut(reply))
+      },
+      revoke() { recovery.revoke(); steps.push({ op: 'revoke', epoch: recovery.status().epoch }) },
+      note(label) { steps.push({ op: 'note', label }) }
+    }
+    await recovery.read()
+    steps.push({ op: 'start', status: statusOut(recovery.status()) })
+    await script(driver)
+    return { name, loaded, interrupted, steps }
+  })
+}
+
+async function coordinatorScenarios() {
+  const out: unknown[] = []
+  out.push(await recoveryScenario('snapshots', { enabled: true, records: [] }, false, async s => {
+    s.docs.add({ name: 'a.txt', bom: false, text: 'disk' }); s.docs.add({ name: 'Sem título 1', bom: false, text: '', untitled: true })
+    await s.snapshot(1, [[1, 'edited'], [2, 'novo']])
+    await s.snapshot(1, [[1, 'again']])
+    await s.snapshot(2, [[1, 'edited'], [2, 'novo']])
+    await s.snapshot(3, [[1, 'disk']])
+    await s.snapshot(4, [[1, 'x']], { epoch: recoveryToken(900) })
+    await s.snapshot(5, [[7, 'ghost']])
+    await s.snapshot(6, [[1, 'x2']])
+    s.capture('c1'); s.docs.save(recoveryDoc(1), 'x2')
+    await s.retire([1], 'c1', [])
+    await s.snapshot(7, [[1, 'y']])
+    await s.snapshot(8, [[2, 'falha']], { storage: ['fail'] })
+    await s.snapshot(9, [[2, 'depois']])
+    s.capture('c2')
+    await s.retire([2], 'c2', [])
+    await s.configure('clear', true, false)
+    await s.configure('configure', true, true, ['expected'])
+    await s.snapshot(10, [[2, 'stale write']], { storage: ['stale'] })
+    await s.configure('configure', false, true)
+    await s.snapshot(1, [[2, 'disabled']])
+    await s.configure('configure', true, false)
+    await s.snapshot(1, [[2, 'again'], [1, 'x3']])
+    await s.snapshot(2, [[2, 'again'], [1, 'x2']])
+  }))
+  out.push(await recoveryScenario('restore', { enabled: true, records: [copy(501, 'notes.md', 'texto', true), copy(502, 'Rascunho', 'b')] }, false, async s => {
+    await s.restore(recoveryToken(501))
+    await s.snapshot(1, [[1, 'texto']])
+    await s.restore(recoveryToken(501))
+    await s.restore(recoveryToken(502))
+    await s.restore(recoveryToken(502))
+    await s.snapshot(2, [[2, 'outro']])
+    await s.restore(recoveryToken(502))
+    s.capture('c1'); s.docs.close(recoveryDoc(2))
+    await s.retire([2], 'c1', [])
+    await s.restore(recoveryToken(502))
+    await s.restore(recoveryToken(55))
+    const old = s.epoch()
+    s.revoke()
+    await s.restore(recoveryToken(502), old)
+    await s.restore(recoveryToken(502))
+  }))
+  out.push(await recoveryScenario('quota', { enabled: true, records: [] }, false, async s => {
+    s.docs.add({ name: 'Sem título 1', bom: true, text: '', untitled: true })
+    await s.snapshot(1, [[1, { repeat: 'x', count: DOC_LIMIT - 2 }]])
+    await s.configure('configure', true, false)
+    await s.snapshot(2, [[1, 'ok']])
+    s.docs.add({ name: 'b.txt', bom: false, text: 'b' })
+    await s.snapshot(3, [[1, 'ok'], [2, 'b!']], { storage: ['fail'] })
+    s.capture('c1')
+    await s.retire([1, 2], 'c1', [[2, 'b!']])
+    await s.configure('configure', true, false, ['attempted'])
+  }))
+  out.push(await recoveryScenario('interrupted', { enabled: true, records: [copy(501, 'a.txt', 'kept')] }, true, async s => {
+    s.docs.add({ name: 'Sem título 1', bom: false, text: '', untitled: true })
+    await s.snapshot(1, [[1, 'held']])
+    await s.configure('configure', true, false, ['fail'])
+    await s.configure('configure', true, false, ['expected'])
+    await s.snapshot(2, [[1, 'held']])
+  }))
+  out.push(await recoveryScenario('unreadable', null, false, async s => {
+    await s.configure('configure', false, true, ['fail'])
+    await s.configure('configure', false, true)
+    await s.configure('configure', true, false)
+  }))
+  return out
+}
+
+/** DraftRecoveryControls.tsx, quoted: the control's label. */
+function controlLabel(status: RecoveryStatusValue | null, phase: string) {
+  const count = status?.choices.length ?? 0
+  const label = phase === 'loading' ? 'Carregando cópias' : phase === 'failed' ? 'Falha na cópia local' :
+    !status?.enabled ? 'Recuperação desativada' : phase === 'pending' ? 'Cópia pendente' : count ? `${count} para recuperar` :
+      phase === 'confirmed' ? 'Cópia confirmada' : 'Recuperação ativa'
+  return label + (status?.enabled ? ' · texto simples' : '')
+}
+/** DraftRecoveryControls.tsx, quoted: the popover's message, hint, buttons ([label, disabled, title]) and notice. */
+function recoveryPopover(status: RecoveryStatusValue | null, phase: string, message: string | null, busy: boolean, blocked: boolean, full: boolean) {
+  const count = status?.choices.length ?? 0, disabled = blocked || busy || !status
+  return {
+    message, hint: count > 0 ? 'Abra a cópia como documento sem destino. Salvar como permite escolher o arquivo.' : null,
+    choices: (status?.choices ?? []).map(item => [`Recuperar ${item.name}`, disabled || full, full ? 'Feche uma aba para recuperar.' : disabled ? 'Aguarde a operação em andamento.' : item.name]),
+    later: !!count,
+    toggle: [status?.enabled ? 'Desativar recuperação' : 'Ativar recuperação', disabled, disabled ? 'Aguarde a leitura ou operação em andamento.' : null],
+    clear: ['Limpar cópias locais', disabled, disabled ? 'Aguarde a leitura ou operação em andamento.' : null],
+    retry: phase === 'failed' ? ['Conferir cópias', busy || blocked] : null,
+    notice: status?.choices.length ? [`Ver rascunhos no Code (${status.choices.length})`, blocked, blocked ? 'Conclua a edição do layout.' : 'Consultar cópias no GeppIO Code'] : null
+  }
+}
+function controlCases() {
+  const statuses: (RecoveryStatusValue | null)[] = [null, { epoch: 'e', enabled: true, choices: [], error: null }, { epoch: 'e', enabled: false, choices: [], error: null },
+    { epoch: 'e', enabled: true, choices: [{ key: 'k1', name: 'notes.md', bom: false }, { key: 'k2', name: 'Rascunho', bom: true }], error: null },
+    { epoch: 'e', enabled: false, choices: [{ key: 'k1', name: 'a.txt', bom: false }], error: 'falhou' }]
+  const out: unknown[] = []
+  for (const status of statuses) for (const phase of ['loading', 'ready', 'pending', 'confirmed', 'failed']) {
+    out.push({ status: status && statusOut(status), phase, label: controlLabel(status, phase), popovers: [[false, false, false], [true, false, false], [false, true, false], [false, false, true]]
+      .map(([busy, blocked, full]) => ({ busy, blocked, full, ...recoveryPopover(status, phase, phase === 'failed' ? 'msg' : null, busy!, blocked!, full!) })) })
+  }
+  return out
+}
+
+interface EditorTab { id: number; revision: number; untitled: boolean; text: string; disk: string; detached: boolean }
+type EditorReply = RecoveryStatusValue | 'reject' | 'hold' | { result: { ok: boolean; document?: { id: number; revision: number } }; text?: string }
+interface EditorDriver {
+  connect(): Promise<void>
+  disconnect(): Promise<void>
+  open(id: number, untitled: boolean, text: string, disk?: string): Promise<void>
+  edit(id: number, text: string): Promise<void>
+  save(id: number): Promise<void>
+  close(id: number): Promise<void>
+  busy(value: boolean): Promise<void>
+  tick(to: number): Promise<void>
+  server(status: Partial<RecoveryStatusValue>): void
+  next(kind: string, reply: EditorReply): void
+  configure(action: 'toggle' | 'clear'): Promise<void>
+  retry(): Promise<void>
+  restore(key: string): Promise<void>
+  release(): Promise<void>
+}
+async function editorScenario(name: string, script: (s: EditorDriver) => Promise<void>) {
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)) }
+  let clock = 0, timerIds = 0
+  const timers = new Map<number, { at: number; run: () => void }>()
+  const saved = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now }
+  globalThis.setTimeout = ((run: () => void, delay = 0) => { const id = ++timerIds; timers.set(id, { at: clock + Math.max(0, delay), run }); return id }) as unknown as typeof setTimeout
+  globalThis.clearTimeout = ((id: number) => { timers.delete(id) }) as unknown as typeof clearTimeout
+  Date.now = () => clock
+  try {
+    const tabs: EditorTab[] = [], listeners = new Set<() => void>(), calls: unknown[] = [], feedback: string[] = []
+    let diskVersion = 0, editorBusy = false, revisions = 100
+    let server: RecoveryStatusValue = { epoch: recoveryToken(1), enabled: true, choices: [], error: null }
+    const queued = new Map<string, EditorReply[]>(), held: (() => void)[] = []
+    const notify = () => { for (const listen of [...listeners]) listen() }
+    const editor = {
+      snapshot: () => ({ tabs: tabs.map(t => ({ document: { id: recoveryDoc(t.id), revision: recoveryRevision(t.revision), name: 'x', text: t.disk, bom: false, ...(t.untitled ? { untitled: true } : {}) }, text: t.text, detached: t.detached })), diskVersion, busy: editorBusy }),
+      subscribe: (listen: () => void) => { listeners.add(listen); return () => { listeners.delete(listen) } },
+      documentState: (id: string) => { const t = tabs.find(tab => recoveryDoc(tab.id) === id); return t && { document: { revision: recoveryRevision(t.revision) }, text: t.text, detached: t.detached } },
+      locked: false,
+      openAuthorized: async (action: (draft: null) => Promise<{ ok: boolean; document?: { id: string; revision: string } | null; canceled?: boolean }>) => {
+        const result = await action(null)
+        if (result.ok && result.document) { tabs.push({ id: tokenNumber(result.document.id), revision: tokenNumber(result.document.revision), untitled: true, text: '', disk: '', detached: false }); notify() }
+        return result.ok && !result.canceled
+      },
+      adoptRecoveredText: (id: string, revision: string, text: string) => {
+        const t = tabs.find(tab => recoveryDoc(tab.id) === id)
+        if (!t || !t.untitled || recoveryRevision(t.revision) !== revision || t.text && t.text !== text) return false
+        t.text = text; notify(); return true
+      },
+      feedback: (notice: string) => { feedback.push(notice) }
+    }
+    const answer = async (kind: string, call: Record<string, unknown>): Promise<unknown> => {
+      const reply: EditorReply = queued.get(kind)?.shift() ?? (kind === 'restore' ? { result: { ok: false } } : server)
+      const entry: Record<string, unknown> = { ...call }
+      calls.push(entry)
+      if (reply === 'hold') {
+        entry.held = true
+        await new Promise<void>(resolve => held.push(resolve))
+        const late = queued.get(kind)?.shift() ?? server
+        entry.reply = late === 'reject' ? 'reject' : statusOut(late as RecoveryStatusValue)
+        if (late === 'reject') throw new Error('rejected')
+        return late
+      }
+      if (reply === 'reject') { entry.reply = 'reject'; throw new Error('rejected') }
+      if (typeof reply === 'object' && 'result' in reply) {
+        entry.reply = reply
+        const document = reply.result.document
+        return { result: { ...reply.result, ...(document ? { document: { id: recoveryDoc(document.id), revision: recoveryRevision(document.revision), name: 'r', text: '', bom: false, untitled: true } } : {}) }, text: reply.text }
+      }
+      entry.reply = statusOut(reply)
+      return reply
+    }
+    const bridge = {
+      read: () => answer('read', { op: 'read' }),
+      snapshot: (epoch: string, sequence: number, drafts: Draft[]) => answer('snapshot', { op: 'snapshot', epoch, sequence, drafts: drafts.map(d => [tokenNumber(d.id), tokenNumber(d.revision), d.text]) }),
+      configure: (epoch: string, enabled: boolean) => answer('configure', { op: 'configure', epoch, enabled }),
+      clear: (epoch: string) => answer('configure', { op: 'clear', epoch }),
+      restore: (epoch: string, key: string) => answer('restore', { op: 'restore', epoch, key })
+    }
+    const recovery = new RECOVERY.editor.EditorRecovery(editor as unknown as ConstructorParameters<typeof RECOVERY.editor.EditorRecovery>[0], bridge as unknown as ConstructorParameters<typeof RECOVERY.editor.EditorRecovery>[1])
+    let disconnect: (() => void) | null = null
+    const steps: unknown[] = []
+    const step = async (event: Record<string, unknown>, run: () => void | Promise<void>) => {
+      await run(); await settle()
+      const view = recovery.view(), deadline = [...timers.values()].reduce<number | null>((at, timer) => at === null || timer.at < at ? timer.at : at, null)
+      const pending = [...(recovery as unknown as { pending: Map<string, Draft> }).pending.values()].map(d => [tokenNumber(d.id), tokenNumber(d.revision), d.text])
+      steps.push({ ...event, calls: calls.splice(0), phase: view.phase, message: view.message, busy: view.busy, status: view.status && statusOut(view.status), deadline, pending, feedback: feedback.splice(0) })
+    }
+    const tab = (id: number) => tabs.find(t => t.id === id)!
+    const driver: EditorDriver = {
+      connect: () => step({ event: 'connect', at: clock }, () => { disconnect = recovery.connect() }),
+      disconnect: () => step({ event: 'disconnect', at: clock }, () => { disconnect?.(); disconnect = null }),
+      open: (id, untitled, text, disk = untitled ? '' : text) => step({ event: 'open', at: clock, id, untitled, text, disk }, () => { tabs.push({ id, revision: ++revisions, untitled, text, disk, detached: false }); notify() }),
+      edit: (id, text) => step({ event: 'edit', at: clock, id, text }, () => { tab(id).text = text; notify() }),
+      save: id => step({ event: 'save', at: clock, id }, () => { const t = tab(id); t.disk = t.text; t.untitled = false; t.revision = ++revisions; diskVersion++; notify() }),
+      close: id => step({ event: 'close', at: clock, id }, () => { tabs.splice(tabs.indexOf(tab(id)), 1); diskVersion++; notify() }),
+      busy: value => step({ event: 'busy', at: clock, value }, () => { editorBusy = value; notify() }),
+      tick: to => step({ event: 'tick', to }, async () => {
+        for (;;) {
+          const due = [...timers].filter(([, timer]) => timer.at <= to).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0]
+          if (!due) break
+          timers.delete(due[0]); clock = due[1].at; due[1].run(); await settle()
+        }
+        clock = to
+      }),
+      server: status => { server = { ...server, ...status } },
+      next: (kind, reply) => { queued.set(kind, [...queued.get(kind) ?? [], reply]) },
+      configure: action => step({ event: 'configure', at: clock, action }, () => { void recovery.configure(action) }),
+      retry: () => step({ event: 'retry', at: clock }, () => { void recovery.retry() }),
+      restore: key => step({ event: 'restore', at: clock, key }, () => { void recovery.restore(key) }),
+      release: () => step({ event: 'release', at: clock }, () => { held.shift()?.() })
+    }
+    await script(driver)
+    return { name, steps }
+  } finally {
+    globalThis.setTimeout = saved.setTimeout; globalThis.clearTimeout = saved.clearTimeout; Date.now = saved.now
+  }
+}
+
+async function editorScenarios() {
+  const E = recoveryToken(1), E2 = recoveryToken(2), E3 = recoveryToken(3)
+  const disk = 'Falha ao confirmar a cópia local. Confira as cópias disponíveis. Se o arquivo do perfil estiver danificado, recupere o texto antes de limpar as cópias.'
+  const ok = (patch: Partial<RecoveryStatusValue> = {}): RecoveryStatusValue => ({ epoch: E, enabled: true, choices: [], error: null, ...patch })
+  const out: unknown[] = []
+  out.push(await editorScenario('debounce', async s => {
+    await s.connect()
+    await s.open(1, false, 'a')
+    await s.tick(100); await s.edit(1, 'ab')
+    await s.tick(300); await s.edit(1, 'abc')
+    await s.tick(700); await s.edit(1, 'abcd')
+    await s.tick(1150); await s.edit(1, 'abcde')
+    await s.tick(1600); await s.edit(1, 'abcdef')
+    await s.tick(1900); await s.edit(1, 'abcdefg')
+    await s.tick(2100)
+    await s.tick(2200); await s.edit(1, 'abcdefgh')
+    await s.tick(3000)
+    await s.edit(1, 'a')
+    await s.tick(3600)
+    await s.edit(1, 'saved'); await s.save(1)
+    await s.tick(5000)
+    await s.open(2, true, '')
+    await s.open(3, false, 'c')
+    await s.edit(3, 'c!')
+    await s.close(2)
+    await s.tick(6000)
+  }))
+  out.push(await editorScenario('writing', async s => {
+    await s.connect()
+    await s.open(1, true, 'x')
+    s.next('snapshot', 'hold')
+    await s.tick(600)
+    await s.edit(1, 'xy')
+    await s.tick(1200)
+    await s.edit(1, 'xyz')
+    s.next('snapshot', ok())
+    await s.release()
+    await s.tick(1300)
+    await s.tick(2000)
+  }))
+  out.push(await editorScenario('failures', async s => {
+    await s.connect()
+    await s.open(1, true, 'x')
+    s.next('snapshot', 'reject')
+    await s.tick(600)
+    await s.edit(1, 'xy')
+    await s.tick(1500)
+    await s.retry()
+    s.server({ error: disk })
+    s.next('snapshot', ok({ error: disk }))
+    await s.tick(2500)
+    await s.edit(1, 'xyz')
+    s.server({ error: null })
+    s.next('configure', ok())
+    await s.retry()
+    await s.tick(3500)
+    await s.busy(true)
+    await s.edit(1, 'busy')
+    await s.tick(4500)
+    await s.busy(false)
+    await s.tick(5500)
+  }))
+  out.push(await editorScenario('stale', async s => {
+    await s.connect()
+    await s.open(1, false, 'a'); await s.open(2, true, '')
+    await s.edit(1, 'a1'); await s.edit(2, 'b1')
+    s.next('snapshot', ok({ staleIds: [recoveryDoc(1)] }))
+    await s.tick(600)
+    await s.tick(1200)
+    s.next('snapshot', ok({ staleIds: [] }))
+    await s.edit(2, 'b2')
+    await s.tick(2000)
+    await s.retry()
+    await s.tick(3000)
+    await s.edit(2, 'b3')
+    s.next('snapshot', 'hold')
+    await s.tick(3600)
+    await s.save(2)
+    s.next('snapshot', bridgeFail())
+    await s.release()
+    await s.edit(1, 'a2')
+    s.next('snapshot', ok({ epoch: '', enabled: false, error: 'x' }))
+    await s.tick(4500)
+  }))
+  out.push(await editorScenario('configure', async s => {
+    s.server({ choices: [{ key: recoveryToken(50), name: 'notes.md', bom: false }] })
+    await s.connect()
+    await s.open(1, true, 'x')
+    s.server({ epoch: E2, enabled: false, choices: [] })
+    await s.configure('toggle')
+    await s.edit(1, 'xy')
+    await s.tick(1000)
+    s.server({ epoch: E3, enabled: true })
+    await s.configure('toggle')
+    await s.tick(1600)
+    s.next('configure', 'reject')
+    await s.configure('clear')
+    await s.edit(1, 'xyz')
+    s.next('configure', { epoch: E3, enabled: true, choices: [], error: 'Cópias pausadas.' })
+    await s.retry()
+    await s.busy(true)
+    await s.configure('toggle')
+    await s.busy(false)
+  }))
+  out.push(await editorScenario('restore', async s => {
+    s.server({ choices: [{ key: recoveryToken(50), name: 'notes.md', bom: true }, { key: recoveryToken(51), name: 'b.txt', bom: false }] })
+    await s.connect()
+    s.next('restore', { result: { ok: true, document: { id: 5, revision: 500 } }, text: 'texto' })
+    s.next('snapshot', ok({ choices: [{ key: recoveryToken(51), name: 'b.txt', bom: false }] }))
+    await s.restore(recoveryToken(50))
+    s.next('restore', { result: { ok: false } })
+    await s.restore(recoveryToken(51))
+    await s.tick(2000)
+    s.next('restore', { result: { ok: true, document: { id: 6, revision: 600 } }, text: 'b' })
+    s.next('snapshot', ok({ staleIds: [] }))
+    await s.restore(recoveryToken(51))
+    await s.tick(4000)
+  }))
+  out.push(await editorScenario('lifecycle', async s => {
+    await s.connect()
+    await s.open(1, true, 'x')
+    s.next('snapshot', 'hold')
+    await s.tick(600)
+    await s.disconnect()
+    await s.release()
+    await s.edit(1, 'xy')
+    await s.tick(2000)
+    s.next('read', 'reject')
+    await s.connect()
+    await s.tick(3000)
+  }))
+  return out
+}
+
+async function recoveryFixtures() {
+  const { encode, decode } = codecFixtureCases()
+  const tokens = [recoveryToken(1), '0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0', '0F1E2D3C-4B5A-4978-8796-A5B4C3D2E1F0', '0f1e2d3c-4b5a-3978-8796-a5b4c3d2e1f0', '0f1e2d3c-4b5a-4978-c796-a5b4c3d2e1f0',
+    '0f1e2d3c-4b5a-4978-b796-a5b4c3d2e1f0', '0f1e2d3c4b5a49788796a5b4c3d2e1f0', '0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f', '0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f00', ' 0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0', '']
+  return document({
+    limits: { header: 16 * 1024, file: RECOVERY_FILE_LIMIT, name: RECOVERY.storage.recoveryFile },
+    tokens: tokens.map(token => [token, DOC.runtime.documentToken(token)]),
+    digests: digestCases(),
+    encode,
+    decode,
+    coordinator: await coordinatorScenarios(),
+    controls: controlCases(),
+    editor: await editorScenarios()
+  })
+}
+const RECOVERY_FIXTURE = await recoveryFixtures()
+
 export function buildFixtures(): Record<string, string> {
   return { 'layout.json': layoutFixtures(), 'projection.json': projectionFixtures(), 'registry.json': registryFixtures(), 'codec.json': codecFixtures(),
     'commands.json': commandFixtures(), 'history.json': historyFixtures(), 'session.json': sessionFixtures(), 'compositions.json': compositionFixtures(),
     'presentations.json': presentationFixtures(), 'explorer.json': EXPLORER_FIXTURE, 'workspace.json': WORKSPACE_FIXTURE,
-    'documents.json': DOCUMENTS_FIXTURE }
+    'documents.json': DOCUMENTS_FIXTURE, 'groups.json': GROUPS_FIXTURE, 'recovery.json': RECOVERY_FIXTURE }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

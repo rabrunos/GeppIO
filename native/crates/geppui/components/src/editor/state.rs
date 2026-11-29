@@ -1,13 +1,19 @@
-//! The editor model: a [`TextBuffer`], a selection and the undo history, with every editing
-//! command as a pure function of them (no GPUI). Commands follow Monaco's defaults: smart
-//! Home, sticky vertical column, word motions, tab stops, indentation kept on Enter,
-//! whole-line copy of an empty selection and typing-run undo.
+//! The editor model without GPUI, in two parts:
+//! - [`Document`]: what every view of one document shares (text, undo history, versions,
+//!   indentation, editing mode, IME composition, language and highlighting cache);
+//! - [`Cursors`]: what each view owns (its selections, in insertion order with the primary
+//!   one first, and their sticky columns).
 //!
-//! One selection exists today; [`Selection`] is a value type so several can follow.
+//! [`Commands`] borrows one of each and implements every editing command (`commands.rs`,
+//! `lines.rs`, `select.rs`), following Monaco's defaults: smart Home, sticky vertical column,
+//! word motions, tab stops, indentation kept on Enter, whole-line copy of an empty selection,
+//! typing-run undo and multiple cursors. [`EditorState`] owns one of each for single-view
+//! use and tests.
 use std::ops::Range;
 
-use super::buffer::{Point, TextBuffer, normalize, utf16_len};
-use super::history::{Edit, EditKind, History, Step};
+use super::buffer::{TextBuffer, utf16_len};
+use super::history::{Edit, History};
+use super::syntax::{Highlighter, Language, Token};
 use super::words;
 
 /// A selection: `anchor` stays put while `head` (the caret) moves. Byte offsets.
@@ -42,6 +48,14 @@ impl Selection {
     /// The head lies before the anchor.
     pub fn reversed(&self) -> bool {
         self.head < self.anchor
+    }
+    /// `start..end` keeping this selection's direction.
+    pub(crate) fn with_range(&self, start: usize, end: usize) -> Self {
+        if self.reversed() {
+            Self::new(end, start)
+        } else {
+            Self::new(start, end)
+        }
     }
 }
 
@@ -171,9 +185,11 @@ impl TextEdit {
     }
 }
 
-/// A text change for the host: its edits apply in order, each to the text the previous one
-/// left. `alternative_version` is equal for equal texts reached by undo and redo (Monaco's
-/// alternative version id); `version` grows with every change.
+/// A text change for the host; see the module documentation of [`super`] for the contract.
+/// `edits` never overlap and come in descending `range.start` order, so every range is read
+/// in the text before the change and they also apply in order, each to the text the
+/// previous one left. `alternative_version` is equal for equal texts reached by undo and redo
+/// (Monaco's alternative version id); `version` grows by one with every change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditorChange {
     pub kind: ChangeKind,
@@ -182,11 +198,24 @@ pub struct EditorChange {
     pub alternative_version: u64,
 }
 
-/// Clipboard text; `whole_line` when it is a line copied from an empty selection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Clipboard text; `whole_line` when it holds lines copied from empty selections. `parts`
+/// holds each selection's text when several selections were copied (joined by LF in
+/// `text`): a paste with as many cursors gives each cursor its part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Clip {
     pub text: String,
     pub whole_line: bool,
+    pub parts: Vec<String>,
+}
+
+impl Clip {
+    /// A plain clipboard text.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// A displayed position: 1-based line and 1-based column in UTF-16 units.
@@ -197,75 +226,81 @@ pub struct Position {
 }
 
 #[derive(Clone, Debug)]
-struct Composition {
+pub(crate) struct Composition {
     /// Where the composed text starts and what it replaced.
-    start: usize,
-    original: String,
-    before: Selection,
-    version_before: u64,
+    pub start: usize,
+    pub original: String,
+    pub before: Vec<Selection>,
+    pub version_before: u64,
     /// The composition text now in the buffer.
-    marked: Range<usize>,
+    pub marked: Range<usize>,
 }
 
+/// `offset` through ascending, disjoint replacements (`start`, `end`, new length) of the
+/// text it was read in. An offset inside a replaced range, or at an insertion point, goes
+/// before the new text when `stick_left`, else after it (Monaco's tracked cursors).
+pub(crate) fn map_offset(
+    edits: impl Iterator<Item = (usize, usize, usize)>,
+    offset: usize,
+    stick_left: bool,
+) -> usize {
+    let mut delta = 0isize;
+    for (start, end, len) in edits {
+        if offset < start {
+            break;
+        }
+        if offset > end || (offset == end && end > start) {
+            delta += len as isize - (end - start) as isize;
+            continue;
+        }
+        let at = if stick_left { start } else { start + len };
+        return (at as isize + delta) as usize;
+    }
+    (offset as isize + delta) as usize
+}
+
+/// The shared part of an editor: everything but the views' selections and scroll.
 #[derive(Clone, Debug)]
-pub struct EditorState {
-    buffer: TextBuffer,
-    selection: Selection,
-    /// Sticky visible column of vertical motions.
-    goal: Option<usize>,
-    history: History,
-    indent: Indent,
-    editing: Editing,
-    version: u64,
-    alternative: u64,
-    composition: Option<Composition>,
+pub struct Document {
+    pub(crate) buffer: TextBuffer,
+    pub(crate) history: History,
+    pub(crate) indent: Indent,
+    pub(crate) editing: Editing,
+    pub(crate) version: u64,
+    pub(crate) alternative: u64,
+    pub(crate) composition: Option<Composition>,
+    pub(crate) syntax: Highlighter,
+    /// Widest line in visible columns, for the version and tab size it was measured at.
+    widest: Option<(u64, usize, usize)>,
 }
 
-impl Default for EditorState {
+impl Default for Document {
     fn default() -> Self {
         Self::new("")
     }
 }
 
-fn leading_whitespace(line: &str) -> usize {
-    line.len() - line.trim_start_matches([' ', '\t']).len()
-}
-
-fn prev_indent_stop(column: usize, size: usize) -> usize {
-    if column == 0 {
-        0
-    } else {
-        column - 1 - (column - 1) % size.max(1)
-    }
-}
-
-fn next_indent_stop(column: usize, size: usize) -> usize {
-    column + size.max(1) - column % size.max(1)
-}
-
-impl EditorState {
+impl Document {
     pub fn new(text: &str) -> Self {
         Self {
             buffer: TextBuffer::new(text),
-            selection: Selection::default(),
-            goal: None,
             history: History::default(),
             indent: Indent::default(),
             editing: Editing::Enabled,
             version: 1,
             alternative: 1,
             composition: None,
+            syntax: Highlighter::default(),
+            widest: None,
         }
     }
 
-    /// Replaces the document: the caret goes to the start, the history is cleared and a new
-    /// version begins.
+    /// Replaces the text: the history clears and a new version begins.
     pub fn set_text(&mut self, text: &str) {
         self.buffer = TextBuffer::new(text);
-        self.selection = Selection::default();
-        self.goal = None;
         self.history.clear();
         self.composition = None;
+        self.syntax.reset();
         self.version += 1;
         self.alternative = self.version;
     }
@@ -276,15 +311,12 @@ impl EditorState {
     pub fn text(&self) -> &str {
         self.buffer.text()
     }
-    pub fn selection(&self) -> Selection {
-        self.selection
-    }
     pub fn editing(&self) -> Editing {
         self.editing
     }
     pub fn set_editing(&mut self, editing: Editing) {
         if editing != Editing::Enabled {
-            self.finish_composition();
+            self.finish_composition(None);
         }
         self.editing = editing;
     }
@@ -325,11 +357,15 @@ impl EditorState {
     pub fn composing(&self) -> bool {
         self.composition.is_some()
     }
-
-    /// The caret's displayed position.
-    pub fn position(&self) -> Position {
-        self.position_of(self.selection.head)
+    pub fn language(&self) -> Language {
+        self.syntax.language()
     }
+    /// Changes the highlighting language (the text and history stay).
+    pub fn set_language(&mut self, language: Language) {
+        self.syntax.set_language(language);
+    }
+
+    /// The displayed position of `offset`.
     pub fn position_of(&self, offset: usize) -> Position {
         let p = self.buffer.point(offset);
         let start = self.buffer.line_start(p.line);
@@ -338,26 +374,30 @@ impl EditorState {
             column: utf16_len(&self.buffer.text()[start..start + p.column]) + 1,
         }
     }
-
-    /// Sets the selection (clipped to characters); closes the typing run.
-    pub fn set_selection(&mut self, anchor: usize, head: usize) -> bool {
-        self.finish_composition();
-        let next = Selection::new(self.buffer.clip(anchor), self.buffer.clip(head));
-        self.goal = None;
-        self.history.close();
-        let changed = next != self.selection;
-        self.selection = next;
-        changed
-    }
-    pub fn select_all(&mut self) -> bool {
-        self.set_selection(0, self.buffer.len())
-    }
     /// The word (or run of separators or spaces) at `offset`.
     pub fn word_range(&self, offset: usize) -> Range<usize> {
         let p = self.buffer.point(offset);
         let start = self.buffer.line_start(p.line);
         let (a, b) = words::word_at(self.buffer.line(p.line), p.column);
         start + a..start + b
+    }
+    /// The run of word characters touching `offset` (after it, else before it), if any
+    /// (Monaco's `getWordAtPosition`).
+    pub fn word_at(&self, offset: usize) -> Option<Range<usize>> {
+        let p = self.buffer.point(offset);
+        let line = self.buffer.line(p.line);
+        let start = self.buffer.line_start(p.line);
+        let regular =
+            |c: Option<char>| c.is_some_and(|c| words::class(c) == words::CharClass::Regular);
+        let probe = if regular(line[p.column..].chars().next()) {
+            p.column
+        } else if regular(line[..p.column].chars().next_back()) {
+            self.buffer.prev_char(offset) - start
+        } else {
+            return None;
+        };
+        let (a, b) = words::word_at(line, probe);
+        Some(start + a..start + b)
     }
     /// `line` with its line break (the last line to the end).
     pub fn line_range(&self, line: usize) -> Range<usize> {
@@ -370,544 +410,61 @@ impl EditorState {
         start..end
     }
 
-    /// Moves the caret, extending the selection when `extend`. Returns whether it changed.
-    pub fn move_caret(&mut self, motion: Motion, extend: bool) -> bool {
-        self.finish_composition();
-        let sel = self.selection;
-        let b = &self.buffer;
-        let mut goal = None;
-        let target = match motion {
-            Motion::Left if !extend && !sel.is_empty() => sel.start(),
-            Motion::Right if !extend && !sel.is_empty() => sel.end(),
-            Motion::Left => b.prev_char(sel.head),
-            Motion::Right => b.next_char(sel.head),
-            Motion::Up | Motion::Down | Motion::PageUp(_) | Motion::PageDown(_) => {
-                let lines = match motion {
-                    Motion::Up => -1,
-                    Motion::Down => 1,
-                    Motion::PageUp(n) => -(n.max(1) as isize),
-                    Motion::PageDown(n) => n.max(1) as isize,
-                    _ => 0,
-                };
-                let (target, column) = self.vertical(lines, extend);
-                goal = Some(column);
-                target
-            }
-            Motion::WordLeft => {
-                let mut p = b.point(sel.head);
-                if p.column == 0 && p.line > 0 {
-                    p = Point::new(p.line - 1, b.line_len(p.line - 1));
-                }
-                b.line_start(p.line) + words::word_left(b.line(p.line), p.column)
-            }
-            Motion::WordRight => {
-                let mut p = b.point(sel.head);
-                if p.column == b.line_len(p.line) && p.line + 1 < b.line_count() {
-                    p = Point::new(p.line + 1, 0);
-                }
-                b.line_start(p.line) + words::word_right(b.line(p.line), p.column)
-            }
-            Motion::LineStart => {
-                let p = b.point(sel.head);
-                let line = b.line(p.line);
-                let first = line.find(|c| c != ' ' && c != '\t').unwrap_or(0);
-                b.line_start(p.line) + if p.column == first { 0 } else { first }
-            }
-            Motion::LineEnd => b.line_end(b.line_of(sel.head)),
-            Motion::DocStart => 0,
-            Motion::DocEnd => b.len(),
-        };
-        let next = if extend {
-            Selection::new(sel.anchor, target)
-        } else {
-            Selection::caret(target)
-        };
-        self.goal = goal;
-        self.history.close();
-        let changed = next != self.selection;
-        self.selection = next;
-        changed
+    /// The highlighting tokens of `line` (byte offsets in the line) into `out`.
+    pub fn highlight_line(&mut self, line: usize, out: &mut Vec<Token>) {
+        self.syntax.line_tokens(&self.buffer, line, out);
     }
 
-    /// The target of a vertical motion and the sticky visible column it keeps.
-    fn vertical(&self, lines: isize, extend: bool) -> (usize, usize) {
-        let sel = self.selection;
-        let b = &self.buffer;
-        let from = if !extend && !sel.is_empty() {
-            if lines < 0 { sel.start() } else { sel.end() }
-        } else {
-            sel.head
-        };
-        let p = b.point(from);
+    /// The widest line in visible columns (measured once per version and tab size).
+    pub fn widest_line(&mut self) -> usize {
         let tab = self.indent.size;
-        let goal = self
-            .goal
-            .unwrap_or_else(|| words::visible_column(b.line(p.line), p.column, tab));
-        let target = p.line as isize + lines;
-        if target < 0 {
-            return (0, goal);
-        }
-        let target = target as usize;
-        if target >= b.line_count() {
-            return (b.len(), goal);
-        }
-        let column = words::column_for_visible(b.line(target), goal, tab);
-        (b.line_start(target) + column, goal)
-    }
-
-    /// Applies one edit as the user's: records it and moves the caret after the new text
-    /// (or to `after`).
-    fn edit(
-        &mut self,
-        range: Range<usize>,
-        insert: &str,
-        kind: EditKind,
-        after: Option<Selection>,
-    ) -> Option<EditorChange> {
-        if self.editing != Editing::Enabled {
-            return None;
-        }
-        self.finish_composition();
-        let range = self.buffer.span(range.start, range.end);
-        let insert = normalize(insert).into_owned();
-        let old = self.buffer.slice(range.clone()).to_owned();
-        if old == insert {
-            if let Some(after) = after {
-                self.selection = after;
-            }
-            return None;
-        }
-        let before = self.selection;
-        let version_before = self.alternative;
-        let removed_utf16 = utf16_len(&old);
-        let inserted = self.buffer.replace(range.clone(), &insert);
-        self.version += 1;
-        self.alternative = self.version;
-        self.selection = after.unwrap_or(Selection::caret(inserted.end));
-        self.goal = None;
-        self.history.record(Step {
-            edit: Edit {
-                range: range.clone(),
-                old,
-                new: insert.clone(),
-            },
-            kind,
-            before,
-            after: self.selection,
-            version_before,
-            version_after: self.alternative,
-        });
-        Some(self.change(ChangeKind::Edit, range, insert, removed_utf16))
-    }
-
-    fn change(
-        &self,
-        kind: ChangeKind,
-        range: Range<usize>,
-        text: String,
-        removed_utf16: usize,
-    ) -> EditorChange {
-        EditorChange {
-            kind,
-            edits: vec![TextEdit {
-                range,
-                text,
-                removed_utf16,
-            }],
-            version: self.version,
-            alternative_version: self.alternative,
-        }
-    }
-
-    /// Replaces `range` as one undoable step of its own (programmatic edits, replace).
-    pub fn replace(&mut self, range: Range<usize>, text: &str) -> Option<EditorChange> {
-        self.edit(range, text, EditKind::Other, None)
-    }
-
-    /// Typed text replaces the selection; consecutive typing joins one undo step.
-    pub fn type_text(&mut self, text: &str) -> Option<EditorChange> {
-        if text.is_empty() && self.selection.is_empty() {
-            return None;
-        }
-        let kind = if text == " " {
-            match self.history_open_kind() {
-                Some(EditKind::TypingFirstSpace | EditKind::TypingConsecutiveSpace) => {
-                    EditKind::TypingConsecutiveSpace
-                }
-                _ => EditKind::TypingFirstSpace,
-            }
-        } else {
-            EditKind::TypingOther
-        };
-        self.edit(self.selection.range(), text, kind, None)
-    }
-
-    fn history_open_kind(&self) -> Option<EditKind> {
-        self.history.open_kind()
-    }
-
-    /// Enter: a line break carrying the line's indentation up to the caret.
-    pub fn newline(&mut self) -> Option<EditorChange> {
-        let range = self.selection.range();
-        let p = self.buffer.point(range.start);
-        let line = self.buffer.line(p.line);
-        let indent = &line[..leading_whitespace(line).min(p.column)];
-        let text = format!("\n{indent}");
-        self.edit(range, &text, EditKind::TypingOther, None)
-    }
-
-    fn indent_text(&self, visible: usize) -> String {
-        if self.indent.tabs {
-            "\t".to_owned()
-        } else {
-            " ".repeat(self.indent.size - visible % self.indent.size)
-        }
-    }
-
-    /// Tab: inserts indentation at the caret (or over a selection inside one line), or
-    /// indents every selected line.
-    pub fn tab(&mut self) -> Option<EditorChange> {
-        let sel = self.selection;
-        let b = &self.buffer;
-        let (first, last) = (b.point(sel.start()), b.point(sel.end()));
-        let whole_line = first.line == last.line
-            && first.column == 0
-            && last.column == b.line_len(last.line)
-            && !sel.is_empty();
-        if sel.is_empty() || (first.line == last.line && !whole_line) {
-            let visible = words::visible_column(b.line(first.line), first.column, self.indent.size);
-            let text = self.indent_text(visible);
-            return self.edit(sel.range(), &text, EditKind::Other, None);
-        }
-        self.shift_lines(false)
-    }
-
-    /// Shift+Tab: outdents every line of the selection (the caret's line when empty).
-    pub fn outdent(&mut self) -> Option<EditorChange> {
-        self.shift_lines(true)
-    }
-
-    fn shift_lines(&mut self, unshift: bool) -> Option<EditorChange> {
-        let sel = self.selection;
-        let b = &self.buffer;
-        let first = b.line_of(sel.start());
-        let mut last = b.line_of(sel.end());
-        if last > first && sel.end() == b.line_start(last) {
-            last -= 1;
-        }
-        let multi = first != last;
-        let (size, tabs) = (self.indent.size, self.indent.tabs);
-        let mut lines = Vec::with_capacity(last - first + 1);
-        let mut deltas = Vec::with_capacity(last - first + 1);
-        for line in first..=last {
-            let text = b.line(line);
-            let lead = leading_whitespace(text);
-            let skip = if unshift {
-                text.is_empty() || lead == 0
-            } else {
-                text.is_empty() && multi
-            };
-            if skip {
-                lines.push(text.to_owned());
-                deltas.push(0isize);
-                continue;
-            }
-            let column = words::visible_column(text, lead, size);
-            let desired = if unshift {
-                prev_indent_stop(column, size)
-            } else {
-                next_indent_stop(column, size)
-            };
-            let indent = if tabs {
-                format!(
-                    "{}{}",
-                    "\t".repeat(desired / size),
-                    " ".repeat(desired % size)
-                )
-            } else {
-                " ".repeat(desired)
-            };
-            deltas.push(indent.len() as isize - lead as isize);
-            lines.push(format!("{indent}{}", &text[lead..]));
-        }
-        let block = b.line_start(first)..b.line_end(last);
-        let new_block = lines.join("\n");
-        // Each position keeps its place in its line's content; a line start stays put.
-        let total: isize = deltas.iter().sum();
-        let map = |offset: usize| -> usize {
-            let line = b.line_of(offset);
-            if line < first {
-                return offset;
-            }
-            if line > last {
-                return (offset as isize + total) as usize;
-            }
-            let before: isize = deltas[..line - first].iter().sum();
-            let start = (b.line_start(line) as isize + before) as usize;
-            let column = offset - b.line_start(line);
-            if column == 0 {
-                return start;
-            }
-            start + (column as isize + deltas[line - first]).max(0) as usize
-        };
-        let after = Selection::new(map(sel.anchor), map(sel.head));
-        self.edit(block, &new_block, EditKind::Other, Some(after))
-    }
-
-    /// Backspace: the selection, else the previous character, or back to the previous indent
-    /// stop inside leading whitespace; with `word`, back to the previous word start.
-    pub fn backspace(&mut self, word: bool) -> Option<EditorChange> {
-        let sel = self.selection;
-        if !sel.is_empty() {
-            return self.edit(sel.range(), "", EditKind::DeletingLeft, None);
-        }
-        let at = sel.head;
-        if at == 0 {
-            return None;
-        }
-        let b = &self.buffer;
-        let p = b.point(at);
-        let line = b.line(p.line);
-        let start = b.line_start(p.line);
-        if word {
-            let from = match words::delete_word_left(line, p.column) {
-                Some(column) => start + column,
-                None => at - 1,
-            };
-            return self.edit(from..at, "", EditKind::Other, None);
-        }
-        let from = if p.column > 0 && leading_whitespace(line) >= p.column {
-            let size = self.indent.size;
-            let visible = words::visible_column(line, p.column, size);
-            let column = words::column_for_visible(line, prev_indent_stop(visible, size), size);
-            start + column.min(p.column - 1)
-        } else {
-            b.prev_char(at)
-        };
-        self.edit(from..at, "", EditKind::DeletingLeft, None)
-    }
-
-    /// Delete: the selection, else the next character (joining lines at a line end); with
-    /// `word`, forward to the next word end.
-    pub fn delete(&mut self, word: bool) -> Option<EditorChange> {
-        let sel = self.selection;
-        if !sel.is_empty() {
-            return self.edit(sel.range(), "", EditKind::DeletingRight, None);
-        }
-        let at = sel.head;
-        let b = &self.buffer;
-        if at >= b.len() {
-            return None;
-        }
-        if word {
-            let p = b.point(at);
-            let line = b.line(p.line);
-            let to = match words::delete_word_right(line, p.column) {
-                Some(column) => b.line_start(p.line) + column,
-                None => {
-                    // At a line end: the break and the next line's indentation.
-                    let next = b.line(p.line + 1);
-                    b.line_start(p.line + 1)
-                        + words::next_word(next, 0).map_or(next.len(), |w| w.start)
-                }
-            };
-            return self.edit(at..to, "", EditKind::Other, None);
-        }
-        let to = b.next_char(at);
-        self.edit(at..to, "", EditKind::DeletingRight, None)
-    }
-
-    /// The clipboard payload of a copy: the selection, or the caret's line with its break.
-    pub fn copy(&self) -> Clip {
-        let sel = self.selection;
-        if sel.is_empty() {
-            let line = self.buffer.line_of(sel.head);
-            return Clip {
-                text: format!("{}\n", self.buffer.line(line)),
-                whole_line: true,
-            };
-        }
-        Clip {
-            text: self.buffer.slice(sel.range()).to_owned(),
-            whole_line: false,
-        }
-    }
-
-    /// Cut: the selection, or the caret's whole line.
-    pub fn cut(&mut self) -> (Clip, Option<EditorChange>) {
-        let clip = self.copy();
-        if self.editing != Editing::Enabled {
-            return (clip, None);
-        }
-        let sel = self.selection;
-        let range = if sel.is_empty() {
-            let b = &self.buffer;
-            let line = b.line_of(sel.head);
-            if line + 1 < b.line_count() {
-                b.line_start(line)..b.line_start(line + 1)
-            } else if line > 0 {
-                b.line_end(line - 1)..b.len()
-            } else {
-                0..b.len()
-            }
-        } else {
-            sel.range()
-        };
-        let change = self.edit(range, "", EditKind::Other, None);
-        (clip, change)
-    }
-
-    /// Paste: over the selection, or, for a whole line copied from an empty selection,
-    /// above the caret's line with the caret kept.
-    pub fn paste(&mut self, clip: &Clip) -> Option<EditorChange> {
-        let sel = self.selection;
-        if clip.whole_line && sel.is_empty() {
-            let start = self.buffer.line_start(self.buffer.line_of(sel.head));
-            let text = normalize(&clip.text).into_owned();
-            let after = Selection::caret(sel.head + text.len());
-            return self.edit(start..start, &text, EditKind::Other, Some(after));
-        }
-        self.edit(sel.range(), &clip.text, EditKind::Other, None)
-    }
-
-    /// Undo one step (available while [`Editing::HistoryOnly`]).
-    pub fn undo(&mut self) -> Option<EditorChange> {
-        if self.editing == Editing::ReadOnly {
-            return None;
-        }
-        self.finish_composition();
-        let step = self.history.undo()?;
-        let range = step.edit.new_range();
-        let removed = utf16_len(&step.edit.new);
-        self.buffer.replace(range.clone(), &step.edit.old);
-        self.version += 1;
-        self.alternative = step.version_before;
-        self.selection = step.before;
-        self.goal = None;
-        Some(self.change(ChangeKind::Undo, range, step.edit.old, removed))
-    }
-
-    /// Redo one step (available while [`Editing::HistoryOnly`]).
-    pub fn redo(&mut self) -> Option<EditorChange> {
-        if self.editing == Editing::ReadOnly {
-            return None;
-        }
-        self.finish_composition();
-        let step = self.history.redo()?;
-        let range = step.edit.range.clone();
-        let removed = utf16_len(&step.edit.old);
-        self.buffer.replace(range.clone(), &step.edit.new);
-        self.version += 1;
-        self.alternative = step.version_after;
-        self.selection = step.after;
-        self.goal = None;
-        Some(self.change(ChangeKind::Redo, range, step.edit.new, removed))
-    }
-
-    /// IME composition: `text` replaces `range` (else the composition, else the selection)
-    /// and stays marked; `selected` is a range inside `text`. The composition becomes one
-    /// undo step when committed.
-    pub fn compose(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-    ) -> Option<EditorChange> {
-        if self.editing != Editing::Enabled {
-            return None;
-        }
-        let marked = self.composition.as_ref().map(|c| c.marked.clone());
-        let range = range.or(marked.clone()).unwrap_or(self.selection.range());
-        let range = self.buffer.span(range.start, range.end);
-        // A range outside the current composition starts a new one.
-        if let Some(m) = &marked
-            && (range.start < m.start || range.end > m.end)
+        if let Some((v, t, w)) = self.widest
+            && v == self.version
+            && t == tab
         {
-            self.finish_composition();
+            return w;
         }
-        if self.composition.is_none() {
-            self.history.close();
-            self.composition = Some(Composition {
-                start: range.start,
-                original: self.buffer.slice(range.clone()).to_owned(),
-                before: self.selection,
-                version_before: self.alternative,
-                marked: range.clone(),
-            });
-        }
-        let text = normalize(text).into_owned();
-        let removed = utf16_len(self.buffer.slice(range.clone()));
-        let inserted = self.buffer.replace(range.clone(), &text);
-        self.version += 1;
-        self.alternative = self.version;
-        if let Some(c) = self.composition.as_mut() {
-            c.marked = inserted.clone();
-        }
-        self.selection = match selected {
-            Some(r) => {
-                let a = self.buffer.clip(inserted.start + r.start.min(text.len()));
-                let b = self.buffer.clip(inserted.start + r.end.min(text.len()));
-                Selection::new(a, b)
-            }
-            None => Selection::caret(inserted.end),
-        };
-        self.goal = None;
-        Some(self.change(ChangeKind::Edit, range, text, removed))
+        let widest = self
+            .buffer
+            .text()
+            .split('\n')
+            .map(|line| {
+                if line.is_ascii() && !line.contains('\t') {
+                    line.len()
+                } else {
+                    words::line_width(line, tab)
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        self.widest = Some((self.version, tab, widest));
+        widest
     }
 
-    /// Commits text input: replaces `range` (else the composition, else the selection) with
-    /// `text`. Without a composition this is typing.
-    pub fn commit(&mut self, range: Option<Range<usize>>, text: &str) -> Option<EditorChange> {
-        if self.editing != Editing::Enabled {
-            return None;
-        }
-        let Some(composition) = self.composition.clone() else {
-            return match range {
-                Some(r) if r != self.selection.range() => {
-                    let r = self.buffer.span(r.start, r.end);
-                    self.edit(r, text, EditKind::TypingOther, None)
-                }
-                _ => self.type_text(text),
-            };
-        };
-        let range = range.unwrap_or(composition.marked.clone());
-        let range = self.buffer.span(range.start, range.end);
-        if range.start < composition.start || range.end > composition.marked.end {
-            self.finish_composition();
-            return self.commit(Some(range), text);
-        }
-        let text = normalize(text).into_owned();
-        let removed = utf16_len(self.buffer.slice(range.clone()));
-        let inserted = self.buffer.replace(range.clone(), &text);
-        self.version += 1;
-        self.alternative = self.version;
-        self.selection = Selection::caret(inserted.end);
-        self.goal = None;
-        self.composition = None;
-        let composed = self
-            .buffer
-            .slice(composition.start..inserted.end)
-            .to_owned();
-        if composed != composition.original {
-            self.history.record(Step {
-                edit: Edit {
-                    range: composition.start..composition.start + composition.original.len(),
-                    old: composition.original,
-                    new: composed,
-                },
-                kind: EditKind::Other,
-                before: composition.before,
-                after: self.selection,
-                version_before: composition.version_before,
-                version_after: self.alternative,
+    /// Applies ascending, disjoint `edits` (read in the current text) as one change: the
+    /// version grows by one. Returns the host's edits in descending order.
+    pub(crate) fn apply(&mut self, edits: &[Edit]) -> Vec<TextEdit> {
+        let mut out = Vec::with_capacity(edits.len());
+        for e in edits.iter().rev() {
+            let line = self.buffer.line_of(e.range.start);
+            let removed = e.old.bytes().filter(|&b| b == b'\n').count();
+            let added = e.new.bytes().filter(|&b| b == b'\n').count();
+            self.buffer.replace(e.range.clone(), &e.new);
+            self.syntax.edited(line, removed, added);
+            out.push(TextEdit {
+                range: e.range.clone(),
+                text: e.new.clone(),
+                removed_utf16: utf16_len(&e.old),
             });
         }
-        Some(self.change(ChangeKind::Edit, range, text, removed))
+        self.version += 1;
+        out
     }
 
     /// Ends a composition keeping its text (the platform unmarked it, or another command
-    /// runs); records it as one undo step.
-    pub fn finish_composition(&mut self) {
+    /// runs) and records it as one undo step, with `after` as the selections after it (the
+    /// caret at its end by default).
+    pub fn finish_composition(&mut self, after: Option<Vec<Selection>>) {
         let Some(composition) = self.composition.take() else {
             return;
         };
@@ -916,15 +473,16 @@ impl EditorState {
             .slice(composition.start..composition.marked.end)
             .to_owned();
         if composed != composition.original {
-            self.history.record(Step {
-                edit: Edit {
+            let after = after.unwrap_or_else(|| vec![Selection::caret(composition.marked.end)]);
+            self.history.record(super::history::Step {
+                edits: vec![Edit {
                     range: composition.start..composition.start + composition.original.len(),
                     old: composition.original,
                     new: composed,
-                },
-                kind: EditKind::Other,
+                }],
+                kind: super::history::EditKind::Other,
                 before: composition.before,
-                after: self.selection,
+                after,
                 version_before: composition.version_before,
                 version_after: self.alternative,
             });
@@ -932,190 +490,288 @@ impl EditorState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// One view's selections: never empty, in insertion order with the primary one first,
+/// never overlapping (Monaco's merge rule), each with its sticky visible column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursors {
+    sels: Vec<Selection>,
+    goals: Vec<Option<usize>>,
+}
 
-    fn state(text: &str, anchor: usize, head: usize) -> EditorState {
-        let mut s = EditorState::new(text);
-        s.set_selection(anchor, head);
-        s
-    }
-
-    #[test]
-    fn caret_motions() {
-        let mut s = state("  let x = 1;\nfoo\n\nlonger line", 6, 6);
-        s.move_caret(Motion::LineStart, false);
-        assert_eq!(s.selection().head, 2, "first non-blank");
-        s.move_caret(Motion::LineStart, false);
-        assert_eq!(s.selection().head, 0, "then column 0");
-        s.move_caret(Motion::LineStart, false);
-        assert_eq!(s.selection().head, 2);
-        s.set_selection(10, 10);
-        s.move_caret(Motion::Down, false);
-        assert_eq!(s.selection().head, 16, "short line: its end");
-        s.move_caret(Motion::Down, false);
-        assert_eq!(s.selection().head, 17);
-        s.move_caret(Motion::Down, false);
-        assert_eq!(s.selection().head, 28, "the sticky column comes back");
-        s.move_caret(Motion::Down, false);
-        assert_eq!(s.selection().head, s.text().len(), "last line: its end");
-        s.move_caret(Motion::DocStart, false);
-        s.move_caret(Motion::Up, false);
-        assert_eq!(s.selection().head, 0);
-        s.move_caret(Motion::WordRight, true);
-        assert_eq!(s.selection(), Selection::new(0, 5));
-        s.move_caret(Motion::Left, false);
-        assert_eq!(s.selection(), Selection::caret(0), "collapse to the start");
-        s.move_caret(Motion::DocEnd, true);
-        s.move_caret(Motion::Right, false);
-        assert_eq!(s.selection().head, s.text().len());
-        s.set_selection(13, 13);
-        s.move_caret(Motion::WordLeft, false);
-        assert_eq!(
-            s.selection().head,
-            10,
-            "from a line start into the previous line"
-        );
-        s.move_caret(Motion::PageDown(2), false);
-        assert_eq!(s.buffer().line_of(s.selection().head), 2);
-    }
-
-    #[test]
-    fn typing_newline_indent_and_undo_runs() {
-        let mut s = state("    x", 5, 5);
-        for c in ["a", "b", " ", "c"] {
-            s.type_text(c);
+impl Default for Cursors {
+    fn default() -> Self {
+        Self {
+            sels: vec![Selection::caret(0)],
+            goals: vec![None],
         }
-        assert_eq!(s.text(), "    xab c");
-        s.newline();
-        assert_eq!(s.text(), "    xab c\n    ");
-        let first = s.alternative_version();
-        s.type_text("y");
-        s.undo();
-        assert_eq!(s.text(), "    xab", "one step: ' c', the break and 'y'");
-        assert_ne!(s.alternative_version(), first);
-        s.undo();
-        assert_eq!(s.text(), "    x");
-        assert_eq!(s.alternative_version(), 1, "back to the loaded version id");
-        let change = s.redo().unwrap();
-        assert_eq!(change.kind, ChangeKind::Redo);
-        assert_eq!(change.edits[0].range, 5..5);
-        assert_eq!(s.text(), "    xab");
-        s.set_selection(2, 2);
-        s.type_text("z");
-        assert!(!s.can_redo());
-        s.move_caret(Motion::Right, false);
-        s.type_text("w");
-        s.undo();
-        assert_eq!(s.text(), "  z  xab", "a caret move closes the run");
+    }
+}
+
+impl Cursors {
+    /// The primary selection (the status bar's caret, the IME's selection).
+    pub fn primary(&self) -> Selection {
+        self.sels[0]
+    }
+    /// Every selection, the primary one first, then in the order they were added.
+    pub fn all(&self) -> &[Selection] {
+        &self.sels
+    }
+    pub fn len(&self) -> usize {
+        self.sels.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    pub fn is_multiple(&self) -> bool {
+        self.sels.len() > 1
+    }
+    /// Indices of the selections in text order.
+    pub fn sorted(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.sels.len()).collect();
+        order.sort_by_key(|&i| (self.sels[i].start(), self.sels[i].end()));
+        order
+    }
+    pub(crate) fn goal(&self, index: usize) -> Option<usize> {
+        self.goals.get(index).copied().flatten()
     }
 
-    #[test]
-    fn tab_outdent_and_tab_stop_backspace() {
-        let mut s = state("ab", 1, 1);
-        s.tab();
-        assert_eq!(s.text(), "a   b", "spaces to the next stop");
-        s.backspace(false);
-        assert_eq!(s.text(), "a  b", "outside indentation: one character");
-        let mut s = state("x\n  y\n\nz", 0, 7);
-        s.tab();
-        assert_eq!(
-            s.text(),
-            "    x\n    y\n\nz",
-            "empty lines skipped; the last line excluded"
-        );
-        assert_eq!(s.selection(), Selection::new(0, 13));
-        s.outdent();
-        assert_eq!(s.text(), "x\ny\n\nz");
-        let mut s = state("      q", 6, 6);
-        s.backspace(false);
-        assert_eq!(s.text(), "    q", "back to the previous indent stop");
-        s.set_indent(Indent {
-            tabs: true,
-            size: 4,
+    /// Replaces the selections (clipped to `buffer`); overlapping ones merge.
+    pub fn set(&mut self, sels: Vec<Selection>, buffer: &TextBuffer) {
+        let goals = vec![None; sels.len()];
+        self.set_with_goals(sels, goals, buffer);
+    }
+
+    pub(crate) fn set_with_goals(
+        &mut self,
+        sels: Vec<Selection>,
+        goals: Vec<Option<usize>>,
+        buffer: &TextBuffer,
+    ) {
+        if sels.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        self.sels = sels
+            .into_iter()
+            .map(|s| Selection::new(buffer.clip(s.anchor), buffer.clip(s.head)))
+            .collect();
+        self.goals = goals;
+        self.goals.resize(self.sels.len(), None);
+        self.merge();
+    }
+
+    /// Merges overlapping selections (touching ones when either is empty), keeping the one
+    /// added first (and its direction).
+    fn merge(&mut self) {
+        let n = self.sels.len();
+        if n < 2 {
+            return;
+        }
+        let order = self.sorted();
+        let mut keep = vec![true; n];
+        let mut current = order[0];
+        for &next in &order[1..] {
+            let (a, b) = (self.sels[current], self.sels[next]);
+            let overlap = if a.is_empty() || b.is_empty() {
+                b.start() <= a.end()
+            } else {
+                b.start() < a.end()
+            };
+            if overlap {
+                let (start, end) = (a.start().min(b.start()), a.end().max(b.end()));
+                let (winner, loser) = (current.min(next), current.max(next));
+                self.sels[winner] = self.sels[winner].with_range(start, end);
+                keep[loser] = false;
+                current = winner;
+            } else {
+                current = next;
+            }
+        }
+        let mut i = 0;
+        self.sels.retain(|_| {
+            i += 1;
+            keep[i - 1]
         });
-        s.set_selection(0, s.text().len());
-        s.tab();
-        assert_eq!(s.text(), "\t\tq");
-        let mut s = state("abc", 0, 3);
-        s.tab();
-        assert_eq!(s.text(), "    abc", "a whole line indents");
-        let mut s = state("abc", 1, 2);
-        s.tab();
-        assert_eq!(s.text(), "a   c", "a partial line is replaced");
+        let mut i = 0;
+        self.goals.retain(|_| {
+            i += 1;
+            keep[i - 1]
+        });
     }
 
-    #[test]
-    fn deletions_clipboard_and_read_only() {
-        let mut s = state("foo bar\n  baz", 7, 7);
-        s.backspace(true);
-        assert_eq!(s.text(), "foo \n  baz");
-        s.delete(true);
-        assert_eq!(s.text(), "foo baz", "break and indentation");
-        s.move_caret(Motion::DocStart, false);
-        s.delete(false);
-        assert_eq!(s.text(), "oo baz");
-        let mut s = state("one\ntwo", 5, 5);
-        let clip = s.copy();
-        assert_eq!(
-            clip,
-            Clip {
-                text: "two\n".into(),
-                whole_line: true
-            }
-        );
-        s.set_selection(1, 1);
-        s.paste(&clip);
-        assert_eq!(s.text(), "two\none\ntwo");
-        assert_eq!(s.selection().head, 5, "the caret stays with its text");
-        s.set_selection(9, 9);
-        let (cut, _) = s.cut();
-        assert_eq!(cut.text, "two\n");
-        assert_eq!(s.text(), "two\none");
-        s.set_editing(Editing::ReadOnly);
-        assert!(s.type_text("x").is_none() && s.undo().is_none());
-        s.set_editing(Editing::HistoryOnly);
-        assert!(s.type_text("x").is_none());
-        assert!(s.undo().is_some(), "history stays available");
+    /// Follows a change another view made: every selection moves through its edits
+    /// (Monaco's tracked cursors: a caret at an insertion point ends after it).
+    pub fn transform(&mut self, edits: &[TextEdit], buffer: &TextBuffer) {
+        let map = |offset: usize, stick_left: bool| {
+            map_offset(
+                edits
+                    .iter()
+                    .rev()
+                    .map(|e| (e.range.start, e.range.end, e.text.len())),
+                offset,
+                stick_left,
+            )
+        };
+        let sels = self
+            .sels
+            .iter()
+            .map(|s| {
+                if s.is_empty() {
+                    Selection::caret(map(s.head, false))
+                } else {
+                    s.with_range(map(s.start(), true), map(s.end(), false))
+                }
+            })
+            .collect();
+        self.set(sels, buffer);
     }
+}
 
-    #[test]
-    fn composition_is_one_step() {
-        let mut s = state("ab", 1, 1);
-        s.compose(None, "n", None);
-        s.compose(None, "ni", Some(2..2));
-        assert_eq!(s.marked(), Some(1..3));
-        let change = s.commit(None, "你").unwrap();
-        assert_eq!(change.edits[0].range, 1..3);
-        assert_eq!(s.text(), "a你b");
-        assert_eq!(s.selection(), Selection::caret(4));
-        s.undo();
-        assert_eq!(s.text(), "ab");
-        assert_eq!(s.alternative_version(), 1);
-        s.redo();
-        assert_eq!(s.text(), "a你b");
-        let mut s = state("xy", 0, 2);
-        s.compose(None, "k", None);
-        s.finish_composition();
-        assert_eq!(s.text(), "k");
-        s.undo();
-        assert_eq!(s.text(), "xy");
-    }
+/// One document with one view's selections: the editor model of a single view.
+#[derive(Clone, Debug, Default)]
+pub struct EditorState {
+    pub doc: Document,
+    pub cursors: Cursors,
+}
 
-    #[test]
-    fn positions_and_detection() {
-        let s = state("a\nb😀c", 7, 7);
-        assert_eq!(s.position(), Position { line: 2, column: 4 });
-        let spaces = "a\n  b\n    c\n  d\n";
-        assert_eq!(
-            detect_indent(spaces, Indent::default()),
-            Indent {
-                tabs: false,
-                size: 2
-            }
-        );
-        assert!(detect_indent("a\n\tb\n\tc\n", Indent::default()).tabs);
-        assert_eq!(detect_indent("plain", Indent::default()), Indent::default());
+/// Commands of one view over the shared document.
+pub struct Commands<'a> {
+    pub doc: &'a mut Document,
+    pub cur: &'a mut Cursors,
+}
+
+impl EditorState {
+    pub fn new(text: &str) -> Self {
+        Self {
+            doc: Document::new(text),
+            cursors: Cursors::default(),
+        }
     }
+    /// The commands over this state.
+    pub fn commands(&mut self) -> Commands<'_> {
+        Commands {
+            doc: &mut self.doc,
+            cur: &mut self.cursors,
+        }
+    }
+    /// Replaces the document: the caret goes to the start, the history is cleared and a new
+    /// version begins.
+    pub fn set_text(&mut self, text: &str) {
+        self.doc.set_text(text);
+        self.cursors = Cursors::default();
+    }
+    pub fn buffer(&self) -> &TextBuffer {
+        self.doc.buffer()
+    }
+    pub fn text(&self) -> &str {
+        self.doc.text()
+    }
+    /// The primary selection.
+    pub fn selection(&self) -> Selection {
+        self.cursors.primary()
+    }
+    pub fn selections(&self) -> &[Selection] {
+        self.cursors.all()
+    }
+    pub fn editing(&self) -> Editing {
+        self.doc.editing()
+    }
+    pub fn set_editing(&mut self, editing: Editing) {
+        self.doc.set_editing(editing);
+    }
+    pub fn indent(&self) -> Indent {
+        self.doc.indent()
+    }
+    pub fn set_indent(&mut self, indent: Indent) {
+        self.doc.set_indent(indent);
+    }
+    pub fn history(&self) -> &History {
+        self.doc.history()
+    }
+    pub fn version(&self) -> u64 {
+        self.doc.version()
+    }
+    pub fn alternative_version(&self) -> u64 {
+        self.doc.alternative_version()
+    }
+    pub fn can_undo(&self) -> bool {
+        self.doc.can_undo()
+    }
+    pub fn can_redo(&self) -> bool {
+        self.doc.can_redo()
+    }
+    pub fn marked(&self) -> Option<Range<usize>> {
+        self.doc.marked()
+    }
+    pub fn composing(&self) -> bool {
+        self.doc.composing()
+    }
+    /// The primary caret's displayed position.
+    pub fn position(&self) -> Position {
+        self.doc.position_of(self.cursors.primary().head)
+    }
+    pub fn position_of(&self, offset: usize) -> Position {
+        self.doc.position_of(offset)
+    }
+    pub fn word_range(&self, offset: usize) -> Range<usize> {
+        self.doc.word_range(offset)
+    }
+    pub fn line_range(&self, line: usize) -> Range<usize> {
+        self.doc.line_range(line)
+    }
+    pub fn copy(&self) -> Clip {
+        Commands::copy_of(&self.doc, &self.cursors)
+    }
+    pub fn finish_composition(&mut self) {
+        let after = self.cursors.all().to_vec();
+        self.doc.finish_composition(Some(after));
+    }
+}
+
+/// `EditorState` methods that run the command of the same name.
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        impl EditorState {
+            $(
+                #[doc = concat!("Runs [`Commands::", stringify!($name), "`].")]
+                pub fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.commands().$name($($arg),*)
+                }
+            )*
+        }
+    };
+}
+
+forward! {
+    set_selection(anchor: usize, head: usize) -> bool;
+    set_selections(sels: Vec<Selection>) -> bool;
+    select_all() -> bool;
+    move_caret(motion: Motion, extend: bool) -> bool;
+    replace(range: Range<usize>, text: &str) -> Option<EditorChange>;
+    type_text(text: &str) -> Option<EditorChange>;
+    newline() -> Option<EditorChange>;
+    tab() -> Option<EditorChange>;
+    outdent() -> Option<EditorChange>;
+    backspace(word: bool) -> Option<EditorChange>;
+    delete(word: bool) -> Option<EditorChange>;
+    cut() -> (Clip, Option<EditorChange>);
+    paste(clip: &Clip) -> Option<EditorChange>;
+    undo() -> Option<EditorChange>;
+    redo() -> Option<EditorChange>;
+    compose(range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>) -> Option<EditorChange>;
+    commit(range: Option<Range<usize>>, text: &str) -> Option<EditorChange>;
+    delete_lines() -> Option<EditorChange>;
+    move_lines(down: bool) -> Option<EditorChange>;
+    copy_lines(down: bool) -> Option<EditorChange>;
+    insert_line(below: bool) -> Option<EditorChange>;
+    indent_lines() -> Option<EditorChange>;
+    outdent_lines() -> Option<EditorChange>;
+    toggle_line_comment() -> Option<EditorChange>;
+    toggle_block_comment() -> Option<EditorChange>;
+    expand_line_selection() -> bool;
+    add_next_occurrence(match_case: bool, whole_word: bool) -> Option<Range<usize>>;
+    select_all_occurrences(match_case: bool, whole_word: bool) -> bool;
+    add_cursor_vertical(down: bool) -> Option<usize>;
+    toggle_caret(offset: usize) -> bool;
+    keep_primary() -> bool;
 }

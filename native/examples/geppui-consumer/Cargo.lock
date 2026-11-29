@@ -1416,15 +1416,16 @@ dependencies = [
 
 [[package]]
 name = "geppui"
-version = "0.1.0-alpha.113"
+version = "0.1.0-alpha.114"
 dependencies = [
  "geppui-board",
  "gpui",
+ "regex",
 ]
 
 [[package]]
 name = "geppui-board"
-version = "0.1.0-alpha.113"
+version = "0.1.0-alpha.114"
 
 [[package]]
 name = "geppui-consumer"

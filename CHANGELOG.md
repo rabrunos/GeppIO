@@ -2,6 +2,32 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.114] — 2026-11-29
+
+- **Native host: editor v2 (D1b-2, #75).** One new direct dependency, `regex` (adoption record on #75; already in the graph through GPUI).
+  - **Editing (`geppui::editor`):**
+    - **Syntax highlighting** with project-owned tokenizers: TS/JS (with JSX), JSON, CSS, HTML (with script and style), Markdown (with fences), Rust, PowerShell, YAML and TOML. Monaco-like colours in both themes. Only visible lines are tokenized, and line states are cached.
+    - **Find/replace:** Monaco's find widget (geometry measured on the reference) with Match Case, Whole Word and Regular Expression, "{n} of {m}", F3 and Enter navigation, `$1` captures, Replace All as one undo step, and match highlights.
+    - **Editing commands:** delete, move or copy lines, insert line above or below, select line, indent/outdent, line and block comments.
+    - **Multi-cursor:** Ctrl+D, Ctrl+Shift+L, Ctrl+U, Alt+Click and Ctrl+Alt+Up/Down. Typing, deleting, clipboard and moves apply to every cursor.
+    - **Shared views:** one document shows in several views with a shared text and history, and each view keeps its own selections and scroll.
+    - **Gutter:** Monaco's metrics and the current-line frame.
+  - **Two editor groups:**
+    - "Dividir editor" / "Unir grupos", "Abrir no outro grupo", "Mover para o outro grupo" and "Mostrar outro grupo" (narrow);
+    - the 8 px divider (pointer and keyboard), and tab strips per group with pin and dirty marks;
+    - tab keys (arrows, Delete, Alt+Shift+arrows) and drag-and-drop reordering;
+    - the focused group drives the toolbar and status bar.
+  - **"Organizar abas":** move left/right, pin/unpin, close others, close group and close all, with the reference's disabled reasons. Batch closes ask for each dirty document and stop on Cancelar, and pinned tabs stay.
+  - **Draft recovery copies:**
+    - `draft-recovery.v1` in the native profile, with the reference's codec (SHA-256 per record), slot rotation (`.previous`, `.tmp`) and debounce (500 ms, 2 s at most);
+    - the "Recuperação ativa · texto simples" control and its popover (recover, leave for later, disable/enable, clear with a native confirmation, check);
+    - "Ver rascunhos no Code (n)" in the context bar.
+  - **`geppio-core`:**
+    - `document::groups` (editor groups, session decisions, tab menu, split geometry; differential `groups.json`);
+    - `document::recovery` (codec, slot policy, coordinator, debounce, controls; differential `recovery.json`);
+    - `digest`, a project-owned SHA-256.
+  - **Fixes:** a multi-edit change applies its edits together, as the reference does, and the selected tab's accent underline is drawn.
+
 ## [0.1.0-alpha.113] — 2026-11-29
 
 - **Native host: the native editor in the app (D1b-1, #75).** No new crate.

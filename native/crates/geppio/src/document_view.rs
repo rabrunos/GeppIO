@@ -1,7 +1,9 @@
 //! The document session of this window (`files-editor/session.ts`, `FileEditor.tsx`,
 //! `main/document-bridge.ts`): one registry of up to eight documents shared by GeppIO
-//! Code's editor card and the `host:file-editor` widget, each with its own
-//! [`geppui::editor::CodeEditor`] (LF model, undo history, selection, scroll).
+//! Code's editor card and the `host:file-editor` widget, shown in one or two editor groups
+//! (`editor-groups.ts`) with a [`geppui::editor::CodeEditor`] view per group that shows the
+//! document (the views share the LF model and the undo history; each keeps its own
+//! selections, scroll and find widget).
 //!
 //! - Every disk operation runs off the UI thread ([`document_fs`]); while one runs, or while
 //!   a native dialog is open, the session is busy: every control is disabled and every
@@ -13,33 +15,48 @@
 //!   ([`EndingsLedger`], the window's [`DocumentHistoryBudget`], [`Registry::propose`]); a
 //!   refused change is undone in the model; a history that is full makes that tab
 //!   history-only (undo and redo stay).
+//! - The groups, their tab order, the focused group, the split and the pins are
+//!   `geppio_core::document::groups` ([`EditorGroups`]); the session's decisions (focus,
+//!   close an occurrence or release the document, bulk closes, send, merge) are its
+//!   `plan_*`/`apply_*` pairs. The arrangement lives in memory only: the native host does
+//!   not remember documents yet.
+//! - Draft recovery copies are [`crate::recovery_view`]; a save, reload, release or the
+//!   window close retires the copies it resolved.
 //! - Paths stay in the host's evidence map; the registry, the UI and the trace see names.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use geppio_core::document::draft::ModelStep;
-use geppio_core::document::edits::apply_document_changes;
+use geppio_core::document::draft::{Candidate, ModelStep};
 use geppio_core::document::eol::{document_eol, editor_text, model_endings};
+use geppio_core::document::groups::{
+    self, Close, CloseScope, DividerKey, EditorGroups, GroupTools, Side, SplitGeometry, TabAction,
+};
 use geppio_core::document::history::{self, edit_cost};
+use geppio_core::document::recovery::Draft;
+use geppio_core::document::recovery::coordinator::Captured;
 use geppio_core::document::registry::{DocumentId, Location, Registry, SaveStatus, save_summary};
 use geppio_core::document::status::{self, DocumentState, FeedbackDocument};
 use geppio_core::document::{
     DOCUMENT_LANGUAGES, DocumentError, DocumentHistoryBudget, DocumentLanguage, EndingsLedger,
-    TextChange, codec, dialogs, registry,
+    InvalidChange, SESSION_COUNT, TextChange, codec, dialogs, registry,
 };
 use geppio_core::explorer::NodeId;
 use geppui::editor::{
     ChangeKind, CodeEditor, CodeEditorEvent, Editing, EditorChange, EditorColors, EditorStyle,
 };
-use geppui::{Metrics, Theme, button, css_weight, titled};
+use geppui::{
+    AnchorHandle, Metrics, Theme, anchor_probe, button, css_weight, menu_item, popover, titled,
+};
 use gpui::{
-    AnyElement, AppContext, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
-    prelude::FluentBuilder,
+    AnyElement, App, AppContext, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle,
+    Focusable as _, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, div, prelude::FluentBuilder,
 };
 
 use crate::document_fs::{self, Destination, Evidence, Opened};
+use crate::panels::Menu;
+use crate::recovery_view::{CloseRetire, RecoveryUi, resolved_drafts};
 use crate::workbench::Workbench;
 
 /// `FileEditor.tsx`'s pilot note.
@@ -47,20 +64,24 @@ const LIMIT_NOTE: &str = "Piloto para arquivos comuns em pasta privada. Salvar s
 /// Monaco's `ariaLabel`.
 const EDITOR_LABEL: &str = "Conteúdo do arquivo";
 const COPIED: &str = "Rascunho copiado.";
+/// The dirty mark's accessible name.
+const UNSAVED_MARK: &str = "Alterações não salvas";
 
-/// The window's documents and their editors.
+/// The window's documents, their groups and their editor views.
 pub struct DocumentUi {
     pub registry: Registry,
     /// The host side of each file document: its path and disk witness.
     evidence: HashMap<DocumentId, Evidence>,
-    editors: HashMap<DocumentId, Entity<CodeEditor>>,
+    /// Each group's view of a document (by [`Side::index`]). An open document keeps at least
+    /// one view; a document both groups show has two views of the same model.
+    views: HashMap<DocumentId, [Option<Entity<CodeEditor>>; 2]>,
     ledgers: HashMap<DocumentId, EndingsLedger>,
     /// Accepted history shared by the window's tabs (`DocumentHistoryBudget` of the
     /// presentation: 32 MiB after every slot's reserve, 20,000 versions per tab).
     budget: DocumentHistoryBudget,
     /// Tabs that reached a history limit or needed a repair: history only.
     limited: HashSet<DocumentId>,
-    tab_focus: HashMap<DocumentId, FocusHandle>,
+    tab_focus: HashMap<(Side, DocumentId), FocusHandle>,
     /// A disk operation or a native dialog is running.
     pub busy: bool,
     /// The feedback line's notice (`state.notice`).
@@ -74,14 +95,31 @@ pub struct DocumentUi {
     close_resolved: bool,
     /// Folders a Save As destination may not lie in (the app profiles).
     protected: Vec<PathBuf>,
+    /// The two editor groups (presentation only; the registry owns the documents).
+    pub groups: EditorGroups<DocumentId>,
+    /// The session's document (`state.document`): the focused group's tab, or none while an
+    /// empty group has the focus.
+    current: Option<DocumentId>,
+    /// Moves whenever the disk state may have changed (`state.diskVersion`).
+    pub disk_version: u64,
+    divider_focus: FocusHandle,
+    divider_drag: bool,
+    /// The groups area as last laid out (window pixels) and its width (CSS px).
+    area: AnchorHandle,
+    area_width: f32,
+    pub organize_anchor: AnchorHandle,
+    pub organize_trigger: FocusHandle,
+    pub recovery: RecoveryUi,
+    /// The recovery control (focus returns to it when its popover closes).
+    pub recovery_trigger: FocusHandle,
 }
 
 impl DocumentUi {
-    pub fn new(protected: Vec<PathBuf>) -> Self {
+    pub fn new(protected: Vec<PathBuf>, profile: Option<PathBuf>, cx: &mut App) -> Self {
         Self {
             registry: Registry::new(),
             evidence: HashMap::new(),
-            editors: HashMap::new(),
+            views: HashMap::new(),
             ledgers: HashMap::new(),
             budget: DocumentHistoryBudget::presentation(),
             limited: HashSet::new(),
@@ -92,13 +130,60 @@ impl DocumentUi {
             closing: false,
             close_resolved: false,
             protected,
+            groups: EditorGroups::new(),
+            current: None,
+            disk_version: 0,
+            divider_focus: cx.focus_handle(),
+            divider_drag: false,
+            area: AnchorHandle::default(),
+            area_width: 0.0,
+            organize_anchor: AnchorHandle::default(),
+            organize_trigger: cx.focus_handle(),
+            recovery: RecoveryUi::new(profile),
+            recovery_trigger: cx.focus_handle(),
         }
     }
 
+    /// The session's document id.
+    pub fn current_id(&self) -> Option<DocumentId> {
+        self.current.filter(|id| self.registry.get(*id).is_some())
+    }
+
+    /// The session's document.
+    pub fn current(&self) -> Option<&registry::Document> {
+        self.current_id().and_then(|id| self.registry.get(id))
+    }
+
+    /// `id`'s view in `side`.
+    fn view(&self, id: DocumentId, side: Side) -> Option<&Entity<CodeEditor>> {
+        self.views.get(&id).and_then(|v| v[side.index()].as_ref())
+    }
+
+    /// Any view of `id` (they share the text, the history and the editing mode).
+    fn any_view(&self, id: DocumentId) -> Option<&Entity<CodeEditor>> {
+        self.views.get(&id).and_then(|v| v.iter().flatten().next())
+    }
+
+    fn all_views(&self) -> Vec<(DocumentId, Entity<CodeEditor>)> {
+        self.views
+            .iter()
+            .flat_map(|(id, v)| v.iter().flatten().map(move |e| (*id, e.clone())))
+            .collect()
+    }
+
+    /// The view the status bar and the trace read: the session's document in the focused
+    /// group.
     pub fn active_editor(&self) -> Option<&Entity<CodeEditor>> {
-        self.registry
-            .active_id()
-            .and_then(|id| self.editors.get(&id))
+        let id = self.current_id()?;
+        self.view(id, self.groups.active)
+            .or_else(|| self.any_view(id))
+    }
+
+    fn names(&self, ids: &[DocumentId]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| self.registry.get(*id))
+            .map(|d| d.name.clone())
+            .collect()
     }
 }
 
@@ -126,7 +211,11 @@ struct SaveJob {
 }
 
 /// A native message box on a thread of its own; Escape and failures answer its cancel.
-async fn ask(cx: &mut AsyncApp, owner: Option<isize>, dialog: dialogs::MessageBox) -> usize {
+pub(crate) async fn ask(
+    cx: &mut AsyncApp,
+    owner: Option<isize>,
+    dialog: dialogs::MessageBox,
+) -> usize {
     let cancel = dialog.cancel;
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -280,6 +369,152 @@ async fn save_document(
     }
 }
 
+/// The highlighting of a document: the session choice, else its name's language (the
+/// reference's `tab.language ?? documentLanguage(name)`). Names the reference shows as plain
+/// text but the editor can colour (`.rs`, `.ps1`, `.yaml`, `.toml`) take their extension's
+/// highlighting unless "Texto simples" was chosen.
+fn highlight_language(document: &registry::Document) -> geppui::editor::Language {
+    use geppui::editor::Language;
+    let named = Language::from_id(document.language().editor_id());
+    if document.language.is_some() || named != Language::PlainText {
+        return named;
+    }
+    document
+        .name
+        .rsplit_once('.')
+        .map_or(Language::PlainText, |(_, extension)| {
+            Language::from_id(extension)
+        })
+}
+
+/// The exact draft a model change proposes (`onDidChangeContent`): every edit at once, each
+/// range read in the text before the change, through the endings ledger (an undo or redo to
+/// a known version takes that version's exact endings). The edits come in descending order
+/// and never overlap, as Monaco's simultaneous edits; applying them together also keeps the
+/// draft's first ending for every inserted break, as `applyDocumentChanges` does.
+fn draft_candidate(
+    ledger: &EndingsLedger,
+    exact: &str,
+    disk: &str,
+    change: &EditorChange,
+    model: &str,
+) -> Result<Candidate, InvalidChange> {
+    let step = match change.kind {
+        ChangeKind::Edit => ModelStep::Edit,
+        ChangeKind::Undo => ModelStep::Undo,
+        ChangeKind::Redo => ModelStep::Redo,
+    };
+    let changes: Vec<TextChange> = change
+        .edits
+        .iter()
+        .map(|e| TextChange::new(e.range.start, e.range.len(), e.text.clone()))
+        .collect();
+    ledger.candidate(
+        exact,
+        disk,
+        &changes,
+        step,
+        change.alternative_version,
+        model,
+    )
+}
+
+/// How a close step goes on (`closeOccurrence`).
+enum CloseStep {
+    /// It ended (with its outcome) without a dialog.
+    Done(bool),
+    /// The dirty document's release needs the unsaved-changes decision.
+    Ask(Release),
+}
+
+/// A release waiting for its decision.
+struct Release {
+    side: Side,
+    id: DocumentId,
+    then: Option<DocumentId>,
+    name: String,
+    path: Option<String>,
+    owner: Option<isize>,
+    captured: Captured,
+    resolved: Vec<Draft>,
+}
+
+/// Runs the unsaved-changes decision of a release: Salvar saves (an untitled document asks
+/// for a destination), Descartar discards, Cancelar keeps the tab. Returns whether the
+/// document closed (and the focus step after it succeeded).
+async fn decide_release(this: WeakEntity<Workbench>, release: Release, cx: &mut AsyncApp) -> bool {
+    let answer = ask(
+        cx,
+        release.owner,
+        dialogs::unsaved(&release.name, release.path.as_deref()),
+    )
+    .await;
+    let close = match answer {
+        dialogs::SAVE => save_document(this.clone(), release.id, false, cx).await == SaveEnd::Done,
+        dialogs::DISCARD => true,
+        _ => false,
+    };
+    this.update(cx, |this, cx| {
+        if close {
+            this.document_released(
+                release.side,
+                release.id,
+                release.then,
+                release.captured,
+                release.resolved,
+                cx,
+            )
+        } else {
+            this.document_release_kept(cx);
+            false
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// One `closeOccurrence(side, id)` step, the decision included.
+async fn close_occurrence(
+    this: WeakEntity<Workbench>,
+    side: Side,
+    id: DocumentId,
+    cx: &mut AsyncApp,
+) -> bool {
+    match this.update(cx, |this, cx| this.document_close_step(side, id, cx)) {
+        Ok(CloseStep::Done(done)) => done,
+        Ok(CloseStep::Ask(release)) => decide_release(this, release, cx).await,
+        Err(_) => false,
+    }
+}
+
+/// A tab being dragged to a new place in its group.
+#[derive(Clone)]
+struct TabDrag {
+    id: DocumentId,
+    name: SharedString,
+}
+
+/// What follows the pointer while a tab is dragged (Chromium's drag image of the tab).
+struct TabDragView {
+    name: SharedString,
+}
+
+impl Render for TabDragView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = geppui::theme(cx);
+        let m = geppui::metrics(window, cx);
+        div()
+            .py(m.px(5.0))
+            .px(m.px(8.0))
+            .bg(t.border)
+            .opacity(0.8)
+            .font_family(geppui::UI_FONT)
+            .text_size(m.px(12.0))
+            .line_height(m.px(16.0))
+            .text_color(t.text)
+            .child(self.name.clone())
+    }
+}
+
 impl Workbench {
     /// `disabled` of the toolbar: an operation or dialog, Edit (`session.locked`) or the
     /// window close (the drafts' decisions, then the project's memory until the window goes).
@@ -293,10 +528,13 @@ impl Workbench {
         self.explorer.form.as_ref().is_some_and(|f| f.submitting)
     }
 
-    /// The window close has begun: the drafts are being decided, or they were decided and
-    /// the window closes once the project is remembered. Nothing may change a draft then.
-    fn window_closing(&self) -> bool {
-        self.documents.closing || self.explorer.closing != crate::explorer_view::Closing::Open
+    /// The window close has begun: the drafts are being decided, their copies retired, or
+    /// they were decided and the window closes once the project is remembered. Nothing may
+    /// change a draft then.
+    pub(crate) fn window_closing(&self) -> bool {
+        self.documents.closing
+            || self.documents.recovery.close == CloseRetire::Waiting
+            || self.explorer.closing != crate::explorer_view::Closing::Open
     }
 
     /// The open documents' paths, lowercased (`workspace.hasFileBinding`): the Explorer
@@ -341,6 +579,9 @@ impl Workbench {
                 });
                 self.documents.evidence.insert(id, evidence);
                 self.documents.registry.relocate(id, name, label, location);
+                self.documents.disk_version += 1;
+                self.document_sync_editing(cx);
+                self.documents_changed(cx);
             }
             _ => {
                 // The old path no longer names the file: a save must not recreate it there.
@@ -363,18 +604,14 @@ impl Workbench {
         Some((root.0, folder))
     }
 
-    /// Every editor's mode: read-only while busy or in Edit, history-only when limited.
+    /// Every editor's mode: read-only while busy or in Edit, history-only when limited. The
+    /// mode, the language and the highlighting belong to the shared document; the colours to
+    /// each view.
     pub(crate) fn document_sync_editing(&mut self, cx: &mut Context<Self>) {
         let locked = self.documents_disabled();
         let theme = geppui::theme(cx).name;
         let colors = EditorColors::monaco(theme);
-        let editors: Vec<(DocumentId, Entity<CodeEditor>)> = self
-            .documents
-            .editors
-            .iter()
-            .map(|(id, e)| (*id, e.clone()))
-            .collect();
-        for (id, editor) in editors {
+        for (id, editor) in self.documents.all_views() {
             let wanted = if locked {
                 Editing::ReadOnly
             } else if self.documents.limited.contains(&id) {
@@ -382,14 +619,23 @@ impl Workbench {
             } else {
                 Editing::Enabled
             };
-            let (mode, style) = {
+            let language = self
+                .documents
+                .registry
+                .get(id)
+                .map(highlight_language)
+                .unwrap_or(geppui::editor::Language::PlainText);
+            let (mode, style, shown) = {
                 let e = editor.read(cx);
-                (e.editing(), e.style().colors)
+                (e.editing(), e.style().colors, e.language())
             };
-            if mode != wanted || style != Some(colors) {
+            if mode != wanted || style != Some(colors) || shown != language {
                 editor.update(cx, |e, cx| {
                     if e.editing() != wanted {
                         e.set_editing(wanted, cx);
+                    }
+                    if e.language() != language {
+                        e.set_language(language, cx);
                     }
                     if e.style().colors != Some(colors) {
                         let style = EditorStyle {
@@ -403,96 +649,137 @@ impl Workbench {
         }
     }
 
-    /// A new editor for document `id` holding `text` (exact; the editor keeps its LF model).
-    fn document_editor(&mut self, id: DocumentId, text: &str, cx: &mut Context<Self>) {
+    /// A view of document `id`: a new model, or another view of `source`'s model.
+    fn document_new_view(
+        &mut self,
+        id: DocumentId,
+        source: Option<Entity<CodeEditor>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<CodeEditor> {
         let colors = EditorColors::monaco(geppui::theme(cx).name);
-        let editor = cx.new(|cx| {
-            let mut editor = CodeEditor::new(cx).label(EDITOR_LABEL);
-            editor.set_style(
-                EditorStyle {
-                    colors: Some(colors),
-                    ..EditorStyle::default()
-                },
-                cx,
-            );
-            editor.set_text(text, cx);
-            editor
-        });
-        cx.subscribe(&editor, move |this, _, event: &CodeEditorEvent, cx| {
-            this.document_editor_event(id, event, cx)
+        let editor = match source {
+            Some(source) => cx.new(|cx| CodeEditor::shared_view(&source, cx)),
+            None => cx.new(|cx| {
+                let mut editor = CodeEditor::new(cx).label(EDITOR_LABEL);
+                editor.set_style(
+                    EditorStyle {
+                        colors: Some(colors),
+                        ..EditorStyle::default()
+                    },
+                    cx,
+                );
+                editor
+            }),
+        };
+        cx.subscribe(&editor, move |this, editor, event: &CodeEditorEvent, cx| {
+            this.document_editor_event(id, &editor, event, cx)
         })
         .detach();
+        editor
+    }
+
+    /// The first view of document `id`, holding `text` (exact; the editor keeps its LF
+    /// model). It belongs to the focused group, where the view synchronisation puts a new
+    /// document.
+    pub(crate) fn document_editor(&mut self, id: DocumentId, text: &str, cx: &mut Context<Self>) {
+        let editor = self.document_new_view(id, None, cx);
+        editor.update(cx, |e, cx| e.set_text(text, cx));
         let version = editor.read(cx).alternative_version();
         self.documents
             .ledgers
             .insert(id, EndingsLedger::new(version, text));
-        self.documents.editors.insert(id, editor);
-        self.documents.tab_focus.insert(id, cx.focus_handle());
+        let side = self.documents.groups.active;
+        self.documents.views.entry(id).or_default()[side.index()] = Some(editor);
+        // Mode, colours and highlighting from the start.
+        self.document_sync_editing(cx);
+    }
+
+    /// Replaces document `id`'s model with its draft (a recovered copy adopted by an
+    /// untitled document): the history restarts.
+    pub(crate) fn document_replace_model(&mut self, id: DocumentId, cx: &mut Context<Self>) {
+        let Some(text) = self.documents.registry.get(id).map(|d| d.draft.clone()) else {
+            return;
+        };
+        let Some(editor) = self.documents.any_view(id).cloned() else {
+            return;
+        };
+        editor.update(cx, |e, cx| e.set_text(&text, cx));
+        let version = editor.read(cx).alternative_version();
+        self.documents
+            .ledgers
+            .insert(id, EndingsLedger::new(version, &text));
+        self.documents.budget.release(&id.0.to_string());
+        self.documents.limited.remove(&id);
+        self.document_sync_editing(cx);
+    }
+
+    /// Every group shows its documents through a view of its own: a document a group shows
+    /// gets a view there (sharing the model of an existing one), and a view no group shows is
+    /// dropped while another view of its document stays.
+    fn document_sync_views(&mut self, cx: &mut Context<Self>) {
+        let ids = self.documents.registry.ids();
+        for id in &ids {
+            for side in Side::BOTH {
+                if self.documents.groups.group(side).tabs.contains(id)
+                    && self.documents.view(*id, side).is_none()
+                    && let Some(source) = self.documents.any_view(*id).cloned()
+                {
+                    let view = self.document_new_view(*id, Some(source), cx);
+                    self.documents.views.entry(*id).or_default()[side.index()] = Some(view);
+                }
+            }
+            for side in Side::BOTH {
+                let shown = self.documents.groups.group(side).tabs.contains(id);
+                let other = self.documents.view(*id, side.opposite()).is_some();
+                if !shown
+                    && other
+                    && let Some(slots) = self.documents.views.get_mut(id)
+                {
+                    slots[side.index()] = None;
+                }
+            }
+        }
+        self.documents.views.retain(|id, _| ids.contains(id));
+        let groups = &self.documents.groups;
+        self.documents
+            .tab_focus
+            .retain(|(side, id), _| groups.group(*side).tabs.contains(id));
+        self.document_sync_editing(cx);
     }
 
     fn document_editor_event(
         &mut self,
         id: DocumentId,
+        editor: &Entity<CodeEditor>,
         event: &CodeEditorEvent,
         cx: &mut Context<Self>,
     ) {
         if let CodeEditorEvent::Changed(change) = event
             && !self.documents.ignored.remove(&(id, change.version))
         {
-            self.document_change(id, change, cx);
+            self.document_change(id, editor, change, cx);
         }
         cx.notify();
     }
 
     /// `onDidChangeContent`: the exact draft for the model's new version, charged to the
     /// history budget unless it returns to a known version; a refusal is undone in the model.
-    fn document_change(&mut self, id: DocumentId, change: &EditorChange, cx: &mut Context<Self>) {
-        let Some(editor) = self.documents.editors.get(&id).cloned() else {
-            return;
-        };
+    fn document_change(
+        &mut self,
+        id: DocumentId,
+        editor: &Entity<CodeEditor>,
+        change: &EditorChange,
+        cx: &mut Context<Self>,
+    ) {
         let Some(document) = self.documents.registry.get(id) else {
             return;
         };
         let (exact, disk) = (document.draft.clone(), document.disk.clone());
-        let step = match change.kind {
-            ChangeKind::Edit => ModelStep::Edit,
-            ChangeKind::Undo => ModelStep::Undo,
-            ChangeKind::Redo => ModelStep::Redo,
-        };
         let version = change.alternative_version;
-        let changes: Vec<TextChange> = change
-            .edits
-            .iter()
-            .map(|e| TextChange::new(e.range.start, e.range.len(), e.text.clone()))
-            .collect();
         let ledger = self.documents.ledgers.entry(id).or_default();
         let candidate = {
             let model = editor.read(cx).text();
-            // The edits apply one after another; the last one gives the model's version.
-            let newline = geppio_core::document::eol::first_newline(&disk).unwrap_or("\n");
-            let (last, earlier) = changes
-                .split_last()
-                .map_or((None, &[][..]), |(l, e)| (Some(l), e));
-            let mut text = Ok(exact.clone());
-            for change in earlier {
-                text = text.and_then(|t| {
-                    apply_document_changes(&t, std::slice::from_ref(change), newline)
-                });
-            }
-            match (text, last) {
-                (Ok(text), Some(last)) => ledger.candidate(
-                    &text,
-                    &disk,
-                    std::slice::from_ref(last),
-                    step,
-                    version,
-                    model,
-                ),
-                (Ok(text), None) => {
-                    Ok(geppio_core::document::draft::Candidate { text, known: false })
-                }
-                (Err(e), _) => Err(e),
-            }
+            draft_candidate(ledger, &exact, &disk, change, &model)
         };
         let key = id.0.to_string();
         let accepted = match candidate {
@@ -531,8 +818,10 @@ impl Workbench {
             }
             Err(_) => false,
         };
-        if !accepted {
-            self.document_refuse(id, change.kind, &exact, &editor, cx);
+        if accepted {
+            self.documents_changed(cx);
+        } else {
+            self.document_refuse(id, change.kind, &exact, editor, cx);
         }
         self.document_sync_editing(cx);
     }
@@ -558,7 +847,7 @@ impl Workbench {
         });
         self.document_ignore_since(id, editor, before, cx);
         let model = editor_text(exact).into_owned();
-        if editor.read(cx).text() != model {
+        if *editor.read(cx).text() != *model {
             let before = editor.read(cx).version();
             editor.update(cx, |e, cx| {
                 let len = e.text().len();
@@ -589,6 +878,415 @@ impl Workbench {
         }
     }
 
+    /// The drafts, the tabs or the disk state changed: the recovery side observes them.
+    pub(crate) fn documents_changed(&mut self, cx: &mut Context<Self>) {
+        self.recovery_observe(cx);
+    }
+
+    // ---- the session's view (`view(id)`) -------------------------------------------------
+
+    /// `view(id)`: the groups follow the registry and `id` becomes the session's document.
+    pub(crate) fn documents_view(&mut self, id: Option<DocumentId>, cx: &mut Context<Self>) {
+        let ids = self.documents.registry.ids();
+        let id = id.filter(|id| ids.contains(id));
+        self.documents.groups.sync(&ids, id.as_ref());
+        self.documents_settle(id, cx);
+    }
+
+    /// After a group step: `id` is the session's document (and the registry's active one)
+    /// and every group shows its views.
+    fn documents_settle(&mut self, id: Option<DocumentId>, cx: &mut Context<Self>) {
+        let id = id.filter(|id| self.documents.registry.get(*id).is_some());
+        if let Some(id) = id {
+            self.documents.registry.activate(id);
+        }
+        self.documents.current = id;
+        self.document_sync_views(cx);
+        cx.notify();
+    }
+
+    /// `focusGroup(side, id)`: `None` focuses the group's selected tab, `Some(None)` the
+    /// group without a document. Refused while busy or locked, and for the second group
+    /// without a split.
+    pub(crate) fn document_focus_group(
+        &mut self,
+        side: Side,
+        id: Option<Option<DocumentId>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.documents_disabled() {
+            return false;
+        }
+        self.document_focus(side, id, cx)
+    }
+
+    /// The focus step itself (also inside a bulk close, which holds the session busy).
+    fn document_focus(
+        &mut self,
+        side: Side,
+        id: Option<Option<DocumentId>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.documents.current_id();
+        let groups = &self.documents.groups;
+        let plan = match id {
+            None => groups.plan_focus_selected(side, current.as_ref()),
+            Some(id) => groups.plan_focus(side, id, current.as_ref()),
+        };
+        let Some(plan) = plan else {
+            return false;
+        };
+        if plan.activate
+            && let Some(id) = plan.id
+            && !self.documents.registry.activate(id)
+        {
+            return false;
+        }
+        let ids = self.documents.registry.ids();
+        self.documents.groups.apply_focus(&plan, &ids);
+        self.documents_settle(plan.id, cx);
+        true
+    }
+
+    /// A tab click (`focusTab`): the tab's group and document become the session's.
+    fn document_tab_click(&mut self, side: Side, id: DocumentId, cx: &mut Context<Self>) {
+        if self.documents.groups.active == side && self.documents.current_id() == Some(id) {
+            return;
+        }
+        self.document_focus_group(side, Some(Some(id)), cx);
+    }
+
+    /// The focus inside the other group's editor (a click or Tab) focuses that group, as
+    /// Monaco's `onDidFocusEditorText` does.
+    fn document_follow_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let groups = &self.documents.groups;
+        if !groups.split || self.documents_disabled() {
+            return;
+        }
+        let side = groups.active.opposite();
+        let Some(id) = groups.group(side).selected else {
+            return;
+        };
+        let focused = self
+            .documents
+            .view(id, side)
+            .is_some_and(|view| view.focus_handle(cx).contains_focused(window, cx));
+        if focused {
+            self.document_focus_group(side, Some(Some(id)), cx);
+        }
+    }
+
+    // ---- closing tabs ------------------------------------------------------------------
+
+    /// `closeOccurrence(side, id)` up to the decision: an occurrence the other group also
+    /// shows goes (after moving the focus off it); otherwise the document is released, at
+    /// once when it is clean.
+    fn document_close_step(
+        &mut self,
+        side: Side,
+        id: DocumentId,
+        cx: &mut Context<Self>,
+    ) -> CloseStep {
+        let Some(plan) = self.documents.groups.plan_close(side, Some(id)) else {
+            return CloseStep::Done(false);
+        };
+        match plan {
+            Close::Occurrence { side, id, focus } => {
+                if let Some((to, next)) = focus
+                    && !self.document_focus(to, Some(Some(next)), cx)
+                {
+                    return CloseStep::Done(false);
+                }
+                let ids = self.documents.registry.ids();
+                let current = self.documents.current_id();
+                self.documents
+                    .groups
+                    .apply_occurrence(side, &id, &ids, current.as_ref());
+                self.documents_settle(current, cx);
+                CloseStep::Done(true)
+            }
+            Close::Release { side, id, then } => {
+                let Some(document) = self.documents.registry.get(id) else {
+                    return CloseStep::Done(false);
+                };
+                let dirty = document.dirty();
+                let name = document.label.clone();
+                let captured = self.documents.recovery.capture();
+                let resolved = resolved_drafts(&self.documents.registry, &[id]);
+                self.documents.notice = None;
+                if !dirty {
+                    return CloseStep::Done(
+                        self.document_released(side, id, then, captured, resolved, cx),
+                    );
+                }
+                CloseStep::Ask(Release {
+                    side,
+                    id,
+                    then,
+                    name,
+                    path: self.documents.evidence.get(&id).map(|e| e.path.clone()),
+                    owner: crate::platform::active_window(),
+                    captured,
+                    resolved,
+                })
+            }
+        }
+    }
+
+    /// The document closed: the groups follow the registry's new active document, its copy
+    /// is retired, and the neighbour tab takes the focus when the closed tab had it.
+    fn document_released(
+        &mut self,
+        side: Side,
+        id: DocumentId,
+        then: Option<DocumentId>,
+        captured: Captured,
+        resolved: Vec<Draft>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = self.document_remove(id, cx);
+        let ids = self.documents.registry.ids();
+        self.documents.groups.apply_release(&ids, active.as_ref());
+        self.documents_settle(active, cx);
+        self.recovery_retire(vec![id], captured, resolved, cx);
+        self.documents_changed(cx);
+        match then.filter(|next| self.documents.registry.get(*next).is_some()) {
+            Some(next) => self.document_focus(side, Some(Some(next)), cx),
+            None => true,
+        }
+    }
+
+    /// A release kept its document (Cancelar, or a save that did not end).
+    fn document_release_kept(&mut self, cx: &mut Context<Self>) {
+        let ids = self.documents.registry.ids();
+        let current = self.documents.current_id();
+        self.documents.groups.apply_release(&ids, current.as_ref());
+        self.documents_settle(current, cx);
+    }
+
+    /// A tab's close button, Delete on a tab, "Fechar arquivo" (`id` `None`: the focused
+    /// group's tab).
+    pub(crate) fn document_close_occurrence(
+        &mut self,
+        side: Side,
+        id: Option<DocumentId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.documents_disabled() {
+            return;
+        }
+        let Some(id) = id.or(self.documents.groups.group(side).selected) else {
+            return;
+        };
+        if let CloseStep::Ask(release) = self.document_close_step(side, id, cx) {
+            self.document_begin(cx);
+            cx.spawn(async move |this, cx| {
+                decide_release(this.clone(), release, cx).await;
+                let _ = this.update(cx, |this, cx| this.document_end(cx));
+            })
+            .detach();
+        }
+    }
+
+    /// "Fechar outras abas", "Fechar grupo", "Fechar todas as abas" (`closeTabs`): the
+    /// unpinned occurrences in group order; each dirty document asks in turn; the first
+    /// step that does not complete stops the rest. The feedback counts what closed.
+    fn document_close_tabs(&mut self, scope: CloseScope, cx: &mut Context<Self>) {
+        if self.documents_disabled() {
+            return;
+        }
+        let plan = self.documents.groups.plan_close_tabs(scope);
+        self.documents.busy = true;
+        self.document_sync_editing(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (mut closed, mut stopped) = (0, false);
+            for (side, id) in &plan {
+                let done = close_occurrence(this.clone(), *side, *id, cx).await;
+                let gone = this
+                    .update(cx, |this, _| {
+                        !this.documents.groups.group(*side).tabs.contains(id)
+                    })
+                    .unwrap_or(false);
+                if gone {
+                    closed += 1;
+                }
+                if !done {
+                    stopped = true;
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                let notice = this.documents.notice.take();
+                this.documents.notice = Some(groups::close_tabs_feedback(
+                    closed,
+                    plan.len(),
+                    stopped,
+                    notice.as_deref(),
+                ));
+                this.document_end(cx);
+            });
+        })
+        .detach();
+    }
+
+    // ---- arranging tabs ------------------------------------------------------------------
+
+    /// `reorderTab(side, id, index)`.
+    fn document_reorder(
+        &mut self,
+        side: Side,
+        id: DocumentId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.documents_disabled() {
+            return false;
+        }
+        let ids = self.documents.registry.ids();
+        let current = self.documents.current_id();
+        let moved = self
+            .documents
+            .groups
+            .move_tab(side, &id, index, &ids, current.as_ref());
+        if moved {
+            self.documents_settle(current, cx);
+        }
+        moved
+    }
+
+    /// `togglePin(id)`: a pin belongs to the document, in both groups.
+    fn document_toggle_pin(&mut self, id: DocumentId, cx: &mut Context<Self>) {
+        if self.documents_disabled() || self.documents.registry.get(id).is_none() {
+            return;
+        }
+        let ids = self.documents.registry.ids();
+        let current = self.documents.current_id();
+        self.documents.groups.pin(&id, &ids, current.as_ref());
+        self.documents_settle(current, cx);
+    }
+
+    /// One "Organizar abas" item, for the focused group's selected tab.
+    fn document_tab_action(&mut self, action: TabAction, cx: &mut Context<Self>) {
+        let side = self.documents.groups.active;
+        let group = self.documents.groups.group(side);
+        let selected = group.selected;
+        let index = selected.and_then(|id| group.tabs.iter().position(|tab| *tab == id));
+        match (action, selected, index) {
+            (TabAction::MoveLeft, Some(id), Some(index)) if index > 0 => {
+                self.document_reorder(side, id, index - 1, cx);
+            }
+            (TabAction::MoveRight, Some(id), Some(index)) => {
+                self.document_reorder(side, id, index + 1, cx);
+            }
+            (TabAction::TogglePin, Some(id), _) => self.document_toggle_pin(id, cx),
+            (TabAction::CloseOthers, ..) => self.document_close_tabs(CloseScope::Others, cx),
+            (TabAction::CloseGroup, ..) => self.document_close_tabs(CloseScope::Group, cx),
+            (TabAction::CloseAll, ..) => self.document_close_tabs(CloseScope::All, cx),
+            _ => {}
+        }
+    }
+
+    /// "Abrir no outro grupo" / "Mover para o outro grupo" (`sendToOtherGroup`): the session's
+    /// document shows (or moves) in the other group, which splits and takes the focus.
+    fn document_send(&mut self, move_tab: bool, cx: &mut Context<Self>) {
+        if self.documents_disabled() {
+            return;
+        }
+        let ids = self.documents.registry.ids();
+        let current = self.documents.current_id();
+        self.documents
+            .groups
+            .send_current(move_tab, &ids, current.as_ref());
+        self.documents_settle(current, cx);
+    }
+
+    /// "Unir grupos" (`mergeGroups`): one group with the left tabs then the right ones.
+    fn document_merge(&mut self, cx: &mut Context<Self>) {
+        if self.documents_disabled() {
+            return;
+        }
+        let current = self.documents.current_id();
+        let plan = self.documents.groups.plan_merge(current.as_ref());
+        if plan.activate
+            && let Some(id) = plan.selected
+            && !self.documents.registry.activate(id)
+        {
+            return;
+        }
+        let ids = self.documents.registry.ids();
+        self.documents.groups.apply_merge(&plan, &ids);
+        self.documents_settle(plan.selected, cx);
+    }
+
+    /// "Dividir editor" / "Unir grupos".
+    fn document_toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.documents.groups.split {
+            self.document_merge(cx);
+        } else {
+            self.document_send(false, cx);
+        }
+    }
+
+    /// The divider's keys: ±16 px, Home and End (230 px from either side).
+    fn document_divider_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let key = match key {
+            "left" => DividerKey::Left,
+            "right" => DividerKey::Right,
+            "home" => DividerKey::Home,
+            "end" => DividerKey::End,
+            _ => return false,
+        };
+        let geometry = SplitGeometry::new(
+            f64::from(self.documents.area_width),
+            self.documents.groups.ratio,
+        );
+        self.documents.groups.set_ratio(geometry.key(key));
+        cx.notify();
+        true
+    }
+
+    /// The divider follows the pointer while it is held (pointer capture: anywhere in the
+    /// window). `pos` is in CSS px.
+    pub(crate) fn document_divider_move(
+        &mut self,
+        pos: (f32, f32),
+        pressed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.documents.divider_drag {
+            return false;
+        }
+        if !pressed {
+            self.documents.divider_drag = false;
+            return false;
+        }
+        let Some(bounds) = self.documents.area.bounds() else {
+            return false;
+        };
+        let m = self.metrics;
+        let left = m.css(bounds.origin.x);
+        let geometry = SplitGeometry::new(
+            f64::from(self.documents.area_width),
+            self.documents.groups.ratio,
+        );
+        self.documents
+            .groups
+            .set_ratio(geometry.drag(f64::from(pos.0 - left)));
+        cx.notify();
+        true
+    }
+
+    /// The pointer released the divider.
+    pub(crate) fn document_divider_up(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.documents.divider_drag {
+            return false;
+        }
+        self.documents.divider_drag = false;
+        cx.notify();
+        true
+    }
+
     // ---- operations ------------------------------------------------------------------------
 
     fn document_begin(&mut self, cx: &mut Context<Self>) {
@@ -611,11 +1309,28 @@ impl Workbench {
         }
         self.documents.notice = None;
         match self.documents.registry.create() {
-            Ok(id) => self.document_editor(id, "", cx),
+            Ok(id) => {
+                self.document_editor(id, "", cx);
+                self.documents_view(Some(id), cx);
+                self.documents_changed(cx);
+            }
             Err(code) => self.documents.notice = Some(code.message().to_owned()),
         }
         self.document_sync_editing(cx);
         cx.notify();
+    }
+
+    /// "Abrir arquivo neste grupo" / "Novo documento neste grupo": the empty group takes the
+    /// focus first.
+    fn document_into_group(&mut self, side: Side, create: bool, cx: &mut Context<Self>) {
+        if !self.document_focus_group(side, Some(None), cx) {
+            return;
+        }
+        if create {
+            self.document_new(cx);
+        } else {
+            self.document_open(false, cx);
+        }
     }
 
     /// "Abrir arquivo" (the system picker) or, from the project popover, "Abrir arquivo
@@ -710,7 +1425,8 @@ impl Workbench {
     }
 
     /// Takes an opened file into the registry (`select`): a file already open activates its
-    /// tab; otherwise it must fit the limits. Returns whether a document is now active for it.
+    /// tab in the focused group; otherwise it must fit the limits and opens there. Returns
+    /// whether a document is now active for it.
     fn document_adopt(
         &mut self,
         result: Result<(Opened, Option<Location>), DocumentError>,
@@ -732,6 +1448,7 @@ impl Workbench {
             .map(|(id, _)| *id);
         if let Some(id) = existing {
             self.documents.registry.activate(id);
+            self.documents_view(Some(id), cx);
             return true;
         }
         if let Err(code) = self.documents.registry.admit(opened.evidence.bytes.len()) {
@@ -750,6 +1467,8 @@ impl Workbench {
                 .open(name, label, location, decoded.text.clone(), decoded.bom);
         self.documents.evidence.insert(id, evidence);
         self.document_editor(id, &decoded.text, cx);
+        self.documents_view(Some(id), cx);
+        self.documents_changed(cx);
         true
     }
 
@@ -798,41 +1517,63 @@ impl Workbench {
         });
         self.documents.evidence.insert(id, evidence);
         self.documents.registry.saved(id, text, destination);
+        self.documents.disk_version += 1;
+        self.document_sync_editing(cx);
+        self.documents_changed(cx);
         cx.notify();
     }
 
     /// A refused or failed operation on `id`: its error, and the notice (named when it is not
-    /// the active document).
+    /// the session's document).
     fn document_failed(&mut self, id: DocumentId, code: DocumentError, cx: &mut Context<Self>) {
         let message = code.message();
         self.documents.registry.set_error(id, code, message);
+        if code == DocumentError::Unconfirmed {
+            self.documents.disk_version += 1;
+        }
         let label = self
             .documents
             .registry
             .get(id)
             .map(|d| d.label.clone())
             .unwrap_or_default();
-        self.documents.notice = Some(if self.documents.registry.active_id() == Some(id) {
+        self.documents.notice = Some(if self.documents.current_id() == Some(id) {
             message.to_owned()
         } else {
             format!("{label} — {message}")
         });
+        self.documents_changed(cx);
         cx.notify();
     }
 
-    /// "Salvar arquivo" and Ctrl+S: the active document (an untitled one asks for a
+    /// The capture and the drafts a document operation on `ids` resolves.
+    fn document_resolving(&self, ids: &[DocumentId]) -> (Captured, Vec<Draft>) {
+        (
+            self.documents.recovery.capture(),
+            resolved_drafts(&self.documents.registry, ids),
+        )
+    }
+
+    /// "Salvar arquivo" and Ctrl+S: the session's document (an untitled one asks for a
     /// destination).
     pub(crate) fn document_save(&mut self, choose: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.documents.registry.active_id() else {
+        let Some(id) = self.documents.current_id() else {
             return;
         };
         if self.documents_disabled() {
             return;
         }
+        let (captured, resolved) = self.document_resolving(&[id]);
         self.document_begin(cx);
         cx.spawn(async move |this, cx| {
-            let _ = save_document(this.clone(), id, choose, cx).await;
-            let _ = this.update(cx, |this, cx| this.document_end(cx));
+            let end = save_document(this.clone(), id, choose, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                if end == SaveEnd::Done {
+                    this.recovery_retire(vec![id], captured, resolved, cx);
+                    this.documents_changed(cx);
+                }
+                this.document_end(cx)
+            });
         })
         .detach();
     }
@@ -844,14 +1585,9 @@ impl Workbench {
         if self.documents_disabled() || self.documents.registry.is_empty() {
             return;
         }
+        let ids = self.documents.registry.ids();
+        let (captured, resolved) = self.document_resolving(&ids);
         self.document_begin(cx);
-        let ids: Vec<DocumentId> = self
-            .documents
-            .registry
-            .documents()
-            .iter()
-            .map(|d| d.id)
-            .collect();
         cx.spawn(async move |this, cx| {
             let mut statuses: Vec<(DocumentId, SaveStatus)> =
                 ids.iter().map(|id| (*id, SaveStatus::Pending)).collect();
@@ -899,17 +1635,24 @@ impl Workbench {
                     summary = format!("{summary}. {failure}");
                 }
                 this.documents.notice = Some(summary);
+                let resolved_ids: Vec<DocumentId> = statuses
+                    .iter()
+                    .filter(|(_, s)| matches!(s, SaveStatus::Saved | SaveStatus::Clean))
+                    .map(|(id, _)| *id)
+                    .collect();
+                this.recovery_retire(resolved_ids, captured, resolved, cx);
+                this.documents_changed(cx);
                 this.document_end(cx);
             });
         })
         .detach();
     }
 
-    /// "Recarregar do disco": rereads the active file; a dirty draft is discarded only after
-    /// the native confirmation (Cancel by default). The editor's history restarts when the
-    /// text changes; its selection and scroll are kept where they still fit.
+    /// "Recarregar do disco": rereads the session's file; a dirty draft is discarded only
+    /// after the native confirmation (Cancel by default). The editor's history restarts when
+    /// the text changes; every view keeps its selection and scroll where they still fit.
     pub(crate) fn document_reload(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.documents.registry.active_id() else {
+        let Some(id) = self.documents.current_id() else {
             return;
         };
         let Some(evidence) = self.documents.evidence.get(&id).cloned() else {
@@ -920,6 +1663,7 @@ impl Workbench {
         }
         let dirty = self.documents.registry.get(id).is_some_and(|d| d.dirty());
         let owner = crate::platform::active_window();
+        let (captured, resolved) = self.document_resolving(&[id]);
         self.document_begin(cx);
         cx.spawn(async move |this, cx| {
             if dirty && ask(cx, owner, dialogs::reload()).await != 1 {
@@ -932,7 +1676,11 @@ impl Workbench {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((evidence, decoded)) => this.document_reloaded(id, evidence, decoded, cx),
+                    Ok((evidence, decoded)) => {
+                        this.document_reloaded(id, evidence, decoded, cx);
+                        this.recovery_retire(vec![id], captured, resolved, cx);
+                        this.documents_changed(cx);
+                    }
                     Err(code) => this.document_failed(id, code, cx),
                 }
                 this.document_end(cx);
@@ -957,19 +1705,33 @@ impl Workbench {
         self.documents
             .registry
             .reloaded(id, decoded.text.clone(), decoded.bom);
-        if let Some(editor) = self.documents.editors.get(&id).cloned() {
+        self.documents.disk_version += 1;
+        let views: Vec<Entity<CodeEditor>> = self
+            .documents
+            .views
+            .get(&id)
+            .map(|v| v.iter().flatten().cloned().collect())
+            .unwrap_or_default();
+        if let Some(first) = views.first().cloned() {
             if changed {
-                let view = editor.read(cx);
-                let (selection, scroll) = (view.selection_utf16(), view.scroll_offset());
-                editor.update(cx, |e, cx| {
-                    e.set_text(&decoded.text, cx);
-                    e.set_selection_utf16(selection.0, selection.1, cx);
-                    e.set_scroll_offset(scroll, cx);
-                });
+                let kept: Vec<((usize, usize), (f32, f32))> = views
+                    .iter()
+                    .map(|v| {
+                        let view = v.read(cx);
+                        (view.selection_utf16(), view.scroll_offset())
+                    })
+                    .collect();
+                first.update(cx, |e, cx| e.set_text(&decoded.text, cx));
+                for (view, (selection, scroll)) in views.iter().zip(kept) {
+                    view.update(cx, |e, cx| {
+                        e.set_selection_utf16(selection.0, selection.1, cx);
+                        e.set_scroll_offset(scroll, cx);
+                    });
+                }
                 self.documents.budget.release(&id.0.to_string());
                 self.documents.limited.remove(&id);
             }
-            let version = editor.read(cx).alternative_version();
+            let version = first.read(cx).alternative_version();
             let ledger = self.documents.ledgers.entry(id).or_default();
             if changed {
                 ledger.clear();
@@ -979,78 +1741,36 @@ impl Workbench {
         self.documents.notice = Some(registry::RELOADED.to_owned());
     }
 
-    /// Removes a document without asking (it is clean or its draft was resolved).
-    fn document_remove(&mut self, id: DocumentId, cx: &mut Context<Self>) {
-        self.documents.registry.close(id);
+    /// Removes a document without asking (it is clean or its draft was resolved). Returns
+    /// the registry's new active document.
+    fn document_remove(&mut self, id: DocumentId, cx: &mut Context<Self>) -> Option<DocumentId> {
+        let active = self.documents.registry.close(id);
         self.documents.evidence.remove(&id);
-        self.documents.editors.remove(&id);
+        self.documents.views.remove(&id);
         self.documents.ledgers.remove(&id);
-        self.documents.tab_focus.remove(&id);
+        self.documents.tab_focus.retain(|(_, tab), _| *tab != id);
         self.documents.limited.remove(&id);
         self.documents
             .ignored
             .retain(|(document, _)| *document != id);
         self.documents.budget.release(&id.0.to_string());
+        self.documents.disk_version += 1;
         cx.notify();
-    }
-
-    /// "Fechar arquivo", a tab's close button, Delete on a tab: a dirty draft asks Salvar,
-    /// Descartar or Cancelar (Cancel by default); saving an untitled document asks for a
-    /// destination; a failed or canceled save keeps the tab.
-    pub(crate) fn document_close(&mut self, id: DocumentId, cx: &mut Context<Self>) {
-        if self.documents_disabled() {
-            return;
-        }
-        let Some(document) = self.documents.registry.get(id) else {
-            return;
-        };
-        if !document.dirty() {
-            self.documents.notice = None;
-            self.document_remove(id, cx);
-            return;
-        }
-        let name = document.label.clone();
-        let path = self.documents.evidence.get(&id).map(|e| e.path.clone());
-        let owner = crate::platform::active_window();
-        self.document_begin(cx);
-        cx.spawn(async move |this, cx| {
-            let answer = ask(cx, owner, dialogs::unsaved(&name, path.as_deref())).await;
-            let close = match answer {
-                dialogs::SAVE => save_document(this.clone(), id, false, cx).await == SaveEnd::Done,
-                dialogs::DISCARD => true,
-                _ => false,
-            };
-            let _ = this.update(cx, |this, cx| {
-                if close {
-                    this.document_remove(id, cx);
-                }
-                this.document_end(cx);
-            });
-        })
-        .detach();
-    }
-
-    /// A tab click or keyboard selection.
-    pub(crate) fn document_activate(&mut self, id: DocumentId, cx: &mut Context<Self>) {
-        if self.documents_disabled() {
-            return;
-        }
-        self.documents.registry.activate(id);
-        cx.notify();
+        active
     }
 
     /// The status bar's language (`setLanguage`): the session-only label, never the bytes.
     pub(crate) fn document_set_language(&mut self, label: &str, cx: &mut Context<Self>) {
-        let (Some(id), Some(language)) = (
-            self.documents.registry.active_id(),
-            DocumentLanguage::parse(label),
-        ) else {
+        let (Some(id), Some(language)) =
+            (self.documents.current_id(), DocumentLanguage::parse(label))
+        else {
             return;
         };
         if self.documents_disabled() {
             return;
         }
         self.documents.registry.set_language(id, language);
+        self.document_sync_editing(cx);
         cx.notify();
     }
 
@@ -1062,9 +1782,7 @@ impl Workbench {
     ) -> bool {
         let k = &event.keystroke;
         let ctrl = (k.modifiers.control || k.modifiers.platform) && !k.modifiers.alt;
-        if !(ctrl && !k.modifiers.shift && k.key == "s")
-            || self.documents.registry.active_id().is_none()
-        {
+        if !(ctrl && !k.modifiers.shift && k.key == "s") || self.documents.current_id().is_none() {
             return false;
         }
         self.document_save(false, cx);
@@ -1073,31 +1791,35 @@ impl Workbench {
 
     /// The window is closing (caption, Alt+F4, Ctrl+W): every dirty draft asks Salvar,
     /// Descartar or Cancelar in opening order; a cancel or a failed save keeps the window
-    /// and every draft. Then the project is remembered and the window closes. Returns
-    /// whether it may close now.
+    /// and every draft. Then the resolved drafts' recovery copies are retired, the project is
+    /// remembered and the window closes. Returns whether it may close now.
     pub(crate) fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // A running document operation or the drafts' decisions block the close
-        // (`document-bridge.ts`: busy refuses it).
-        if self.documents.busy || self.documents.closing {
+        // A running document operation, the drafts' decisions or their retirement block the
+        // close (`document-bridge.ts`: busy refuses it).
+        if self.documents.busy
+            || self.documents.closing
+            || self.documents.recovery.close == CloseRetire::Waiting
+        {
             return false;
         }
+        self.explorer_remember_window(window);
         if self.documents.close_resolved || !self.documents.registry.any_dirty() {
+            // The copies go first; their end resumes the close.
+            if !self.recovery_close_ready(cx) {
+                self.document_sync_editing(cx);
+                return false;
+            }
             let may_close = self.explorer_close_requested(window, cx);
             // Waiting or remembering: the drafts stay locked until the window goes.
             self.document_sync_editing(cx);
             return may_close;
         }
-        self.explorer_remember_window(window);
+        // The capture and the drafts the close resolves are taken before any decision.
+        self.recovery_close_began();
         self.documents.closing = true;
         self.document_begin(cx);
         let owner = crate::platform::active_window();
-        let ids: Vec<DocumentId> = self
-            .documents
-            .registry
-            .documents()
-            .iter()
-            .map(|d| d.id)
-            .collect();
+        let ids = self.documents.registry.ids();
         cx.spawn(async move |this, cx| {
             let mut resolved = true;
             for id in ids {
@@ -1114,6 +1836,8 @@ impl Workbench {
                             resolved = false;
                             break;
                         }
+                        // A saved draft's copy goes at once (`afterSave`).
+                        let _ = this.update(cx, |this, cx| this.recovery_close_saved(id, cx));
                     }
                     dialogs::DISCARD => {}
                     _ => {
@@ -1125,15 +1849,18 @@ impl Workbench {
             let _ = this.update(cx, |this, cx| {
                 if resolved {
                     this.documents.close_resolved = true;
-                    // The project's memory goes on; `explorer.closing` keeps every draft
-                    // locked until the window goes.
-                    let may_close = this.explorer_close_resume(cx);
+                    // The copies are retired first; `recovery.close` keeps every draft
+                    // locked until the close goes on, then `explorer.closing` does.
+                    let ready = this.recovery_close_ready(cx);
+                    let may_close = ready && this.explorer_close_resume(cx);
                     this.documents.closing = false;
                     this.document_end(cx);
                     if may_close {
                         this.explorer_close_now(cx);
                     }
                 } else {
+                    // Cancelar or a failed save: a later close takes a new capture.
+                    this.recovery_close_canceled();
                     this.documents.closing = false;
                     this.document_end(cx);
                 }
@@ -1145,24 +1872,27 @@ impl Workbench {
 
     // ---- rendering -------------------------------------------------------------------------
 
-    /// `FileEditor`'s content (toolbar, group tools, tabs, editor or empty state, feedback and
-    /// the pilot note) for a container `width` CSS px wide; `locked` is Edit, where the widget
-    /// is inert. The caller draws the card or the widget frame around it.
+    /// `FileEditor`'s content (toolbar, group tools, the groups, feedback and the pilot note)
+    /// for a container `width` CSS px wide; `locked` is Edit, where the widget is inert. The
+    /// caller draws the card or the widget frame around it. The Code card and the
+    /// `host:file-editor` widget both render through here.
     pub(crate) fn document_card(
         &mut self,
         width: f32,
         locked: bool,
         m: Metrics,
         t: Theme,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.document_follow_focus(window, cx);
         self.document_sync_editing(cx);
+        self.documents.area_width = width;
         let compact = width <= 700.0;
         let disabled = self.documents_disabled() || locked;
         let registry = &self.documents.registry;
         let count = registry.len();
-        let active = registry.active().cloned();
+        let active = self.documents.current().cloned();
         let root = self.explorer.session.root().map(|r| r.id.0);
         let scope = active
             .as_ref()
@@ -1260,12 +1990,12 @@ impl Workbench {
                     "code-editor-new",
                     "Novo documento",
                     "document-plus",
-                    if count >= 8 {
+                    if count >= SESSION_COUNT {
                         "Feche uma aba para criar outro documento."
                     } else {
                         "Novo documento"
                     },
-                    disabled || count >= 8,
+                    disabled || count >= SESSION_COUNT,
                 )
                 .on_click(act(|this, cx| this.document_new(cx))),
             )
@@ -1341,56 +2071,13 @@ impl Workbench {
                         disabled,
                     )
                     .on_click(act(|this, cx| {
-                        if let Some(id) = this.documents.registry.active_id() {
-                            this.document_close(id, cx);
-                        }
+                        let side = this.documents.groups.active;
+                        this.document_close_occurrence(side, None, cx);
                     })),
                 )
             });
-        let group_tool = |id: &'static str, label: &'static str| {
-            button(id)
-                .plain()
-                .label(label)
-                .text(12.0, 400.0)
-                .disabled(true)
-        };
-        // Tab organization, draft recovery and the split arrive with D1b-2.
-        let group_tools = div()
-            .id("code-editor-groups")
-            .role(gpui::Role::Group)
-            .aria_label("Grupos do editor")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(m.px(6.0))
-            .px(m.px(6.0))
-            .py(m.px(2.0))
-            .overflow_hidden()
-            .child(group_tool("code-editor-tabs", "Organizar abas").expanded(false))
-            .child(
-                group_tool("code-editor-recovery", "Recuperação ativa · texto simples")
-                    .expanded(false),
-            )
-            .child(group_tool("code-editor-split", "Dividir editor"));
-        let tabs = (count > 0).then(|| self.document_tabs(disabled, m, t, cx));
-        let body = match self.documents.active_editor().cloned() {
-            Some(editor) => {
-                // The reference declares `.monaco-host:focus-within { outline: 2px accent;
-                // outline-offset: -2px }`, but Monaco's own layers paint over that inset
-                // outline, so Electron never shows it (captures S65–S69); none is drawn here.
-                div()
-                    .id("code-editor-document")
-                    .role(gpui::Role::TabPanel)
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(editor)
-                    .into_any_element()
-            }
-            None => empty_state(m).into_any_element(),
-        };
+        let group_tools = self.document_group_tools(width, disabled, m, cx);
+        let groups_area = self.document_groups(width, disabled, m, t, cx);
         let feedback = self.document_feedback();
         let show_copy = active.as_ref().is_some_and(|d| d.error.is_some());
         let feedback_row = div()
@@ -1416,7 +2103,7 @@ impl Workbench {
                         .text(12.0, 400.0)
                         .disabled(locked)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(d) = this.documents.registry.active() {
+                            if let Some(d) = this.documents.current() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(d.draft.clone()));
                                 this.documents.notice = Some(COPIED.to_owned());
                                 cx.notify();
@@ -1434,8 +2121,7 @@ impl Workbench {
             .text_color(t.text)
             .child(toolbar)
             .child(group_tools)
-            .children(tabs)
-            .child(body)
+            .child(groups_area)
             .child(feedback_row)
             .child(
                 div()
@@ -1462,10 +2148,351 @@ impl Workbench {
             })
     }
 
+    /// The group tools row (`.file-editor-group-tools`, "Grupos do editor"): "Organizar
+    /// abas", the draft recovery control, the split toggle and, with a split, the send
+    /// buttons and (when narrow) "Mostrar outro grupo".
+    fn document_group_tools(
+        &self,
+        width: f32,
+        disabled: bool,
+        m: Metrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let tools = GroupTools::new(
+            self.documents.groups.split,
+            disabled,
+            self.documents.current_id().is_some(),
+            f64::from(width),
+        );
+        let tool = |id: &'static str, b: &groups::ToolButton| {
+            button(id)
+                .plain()
+                .label(b.label)
+                .text(12.0, 400.0)
+                .disabled(!b.enabled)
+                .when_some(b.title, |el, title| el.tooltip(title))
+        };
+        let organize_open = self.menu == Some(Menu::OrganizeTabs);
+        div()
+            .id("code-editor-groups")
+            .role(gpui::Role::Group)
+            .aria_label(groups::GROUP_TOOLS)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(m.px(6.0))
+            .px(m.px(6.0))
+            .py(m.px(2.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(anchor_probe(&self.documents.organize_anchor))
+                    .child(
+                        button("code-editor-tabs")
+                            .plain()
+                            .label(groups::ORGANIZE_TABS)
+                            .text(12.0, 400.0)
+                            .expanded(organize_open)
+                            .disabled(disabled)
+                            .focus(&self.documents.organize_trigger)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.menu == Some(Menu::OrganizeTabs) {
+                                    this.set_menu(None, None, Some(window), cx);
+                                } else {
+                                    let trigger = this.documents.organize_trigger.clone();
+                                    this.set_menu(
+                                        Some(Menu::OrganizeTabs),
+                                        Some(trigger),
+                                        None,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
+            .child(self.recovery_control(cx))
+            .child(
+                tool("code-editor-split", &tools.toggle)
+                    .on_click(cx.listener(|this, _, _, cx| this.document_toggle_split(cx))),
+            )
+            .when_some(tools.open_in_other, |el, b| {
+                el.child(
+                    tool("code-editor-open-other", &b)
+                        .on_click(cx.listener(|this, _, _, cx| this.document_send(false, cx))),
+                )
+            })
+            .when_some(tools.move_to_other, |el, b| {
+                el.child(
+                    tool("code-editor-move-other", &b)
+                        .on_click(cx.listener(|this, _, _, cx| this.document_send(true, cx))),
+                )
+            })
+            .when_some(tools.show_other, |el, b| {
+                el.child(tool("code-editor-show-other", &b).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let side = this.documents.groups.active.opposite();
+                        this.document_focus_group(side, None, cx);
+                    },
+                )))
+            })
+    }
+
+    /// "Organizar abas" (`TabActions`): six items for the focused group's selected tab, with
+    /// their disabled reasons, or the wait title while busy. A choice closes the menu first.
+    pub(crate) fn document_organize_menu(&self, m: Metrics, cx: &mut Context<Self>) -> AnyElement {
+        let items = groups::tab_actions(&self.documents.groups, self.documents_disabled());
+        let id = |action: TabAction| -> SharedString {
+            match action {
+                TabAction::MoveLeft => "organize-move-left",
+                TabAction::MoveRight => "organize-move-right",
+                TabAction::TogglePin => "organize-pin",
+                TabAction::CloseOthers => "organize-close-others",
+                TabAction::CloseGroup => "organize-close-group",
+                TabAction::CloseAll => "organize-close-all",
+            }
+            .into()
+        };
+        let focusable: Vec<SharedString> = items
+            .iter()
+            .filter(|item| item.enabled)
+            .map(|item| id(item.action))
+            .collect();
+        let view = cx.entity().downgrade();
+        let close = move |window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.set_menu(None, None, Some(window), cx));
+        };
+        popover("organize-tabs", &self.documents.organize_anchor)
+            .width(260.0)
+            .padding(9.0, 11.0)
+            .menu(focusable)
+            .on_dismiss(close.clone())
+            .on_escape(close)
+            .child(
+                div()
+                    .id("organize-tabs-menu")
+                    .role(gpui::Role::Menu)
+                    .aria_label(groups::ORGANIZE_TABS)
+                    .flex()
+                    .flex_col()
+                    // `.file-editor-group-tools button { font-size: 12px }` also reaches the
+                    // popover's items (it renders inside the tools row).
+                    .text_size(m.px(12.0))
+                    .children(items.into_iter().map(|item| {
+                        let action = item.action;
+                        let key = id(action);
+                        titled(
+                            div().id(SharedString::from(format!("{key}-title"))).child(
+                                menu_item(key.clone(), item.label)
+                                    .disabled(!item.enabled)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_menu(None, None, Some(window), cx);
+                                        this.document_tab_action(action, cx);
+                                    })),
+                            ),
+                            format!("{key}-title"),
+                            Some(SharedString::from(item.title)),
+                        )
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// `.file-editor-groups`: one group, both with the 8 px divider between them, or (a
+    /// split narrower than 468 px) only the focused one.
+    fn document_groups(
+        &mut self,
+        width: f32,
+        disabled: bool,
+        m: Metrics,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let split = self.documents.groups.split;
+        let narrow = f64::from(width) < groups::NARROW;
+        let active = self.documents.groups.active;
+        let geometry = SplitGeometry::new(f64::from(width), self.documents.groups.ratio);
+        let area = div()
+            .id("code-editor-groups-area")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .overflow_hidden()
+            .child(anchor_probe(&self.documents.area));
+        if !split {
+            return area.child(self.document_group(Side::Left, disabled, m, t, cx).flex_1());
+        }
+        if narrow {
+            return area.child(self.document_group(active, disabled, m, t, cx).flex_1());
+        }
+        let left = self
+            .document_group(Side::Left, disabled, m, t, cx)
+            .flex_none()
+            .w(m.px(geometry.first as f32));
+        let right = self
+            .document_group(Side::Right, disabled, m, t, cx)
+            .flex_1();
+        let accent = t.accent;
+        let divider = div()
+            .id("code-editor-divider")
+            .role(gpui::Role::Splitter)
+            .aria_label(groups::DIVIDER)
+            .aria_orientation(gpui::Orientation::Vertical)
+            .aria_min_numeric_value(geometry.value_min)
+            .aria_max_numeric_value(geometry.value_max)
+            .aria_numeric_value(geometry.value_now)
+            .track_focus(&self.documents.divider_focus.clone().tab_stop(true))
+            .flex_none()
+            .w(m.px(groups::DIVIDER_WIDTH as f32))
+            .h_full()
+            .bg(if self.documents.divider_drag {
+                accent
+            } else {
+                t.border
+            })
+            .hover(move |s| s.bg(accent))
+            .focus_visible(move |s| s.bg(accent))
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.documents.divider_drag = true;
+                    window.focus(&this.documents.divider_focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if this.document_divider_key(e.keystroke.key.as_str(), cx) {
+                    cx.stop_propagation();
+                }
+            }));
+        area.child(left).child(divider).child(right)
+    }
+
+    /// One group (`GroupPane`): its tab strip and its editor, or the empty states.
+    fn document_group(
+        &mut self,
+        side: Side,
+        disabled: bool,
+        m: Metrics,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let split = self.documents.groups.split;
+        let group = self.documents.groups.group(side).clone();
+        let tabs = (!group.tabs.is_empty()).then(|| self.document_tabs(side, disabled, m, t, cx));
+        let body = match group
+            .selected
+            .and_then(|id| self.documents.view(id, side).cloned())
+        {
+            // The reference declares `.monaco-host:focus-within { outline: 2px accent;
+            // outline-offset: -2px }`, but Monaco's own layers paint over that inset
+            // outline, so Electron never shows it (captures S65–S69); none is drawn here.
+            Some(editor) => div()
+                .id(match side {
+                    Side::Left => "file-editor-document-panel",
+                    Side::Right => "file-editor-second-panel",
+                })
+                .role(gpui::Role::TabPanel)
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                // A press inside the other group's editor focuses that group first.
+                .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                    if this.documents.groups.active != side {
+                        this.document_focus_group(side, None, cx);
+                    }
+                }))
+                .child(editor)
+                .into_any_element(),
+            None if split => self.document_empty_group(side, disabled, m, cx),
+            None => empty_state(m).into_any_element(),
+        };
+        div()
+            .id(match side {
+                Side::Left => "code-editor-group-left",
+                Side::Right => "code-editor-group-right",
+            })
+            .role(gpui::Role::Region)
+            .aria_label(side.label())
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .children(tabs)
+            .child(body)
+    }
+
+    /// An empty group of a split: "Este grupo está vazio." and its two actions.
+    fn document_empty_group(
+        &self,
+        side: Side,
+        disabled: bool,
+        m: Metrics,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (open, create) = groups::empty_group_buttons(disabled, self.documents.registry.len());
+        let suffix = match side {
+            Side::Left => "left",
+            Side::Right => "right",
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .max_w(m.px(520.0))
+                    .p(m.px(24.0))
+                    .child(div().my(m.px(10.0)).child(groups::EMPTY_GROUP))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                button(SharedString::from(format!(
+                                    "code-editor-open-here-{suffix}"
+                                )))
+                                .plain()
+                                .label(groups::OPEN_HERE)
+                                .disabled(!open)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.document_into_group(side, false, cx),
+                                )),
+                            )
+                            .child(
+                                button(SharedString::from(format!(
+                                    "code-editor-create-here-{suffix}"
+                                )))
+                                .plain()
+                                .label(groups::CREATE_HERE)
+                                .disabled(!create)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.document_into_group(side, true, cx),
+                                )),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// The feedback line: an operation, a notice, the error, else the document's state.
     fn document_feedback(&self) -> String {
-        let registry = &self.documents.registry;
-        let active = registry.active();
+        let active = self.documents.current();
         status::feedback_label(
             self.documents.busy,
             self.documents.notice.as_deref(),
@@ -1479,138 +2506,173 @@ impl Workbench {
         )
     }
 
-    /// The tab strip (`role="tablist"` "Arquivos abertos"): name, dirty mark, close button;
-    /// the active tab is underlined with the accent. Arrow keys, Home and End select; Delete
-    /// closes; a middle click closes.
+    /// A group's tab strip (`role="tablist"`, "Arquivos abertos", or "Arquivos do grupo
+    /// 1/2" with a split): name, pin mark, dirty mark, close button; the selected tab is
+    /// underlined with the accent. Arrow keys, Home and End select; Delete closes;
+    /// Alt+Shift+←/→ and dragging reorder; a middle click closes.
     fn document_tabs(
-        &self,
+        &mut self,
+        side: Side,
         disabled: bool,
         m: Metrics,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let registry = &self.documents.registry;
-        let active = registry.active_id();
-        let ids: Vec<DocumentId> = registry.documents().iter().map(|d| d.id).collect();
-        let tabs = registry.documents().iter().enumerate().map(|(index, d)| {
-            let id = d.id;
-            let selected = active == Some(id);
-            let focus = self.documents.tab_focus.get(&id).cloned();
-            let ids = ids.clone();
+        let group = self.documents.groups.group(side).clone();
+        let split = self.documents.groups.split;
+        let prefix = match side {
+            Side::Left => "",
+            Side::Right => "right-",
+        };
+        let mut tabs = Vec::with_capacity(group.tabs.len());
+        for (index, id) in group.tabs.iter().copied().enumerate() {
+            let Some(d) = self.documents.registry.get(id) else {
+                continue;
+            };
+            let selected = group.selected == Some(id);
+            let pinned = self.documents.groups.is_pinned(&id);
+            let focus = self
+                .documents
+                .tab_focus
+                .entry((side, id))
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
             let name = SharedString::from(d.name.clone());
-            let tab = div()
-                .id(SharedString::from(format!("document-tab-{}", id.0)))
-                .role(gpui::Role::Tab)
-                .aria_label(name.clone())
-                .aria_selected(selected)
-                .when_some(focus.filter(|_| !disabled), |el, focus| {
-                    el.track_focus(&focus.tab_stop(selected))
-                })
-                .flex()
-                .items_center()
-                .gap(m.px(6.0))
-                .min_w_0()
-                .max_w(m.px(190.0))
-                .py(m.px(5.0))
-                .px(m.px(8.0))
-                .text_size(m.px(12.0))
-                .line_height(m.px(16.0))
-                .when(disabled, |el| el.text_color(t.text_muted))
-                .when(!disabled, |el| {
-                    el.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| this.document_activate(id, cx)))
-                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
-                            let len = ids.len();
-                            let next = match e.keystroke.key.as_str() {
-                                "left" => Some((index + len - 1) % len),
-                                "right" => Some((index + 1) % len),
-                                "home" => Some(0),
-                                "end" => Some(len - 1),
-                                "delete" => {
+            let tab_id = format!("document-tab-{prefix}{}", id.0);
+            let tab =
+                div()
+                    .id(SharedString::from(tab_id.clone()))
+                    .role(gpui::Role::Tab)
+                    .aria_label(name.clone())
+                    .aria_selected(selected)
+                    .aria_keyshortcuts(groups::REORDER_SHORTCUTS)
+                    .when(pinned, |el| el.aria_description(groups::PINNED_TAB))
+                    .when(!disabled, |el| el.track_focus(&focus.tab_stop(selected)))
+                    .flex()
+                    .items_center()
+                    .gap(m.px(6.0))
+                    .min_w_0()
+                    .max_w(m.px(190.0))
+                    .py(m.px(5.0))
+                    .px(m.px(8.0))
+                    .text_size(m.px(12.0))
+                    .line_height(m.px(16.0))
+                    .when(disabled, |el| el.text_color(t.text_muted))
+                    .when(!disabled, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.document_tab_click(side, id, cx)
+                            }))
+                            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                                if this.document_tab_key(side, index, e, window, cx) {
                                     cx.stop_propagation();
-                                    this.document_close(id, cx);
-                                    return;
                                 }
-                                _ => None,
-                            };
-                            if let Some(next) = next {
-                                cx.stop_propagation();
-                                let target = ids[next];
-                                this.document_activate(target, cx);
-                                if let Some(handle) = this.documents.tab_focus.get(&target) {
-                                    window.focus(handle, cx);
-                                }
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(move |this, _, _, cx| this.document_close(id, cx)),
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.document_close_occurrence(side, Some(id), cx)
+                                }),
+                            )
+                            .on_drag(
+                                TabDrag {
+                                    id,
+                                    name: name.clone(),
+                                },
+                                |drag: &TabDrag, _, _, cx| {
+                                    cx.new(|_| TabDragView {
+                                        name: drag.name.clone(),
+                                    })
+                                },
+                            )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(name.clone()),
+                    )
+                    .when(pinned, |el| {
+                        el.child(div().flex_none().child(groups::PIN_GLYPH))
+                    })
+                    .when(d.dirty(), |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("{tab_id}-dirty")))
+                                .aria_label(UNSAVED_MARK)
+                                .flex_none()
+                                .text_size(m.px(9.0))
+                                .child("●"),
                         )
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(name.clone()),
+                    });
+            let tab = titled(tab, tab_id.clone(), Some(d.title().into()));
+            let close =
+                geppui::icon_button(
+                    SharedString::from(format!("document-tab-close-{prefix}{}", id.0)),
+                    "x-mark",
                 )
-                .when(d.dirty(), |el| {
-                    el.child(div().flex_none().text_size(m.px(9.0)).child("●"))
-                });
-            let tab = titled(
-                tab,
-                format!("document-tab-{}", id.0),
-                Some(d.title().into()),
+                .label(groups::close_tab_label(&d.name))
+                .size(22.0, 14.0)
+                .color(t.text)
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.document_close_occurrence(side, Some(id), cx)
+                }));
+            tabs.push(
+                div()
+                    .id(SharedString::from(format!("{tab_id}-box")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .max_w(m.px(220.0))
+                    // `border-right: 1px` and `border-bottom: 2px` (transparent, the accent when
+                    // selected) are drawn as children: GPUI paints an element's own border
+                    // over its children and has one border colour.
+                    .relative()
+                    .pr(m.border(1.0))
+                    .pb(m.px(2.0))
+                    .when(selected, |el| el.bg(t.border))
+                    .when(!disabled, |el| {
+                        // A tab of the other group is not in this one: nothing moves.
+                        el.on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                            this.document_reorder(side, drag.id, index, cx);
+                        }))
+                    })
+                    .child(tab)
+                    .child(close)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(m.border(1.0))
+                            .bg(t.border),
+                    )
+                    // The underline covers the right border's corner.
+                    .when(selected, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(m.px(2.0))
+                                .bg(t.accent),
+                        )
+                    })
+                    .into_any_element(),
             );
-            let close = geppui::icon_button(
-                SharedString::from(format!("document-tab-close-{}", id.0)),
-                "x-mark",
-            )
-            .label(format!("Fechar aba {}", d.name))
-            .size(22.0, 14.0)
-            .color(t.text)
-            .disabled(disabled)
-            .on_click(cx.listener(move |this, _, _, cx| this.document_close(id, cx)));
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .max_w(m.px(220.0))
-                .border_r(m.border(1.0))
-                .border_b(m.px(2.0))
-                .border_color(t.border)
-                .when(selected, |el| el.bg(t.border))
-                .child(tab)
-                .child(close)
-                // The underline (`border-bottom-color: accent`) over the right border's corner.
-                .when(selected, |el| {
-                    el.relative().child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom(m.px(-2.0))
-                            .h(m.px(2.0))
-                            .bg(t.accent),
-                    )
-                })
-                .when(!selected, |el| {
-                    el.relative().child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom(m.px(-2.0))
-                            .h(m.px(2.0))
-                            .bg(t.surface),
-                    )
-                })
-        });
+        }
         div()
-            .id("code-editor-tabs-strip")
+            .id(match side {
+                Side::Left => "code-editor-tabs-strip",
+                Side::Right => "code-editor-tabs-strip-right",
+            })
             .role(gpui::Role::TabList)
-            .aria_label("Arquivos abertos")
+            .aria_label(side.tablist_label(split))
             .flex()
             .flex_none()
             .min_h(m.px(30.0))
@@ -1622,6 +2684,56 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// A tab's keys (`tabKey`): ←/→/Home/End select, Delete closes, Alt+Shift+←/→ reorders;
+    /// then the group's selected tab takes the focus. Returns whether it was handled.
+    fn document_tab_key(
+        &mut self,
+        side: Side,
+        index: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        if self.documents_disabled() || !matches!(key, "left" | "right" | "home" | "end" | "delete")
+        {
+            return false;
+        }
+        let tabs = self.documents.groups.group(side).tabs.clone();
+        let Some(&id) = tabs.get(index) else {
+            return true;
+        };
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.alt && modifiers.shift && matches!(key, "left" | "right") {
+            if let Some(to) = if key == "left" {
+                index.checked_sub(1)
+            } else {
+                Some(index + 1)
+            } {
+                self.document_reorder(side, id, to, cx);
+            }
+            return true;
+        }
+        if key == "delete" {
+            self.document_close_occurrence(side, Some(id), cx);
+        } else {
+            let len = tabs.len();
+            let next = match key {
+                "home" => 0,
+                "end" => len - 1,
+                "left" => (index + len - 1) % len,
+                _ => (index + 1) % len,
+            };
+            self.document_focus_group(side, Some(Some(tabs[next])), cx);
+        }
+        if let Some(selected) = self.documents.groups.group(side).selected
+            && let Some(handle) = self.documents.tab_focus.get(&(side, selected))
+        {
+            window.focus(handle, cx);
+        }
+        true
+    }
+
     /// The status bar's document items when one is active (`StatusBar.tsx` `status-right`):
     /// "Ln, Col", the encoding, the actual line endings and the language select.
     pub(crate) fn document_status_items(
@@ -1631,7 +2743,7 @@ impl Workbench {
         locked: bool,
         cx: &mut Context<Self>,
     ) -> Option<Vec<AnyElement>> {
-        let document = self.documents.registry.active()?;
+        let document = self.documents.current()?;
         let position = self
             .documents
             .active_editor()
@@ -1692,7 +2804,7 @@ impl Workbench {
     /// The status bar's document state (`status-document`): its label, its key and its
     /// tooltip (the error, else `nome · estado`).
     pub(crate) fn document_status(&self) -> (DocumentState, String) {
-        let active = self.documents.registry.active();
+        let active = self.documents.current();
         let state = DocumentState::of(
             self.documents.busy,
             active.and_then(|d| d.code.filter(|_| d.error.is_some())),
@@ -1709,16 +2821,20 @@ impl Workbench {
         (state, title)
     }
 
-    /// The trace's view of the documents (names only, never paths).
+    /// The trace's view of the documents (names only, never paths): the tabs in opening
+    /// order, the session's document, the groups, the find widget of the active view, the
+    /// feedback and the status bar.
     pub(crate) fn trace_documents(&self, cx: &gpui::App) -> serde_json::Value {
-        let registry = &self.documents.registry;
+        let documents = &self.documents;
+        let registry = &documents.registry;
         let root = self.explorer.session.root().map(|r| r.id.0);
-        let active = registry.active();
+        let active = documents.current();
         let (state, _) = self.document_status();
-        let cursor = self
-            .documents
-            .active_editor()
-            .map(|e| e.read(cx).cursor_position());
+        let editor = documents.active_editor().map(|e| e.read(cx));
+        let cursor = editor.as_ref().map(|e| e.cursor_position());
+        let g = &documents.groups;
+        let name =
+            |id: &Option<DocumentId>| id.and_then(|id| registry.get(id)).map(|d| d.name.clone());
         serde_json::json!({
             "tabs": registry.documents().iter().map(|d| serde_json::json!([
                 d.name,
@@ -1726,8 +2842,17 @@ impl Workbench {
                 registry.scope(d.id, root).map(|s| s.key()),
             ])).collect::<Vec<_>>(),
             "active": active.map(|d| d.name.as_str()),
-            "busy": self.documents.busy,
+            "busy": documents.busy,
             "feedback": self.document_feedback(),
+            "groups": {
+                "split": g.split,
+                "active": g.active.index(),
+                "sides": [documents.names(&g.sides[0].tabs), documents.names(&g.sides[1].tabs)],
+                "selected": [name(&g.sides[0].selected), name(&g.sides[1].selected)],
+                "pinned": documents.names(g.pinned()),
+                "ratio": g.ratio,
+            },
+            "find": editor.as_ref().map(|e| if e.is_find_open() { "open" } else { "closed" }),
             "status": {
                 "state": state.label(),
                 "cursor": cursor.map(|p| status::cursor_label(status::CursorPosition { line: p.line, column: p.column })),
@@ -1761,17 +2886,16 @@ fn empty_state(m: Metrics) -> Div {
                         .text_size(m.px(20.0))
                         .line_height(m.px((20.0f32 * 1.33).round()))
                         .mb(m.px(12.0))
-                        .child("Seu primeiro documento"),
+                        .child(groups::FIRST_DOCUMENT),
                 )
-                .child(div().mb(m.px(10.0)).child(
-                    "Abra um arquivo de texto ou código UTF-8 de até 1 MiB. O mesmo documento fica disponível no widget Editor de arquivo.",
-                )),
+                .child(div().mb(m.px(10.0)).child(groups::FIRST_DOCUMENT_HINT)),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use geppui::editor::TextEdit;
 
     #[test]
     fn picked_paths_are_plain_drive_paths() {
@@ -1780,5 +2904,104 @@ mod tests {
             Some(r"C:\a\b.txt".to_owned())
         );
         assert_eq!(picked_path(std::path::Path::new(r"\\server\share\a")), None);
+    }
+
+    fn edit(start: usize, end: usize, text: &str, removed_utf16: usize) -> TextEdit {
+        TextEdit {
+            range: start..end,
+            text: text.to_owned(),
+            removed_utf16,
+        }
+    }
+
+    fn change(kind: ChangeKind, version: u64, edits: Vec<TextEdit>) -> EditorChange {
+        EditorChange {
+            kind,
+            edits,
+            version,
+            alternative_version: version,
+        }
+    }
+
+    /// The draft equals the editor's model mapped to the document's endings.
+    fn assert_follows(candidate: &Candidate, model: &str) {
+        assert_eq!(editor_text(&candidate.text), model);
+    }
+
+    #[test]
+    fn multi_cursor_typing_keeps_every_ending() {
+        let disk = "a\r\nb\r\nc";
+        let mut ledger = EndingsLedger::new(1, disk);
+        // Three carets at the line ends type "x": one change, edits in descending order.
+        let typed = change(
+            ChangeKind::Edit,
+            2,
+            vec![edit(5, 5, "x", 0), edit(3, 3, "x", 0), edit(1, 1, "x", 0)],
+        );
+        let model = "ax\nbx\ncx";
+        let next = draft_candidate(&ledger, disk, disk, &typed, model).unwrap();
+        assert_eq!(next.text, "ax\r\nbx\r\ncx");
+        assert!(!next.known);
+        assert_follows(&next, model);
+        ledger.record(2, &next.text);
+        // Their undo is one change with as many edits, back to a known version.
+        let undo = change(
+            ChangeKind::Undo,
+            1,
+            vec![edit(7, 8, "", 1), edit(4, 5, "", 1), edit(1, 2, "", 1)],
+        );
+        let back = draft_candidate(&ledger, &next.text, disk, &undo, "a\nb\nc").unwrap();
+        assert_eq!(back.text, disk);
+        assert!(back.known);
+        // Redo returns to the typed version's exact endings.
+        let redo = change(
+            ChangeKind::Redo,
+            2,
+            vec![edit(5, 5, "x", 0), edit(3, 3, "x", 0), edit(1, 1, "x", 0)],
+        );
+        let again = draft_candidate(&ledger, &back.text, disk, &redo, model).unwrap();
+        assert_eq!(again.text, "ax\r\nbx\r\ncx");
+        assert!(again.known);
+    }
+
+    #[test]
+    fn replace_all_inserts_breaks_with_the_drafts_first_ending() {
+        let disk = "ab\r\ncd\nab";
+        let ledger = EndingsLedger::new(1, disk);
+        // "ab" → "x\ny" everywhere: model offsets 6..8 and 0..2, descending.
+        let replaced = change(
+            ChangeKind::Edit,
+            2,
+            vec![edit(6, 8, "x\ny", 2), edit(0, 2, "x\ny", 2)],
+        );
+        let model = "x\ny\ncd\nx\ny";
+        let next = draft_candidate(&ledger, disk, disk, &replaced, model).unwrap();
+        assert_eq!(next.text, "x\r\ny\r\ncd\nx\r\ny");
+        assert_follows(&next, model);
+    }
+
+    #[test]
+    fn simultaneous_edits_read_the_text_before_the_change() {
+        // The higher edit removes the draft's only CRLF; the lower one inserts a break. As in
+        // `applyDocumentChanges`, the inserted break takes the first ending of the text
+        // before the change (CRLF), not of the text the first edit left.
+        let disk = "ab\r\ncd\nef";
+        let ledger = EndingsLedger::new(1, disk);
+        let both = change(
+            ChangeKind::Edit,
+            2,
+            vec![edit(2, 3, "", 1), edit(0, 0, "\n", 0)],
+        );
+        let model = "\nabcd\nef";
+        let next = draft_candidate(&ledger, disk, disk, &both, model).unwrap();
+        assert_eq!(next.text, "\r\nabcd\nef");
+        assert_follows(&next, model);
+        // Overlapping edits are refused (the model would not be the draft's).
+        let overlapping = change(
+            ChangeKind::Edit,
+            3,
+            vec![edit(1, 3, "", 2), edit(0, 2, "", 2)],
+        );
+        assert!(draft_candidate(&ledger, disk, disk, &overlapping, "x").is_err());
     }
 }

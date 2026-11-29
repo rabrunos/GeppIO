@@ -9,6 +9,7 @@
 //! the validator still accepts the reference's full schema (remembered files and their tab
 //! arrangement), so a valid record is never reported as damaged.
 
+use crate::document::groups::valid_tab_arrangement;
 use crate::explorer::names::{is_git, safe_name, utf16_len};
 use crate::explorer::paths;
 use crate::json::{self, Json, JsonObject};
@@ -400,73 +401,22 @@ fn remembered(value: &Json) -> Option<RememberedFile> {
     })
 }
 
-/// `validTabArrangement(value, [0, count))`.
+/// `validTabArrangement(value, [0, count))` ([`crate::document::groups::valid_tab_arrangement`]
+/// over file indices).
 fn arrangement(value: &Json, count: usize) -> Option<Arrangement> {
-    let object = value.as_object()?;
-    if !exact_keys(object, &["split", "active", "sides", "selected", "pinned"]) {
-        return None;
-    }
-    let split = object.get("split")?.as_bool()?;
-    let active = object.get("active")?.as_f64()?;
-    let active = if active == 0.0 {
-        0
-    } else if active == 1.0 {
-        1
-    } else {
-        return None;
+    let available: Vec<usize> = (0..count).collect();
+    let index = |item: &Json| {
+        item.as_f64()
+            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < count as f64)
+            .map(|n| n as usize)
     };
-    let sides = object.get("sides")?.as_array()?;
-    let selected = object.get("selected")?.as_array()?;
-    if sides.len() != 2 || selected.len() != 2 {
-        return None;
-    }
-    // `distinct`: at most FILES available indices, each once.
-    let distinct = |value: &Json| -> Option<Vec<usize>> {
-        let items = value.as_array()?;
-        if items.len() > FILES {
-            return None;
-        }
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let n = item.as_f64()?;
-            if n.fract() != 0.0 || n < 0.0 || n >= count as f64 {
-                return None;
-            }
-            let index = n as usize;
-            if out.contains(&index) {
-                return None;
-            }
-            out.push(index);
-        }
-        Some(out)
-    };
-    let (left, right) = (distinct(&sides[0])?, distinct(&sides[1])?);
-    let pinned = distinct(object.get("pinned")?)?;
-    if !(split || active == 0 && right.is_empty()) {
-        return None;
-    }
-    if !(0..count).all(|id| left.contains(&id) || right.contains(&id)) {
-        return None;
-    }
-    let mut chosen = [None, None];
-    for (index, side) in [&left, &right].into_iter().enumerate() {
-        chosen[index] = if side.is_empty() {
-            match selected[index] {
-                Json::Null => None,
-                _ => return None,
-            }
-        } else {
-            let n = selected[index].as_f64()?;
-            let found = side.iter().copied().find(|&i| i as f64 == n)?;
-            Some(found)
-        };
-    }
+    let value = valid_tab_arrangement(value, &available, index)?;
     Some(Arrangement {
-        split,
-        active,
-        sides: [left, right],
-        selected: chosen,
-        pinned,
+        split: value.split,
+        active: value.active.index() as u8,
+        sides: value.sides,
+        selected: value.selected,
+        pinned: value.pinned,
     })
 }
 

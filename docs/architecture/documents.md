@@ -262,11 +262,52 @@ These platform references do not replace application tests or owner acceptance.
 ## Native host (GPUI)
 
 The native host keeps one document session per window (`native/crates/geppio/src/document_view.rs`):
-up to eight documents shared by GeppIO Code's editor card and the `host:file-editor` widget, each
-with its own `geppui::editor::CodeEditor`. `geppio-core::document` holds the pure parts (codec,
-EOL ledger, drafts, history budget, registry, dialog texts, status labels); the differential
-fixture `documents.json` replays them against the TypeScript runtime. Paths stay in the host's
-evidence map; the registry, the UI and the test trace see names and `parent/name` labels.
+up to eight documents shared by GeppIO Code's editor card and the `host:file-editor` widget, which
+render through the same function. Each group that shows a document has its own
+`geppui::editor::CodeEditor` view; the views of one document share its LF model, undo history,
+editing mode and highlighting, and keep their own selections, scroll and find widget.
+`geppio-core::document` holds the pure parts (codec, EOL ledger, drafts, history budget, registry,
+groups, recovery, dialog texts, status labels); the differential fixtures `documents.json`,
+`groups.json` and `recovery.json` replay them against the TypeScript runtime. Paths stay in the
+host's evidence map; the registry, the UI and the test trace see names and `parent/name` labels.
+
+A model change may carry several edits (multiple cursors, Replace All, their undo and redo). They
+never overlap, come in descending order and are read in the text before the change; the host
+applies them together to the exact draft, as `applyDocumentChanges` does, so inserted breaks take
+the draft's first ending and an undo or redo to a known version takes that version's endings.
+
+**Groups.** `geppio-core::document::groups` ports `editor-groups.ts` and the session's group
+decisions. "Dividir editor" shows the session's document in a second group; "Abrir no outro grupo"
+and "Mover para o outro grupo" send it; "Unir grupos" merges. A focused group (a tab, a press or
+the focus inside its editor) makes its tab the session's document: the toolbar acts on it and the
+status bar shows it; an empty group leaves none. Closing one of two occurrences only removes that
+view; closing the last one releases the document with the unsaved-changes dialog. "Organizar abas"
+moves the tab, pins it (a pin belongs to the document) and closes others, the group or all
+unpinned tabs; each dirty document asks in turn and Cancelar stops the batch, keeping the closures
+already confirmed. Tabs also reorder by dragging within their group and with Alt+Shift+←/→. The
+8 px divider ("Largura do grupo esquerdo") follows the pointer anywhere in the window and takes
+←/→ (16 px), Home and End; each group keeps 230 px and the ratio stays within 0.15–0.85. A split
+narrower than 468 px shows only the focused group and offers "Mostrar outro grupo". The arrangement
+and the ratio live in memory only: the native host does not remember documents yet, so nothing of
+`workspace-session.v1.json` `editor.arrangement` is written. Both views stay editable; focusing
+one makes its group the active one first.
+
+**Draft recovery.** `geppio-core::document::recovery` holds the file codec, the slot policy, the
+coordinator, the editor side's debounce (500 ms after the last change, at most 2 s) and phase, and
+the control's texts; `native/crates/geppio/src/recovery_view.rs` drives them through one serial
+queue (a write holds it until it is confirmed) and `draft_fs.rs` does the I/O off the UI thread.
+The file `draft-recovery.v1`, with its `.previous` backup and `.tmp` staging slots, lives in the
+native profile folder next to `workspace-session.v1.json`, under the same identity-checked folder
+lineage. A write creates the staging file exclusively, flushes and reads it back, backs the primary
+file up, checks the caller's authority on the UI thread, renames the staging file over the
+primary one and reads the result back. Snapshots are taken from the registry's drafts; a save,
+reload, release or the window close retires the copies it resolved (the close waits up to three
+seconds for that write and warns with "Sessão local" when the profile could not be confirmed).
+The control shows the core label and `recovery.phase` in the test trace; its popover restores a
+copy as an untitled document ("Feche uma aba para recuperar." at eight documents), and disabling
+or clearing asks through a task dialog with the reference's texts. While copies wait and the
+Workbench shows, the context bar offers "Ver rascunhos no Code ({n})". No path reaches the UI or
+the trace.
 
 Disk work runs off the UI thread, one operation at a time, in `document_fs.rs`:
 
@@ -299,7 +340,7 @@ same bytes, the document takes the new name, label, location and evidence and ke
 otherwise it stays on the old evidence with "Renomeação não confirmada…" and saving refuses.
 
 Not ported yet: the unconfirmed-save and uncertain-destination states and their reconcile dialog,
-two editor groups, draft recovery copies, find/replace and syntax highlighting.
+per-pane read-only views, and remembering the documents and their arrangement across launches.
 
 ## Deferred
 

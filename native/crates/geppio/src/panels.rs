@@ -38,6 +38,10 @@ pub enum Menu {
     Plugins,
     /// "Projeto local e recuperação" (the project and loose-file popover).
     Workspace,
+    /// The editor's "Organizar abas" menu.
+    OrganizeTabs,
+    /// The editor's "Cópias de rascunhos" popover.
+    DraftRecovery,
 }
 
 /// Header panel state that is not the open panel itself.
@@ -360,6 +364,8 @@ impl Workbench {
             Menu::Info => self.info_dialog(m, t, tr, cx),
             Menu::Plugins => self.plugins_popover(m, t, tr, window, cx),
             Menu::Workspace => self.workspace_popover(m, window, cx),
+            Menu::OrganizeTabs => self.document_organize_menu(m, cx),
+            Menu::DraftRecovery => self.recovery_popover(m, window, cx),
         }]
     }
 

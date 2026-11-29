@@ -25,7 +25,7 @@ const directions: Record<string, string[]> = {
  * Both may use the GeppUI Board, the pure layout calculation, which depends on nothing (#76). */
 const nativeDirections: Record<string, string[]> = {
   'geppui-board': [],
-  geppui: ['gpui', 'geppui-board'],
+  geppui: ['gpui', 'geppui-board', 'regex'],
   'geppio-core': ['serde', 'serde_json', 'geppui-board'],
   geppio: ['geppui', 'geppio-core', 'gpui', 'gpui_platform', 'serde', 'serde_json'],
   'geppui-consumer': ['geppui', 'gpui', 'gpui_platform']

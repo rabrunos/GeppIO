@@ -1,7 +1,8 @@
-//! Undo and redo. Each step is one replacement of the text with the selection before and
-//! after it and the alternative version ids around it. Consecutive edits of one typing run
-//! join one step (Monaco's undo stops): typing, a space after a word, deleting left or right;
-//! anything else, a caret move, an undo or a redo closes the run.
+//! Undo and redo. Each step is a set of replacements of the text (one per cursor for typing
+//! with several cursors, one for most commands) with the selections before and after it and
+//! the alternative version ids around it. Consecutive edits of one typing run join one step
+//! (Monaco's undo stops): typing, a space after a word, deleting left or right; anything else,
+//! a caret move, an undo or a redo closes the run.
 use std::{collections::VecDeque, ops::Range};
 
 use super::state::Selection;
@@ -48,7 +49,7 @@ pub fn stop_between(previous: EditKind, next: EditKind) -> bool {
     previous.normalized() != next.normalized()
 }
 
-/// One replacement: `range` of the text before it held `old` and now holds `new`.
+/// One replacement: `range` of the text before the step held `old` and now holds `new`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     pub range: Range<usize>,
@@ -57,12 +58,14 @@ pub struct Edit {
 }
 
 impl Edit {
-    /// Where the new text lies after the edit.
+    /// Where the new text lies after the edit, when it is the only edit of its step (or the
+    /// first one).
     pub fn new_range(&self) -> Range<usize> {
         self.range.start..self.range.start + self.new.len()
     }
 
-    /// `next`, applied right after `self`, folded into one edit when the two touch.
+    /// `next`, applied right after `self`, folded into one edit when the two touch. Both
+    /// ranges are read in the text after `self` (where `self.range.start` still holds).
     fn merge(&mut self, next: &Edit) -> bool {
         let new_end = self.range.start + self.new.len();
         if next.range.start >= self.range.start && next.range.end <= new_end {
@@ -86,13 +89,68 @@ impl Edit {
     }
 }
 
+/// Where each edit's new text lies after a step whose `edits` are ascending and disjoint in
+/// the text before it.
+pub fn new_ranges(edits: &[Edit]) -> Vec<Range<usize>> {
+    let mut shift = 0isize;
+    edits
+        .iter()
+        .map(|e| {
+            let start = (e.range.start as isize + shift) as usize;
+            shift += e.new.len() as isize - e.old.len() as isize;
+            start..start + e.new.len()
+        })
+        .collect()
+}
+
+/// `next` (ascending, disjoint, read in the text after `top`) folded into `top` edit by edit:
+/// both have as many edits and each next edit touches its own top edit only (a typing run
+/// with several cursors). All or nothing.
+fn merge_sets(top: &mut Vec<Edit>, next: &[Edit]) -> bool {
+    if top.len() != next.len() || top.is_empty() {
+        return false;
+    }
+    let posts = new_ranges(top);
+    let mut merged = Vec::with_capacity(top.len());
+    for (i, (t, n)) in top.iter().zip(next).enumerate() {
+        let lo = if i == 0 { 0 } else { posts[i - 1].end };
+        let hi = posts.get(i + 1).map_or(usize::MAX, |p| p.start);
+        if n.range.start < lo || n.range.end > hi {
+            return false;
+        }
+        let post = posts[i].start;
+        let mut local = Edit {
+            range: post..post + t.old.len(),
+            old: t.old.clone(),
+            new: t.new.clone(),
+        };
+        if !local.merge(n) {
+            return false;
+        }
+        // Back to the text before `top`: the text before this edit moved by `post - start`.
+        let start = local.range.start + t.range.start - post;
+        merged.push(Edit {
+            range: start..start + local.old.len(),
+            old: local.old,
+            new: local.new,
+        });
+    }
+    if merged.windows(2).any(|w| w[0].range.end > w[1].range.start) {
+        return false;
+    }
+    *top = merged;
+    true
+}
+
 /// An undoable step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
-    pub edit: Edit,
+    /// Ascending, disjoint replacements in the text before the step.
+    pub edits: Vec<Edit>,
     pub kind: EditKind,
-    pub before: Selection,
-    pub after: Selection,
+    /// The selections before and after the step (the first is the primary one).
+    pub before: Vec<Selection>,
+    pub after: Vec<Selection>,
     /// Alternative version ids before and after the step.
     pub version_before: u64,
     pub version_after: u64,
@@ -100,7 +158,7 @@ pub struct Step {
 
 impl Step {
     fn bytes(&self) -> usize {
-        self.edit.old.len() + self.edit.new.len()
+        self.edits.iter().map(|e| e.old.len() + e.new.len()).sum()
     }
 }
 
@@ -179,7 +237,7 @@ impl History {
         self.redo.clear();
     }
 
-    /// Records an applied edit; it joins the open step when its run allows.
+    /// Records an applied step; it joins the open step when its run allows.
     pub fn record(&mut self, step: Step) {
         self.redo.clear();
         if self.open
@@ -187,7 +245,7 @@ impl History {
             && !stop_between(top.kind, step.kind)
         {
             let before = top.bytes();
-            if top.edit.merge(&step.edit) {
+            if merge_sets(&mut top.edits, &step.edits) {
                 top.kind = step.kind;
                 top.after = step.after;
                 top.version_after = step.version_after;
@@ -213,7 +271,7 @@ impl History {
         }
     }
 
-    /// The step to revert; the caller applies `edit.old` over `edit.new_range()`.
+    /// The step to revert; the caller applies each `edit.old` over its new range.
     pub fn undo(&mut self) -> Option<Step> {
         self.open = false;
         let step = self.undo.pop_back()?;
@@ -222,7 +280,7 @@ impl History {
         Some(step)
     }
 
-    /// The step to reapply; the caller applies `edit.new` over `edit.range`.
+    /// The step to reapply; the caller applies each `edit.new` over its range.
     pub fn redo(&mut self) -> Option<Step> {
         self.open = false;
         let step = self.redo.pop()?;
@@ -237,19 +295,27 @@ impl History {
 mod tests {
     use super::*;
 
-    fn step(range: Range<usize>, old: &str, new: &str, kind: EditKind) -> Step {
+    fn edit(range: Range<usize>, old: &str, new: &str) -> Edit {
+        Edit {
+            range,
+            old: old.into(),
+            new: new.into(),
+        }
+    }
+
+    fn steps(edits: Vec<Edit>, kind: EditKind) -> Step {
         Step {
-            edit: Edit {
-                range,
-                old: old.into(),
-                new: new.into(),
-            },
+            edits,
             kind,
-            before: Selection::caret(0),
-            after: Selection::caret(0),
+            before: vec![Selection::caret(0)],
+            after: vec![Selection::caret(0)],
             version_before: 0,
             version_after: 0,
         }
+    }
+
+    fn step(range: Range<usize>, old: &str, new: &str, kind: EditKind) -> Step {
+        steps(vec![edit(range, old, new)], kind)
     }
 
     #[test]
@@ -281,16 +347,60 @@ mod tests {
         assert_eq!(h.undo_len(), 2, "not touching: a new step");
         h.undo();
         let s = h.undo().unwrap();
-        assert_eq!((s.edit.range, s.edit.old.as_str()), (3..5, "cd"));
+        assert_eq!(
+            (s.edits[0].range.clone(), s.edits[0].old.as_str()),
+            (3..5, "cd")
+        );
         let mut h = History::default();
         h.record(step(1..2, "b", "", EditKind::DeletingRight));
         h.record(step(1..2, "c", "", EditKind::DeletingRight));
         let s = h.undo().unwrap();
-        assert_eq!((s.edit.range, s.edit.old.as_str()), (1..3, "bc"));
+        assert_eq!(
+            (s.edits[0].range.clone(), s.edits[0].old.as_str()),
+            (1..3, "bc")
+        );
         assert!(h.can_redo());
         h.record(step(0..0, "", "x", EditKind::Other));
         assert!(!h.can_redo(), "a new edit forgets redo");
         h.set_limits(1, usize::MAX);
         assert_eq!(h.undo_len(), 1);
+    }
+
+    #[test]
+    fn multi_cursor_runs_fold_per_cursor() {
+        // Carets at 0 and 10 type "a", then "b" (read after the first step: 1 and 12).
+        let mut h = History::default();
+        h.record(steps(
+            vec![edit(0..0, "", "a"), edit(10..10, "", "a")],
+            EditKind::TypingOther,
+        ));
+        h.record(steps(
+            vec![edit(1..1, "", "b"), edit(12..12, "", "b")],
+            EditKind::TypingOther,
+        ));
+        assert_eq!(h.undo_len(), 1);
+        let s = h.undo().unwrap();
+        assert_eq!(s.edits, vec![edit(0..0, "", "ab"), edit(10..10, "", "ab")]);
+        assert_eq!(new_ranges(&s.edits), vec![0..2, 12..14]);
+        // Backspace with two carets folds leftward per cursor.
+        let mut h = History::default();
+        h.record(steps(
+            vec![edit(2..3, "c", ""), edit(8..9, "z", "")],
+            EditKind::DeletingLeft,
+        ));
+        h.record(steps(
+            vec![edit(1..2, "b", ""), edit(6..7, "y", "")],
+            EditKind::DeletingLeft,
+        ));
+        let s = h.undo().unwrap();
+        assert_eq!(s.edits, vec![edit(1..3, "bc", ""), edit(7..9, "yz", "")]);
+        // A different number of edits starts a new step.
+        let mut h = History::default();
+        h.record(steps(vec![edit(0..0, "", "a")], EditKind::TypingOther));
+        h.record(steps(
+            vec![edit(1..1, "", "b"), edit(3..3, "", "b")],
+            EditKind::TypingOther,
+        ));
+        assert_eq!(h.undo_len(), 2);
     }
 }

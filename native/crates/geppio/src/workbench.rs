@@ -316,6 +316,8 @@ impl Workbench {
             ),
             documents: crate::document_view::DocumentUi::new(
                 crate::explorer_view::protected_folders(options.profile.as_ref()),
+                options.profile.clone(),
+                cx,
             ),
             maximize: Default::default(),
             triggers: Triggers {
@@ -367,6 +369,8 @@ impl Workbench {
         this.session.change_local(local);
         // The remembered project's status (never an automatic open).
         this.explorer_load(window, cx);
+        // The draft recovery copies of earlier sessions (read off the UI thread).
+        this.recovery_start(cx);
         this
     }
 
@@ -1332,6 +1336,10 @@ impl Workbench {
                     .disabled(editing)
                     .on_click(cx.listener(|this, _, _, cx| this.reveal_terminal(cx))),
             )
+            // `DraftRecoveryNotice` while the Workbench shows and recovery copies wait.
+            .when(!self.code_active(), |el| {
+                el.children(self.recovery_notice(cx))
+            })
             // `.project-actions` is hidden while an App presents (`showLayoutActions`).
             .when(!self.code_active(), |el| {
                 el.child(self.project_actions(m, explorer, cx))
@@ -2306,7 +2314,8 @@ impl Render for Workbench {
                 if !geppui::appearance(cx).clock.frozen() {
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     let pressed = e.pressed_button == Some(MouseButton::Left);
-                    if !this.pair_move(pos, pressed, cx)
+                    if !this.document_divider_move(pos, pressed, cx)
+                        && !this.pair_move(pos, pressed, cx)
                         && !this.swap_move(pos, pressed, cx)
                         && !this.panel_move(pos, pressed, cx)
                         && !this.compositions_move(pos, pressed, cx)
@@ -2322,7 +2331,8 @@ impl Render for Workbench {
                 cx.listener(|this, e: &MouseUpEvent, _, cx| {
                     let m = this.metrics;
                     let pos = (m.css(e.position.x), m.css(e.position.y));
-                    if !this.pair_up(pos, cx)
+                    if !this.document_divider_up(cx)
+                        && !this.pair_up(pos, cx)
                         && !this.swap_up(pos, cx)
                         && !this.panel_up(pos, cx)
                         && !this.compositions_up(cx)
@@ -2340,7 +2350,8 @@ impl Render for Workbench {
                 cx.listener(|this, e: &MouseUpEvent, _, cx| {
                     let m = this.metrics;
                     let pos = (m.css(e.position.x), m.css(e.position.y));
-                    if !this.pair_up(pos, cx)
+                    if !this.document_divider_up(cx)
+                        && !this.pair_up(pos, cx)
                         && !this.swap_up(pos, cx)
                         && !this.panel_up(pos, cx)
                         && !this.compositions_up(cx)

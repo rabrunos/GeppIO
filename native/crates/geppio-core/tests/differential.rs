@@ -4001,3 +4001,1355 @@ mod documents {
         );
     }
 }
+
+/// Editor groups against `groups.json`: `EditorGroups` scripts, `validTabArrangement`,
+/// `mapTabArrangement`, the `EditorSession` group and tab operations replayed through the
+/// plan/apply API by a host that mirrors the reference's document store, the "Organizar abas"
+/// menu and the divider geometry.
+mod groups {
+    use geppio_core::document::groups::{
+        Close, CloseScope, DividerKey, EditorGroups, Focus, MenuItem, Side, SplitGeometry,
+        TabArrangement, close_tabs_feedback, map_tab_arrangement, tab_actions,
+        valid_tab_arrangement,
+    };
+    use geppio_core::json::{Json, JsonObject};
+
+    use super::{array, fixture, get, num, text};
+
+    fn side(v: &Json) -> Side {
+        Side::from_index(v.as_f64().expect("side") as usize).expect("0 or 1")
+    }
+    fn id(v: &Json) -> String {
+        v.as_str().expect("id").to_owned()
+    }
+    fn opt(v: &Json) -> Option<String> {
+        v.as_str().map(str::to_owned)
+    }
+    fn ids(v: &Json) -> Vec<String> {
+        v.as_array().expect("ids").iter().map(id).collect()
+    }
+    fn arrangement(v: &Json) -> TabArrangement<String> {
+        let sides = array(v, "sides");
+        let selected = array(v, "selected");
+        TabArrangement {
+            split: get(v, "split").as_bool().expect("split"),
+            active: side(get(v, "active")),
+            sides: [ids(&sides[0]), ids(&sides[1])],
+            selected: [opt(&selected[0]), opt(&selected[1])],
+            pinned: ids(get(v, "pinned")),
+        }
+    }
+    fn snapshot(groups: &EditorGroups<String>) -> String {
+        groups
+            .snapshot()
+            .to_json(|s| Json::from(s.as_str()))
+            .stringify()
+    }
+    fn menu(items: &[MenuItem; 6]) -> String {
+        Json::Array(
+            items
+                .iter()
+                .map(|i| Json::Array(vec![i.label.into(), i.enabled.into(), i.title.into()]))
+                .collect(),
+        )
+        .stringify()
+    }
+
+    #[test]
+    fn group_scripts_match() {
+        let f = fixture("groups.json");
+        let mut count = 0;
+        for (s, script) in array(&f, "scripts").iter().enumerate() {
+            let mut groups = EditorGroups::<String>::new();
+            for (n, op) in script.as_array().expect("ops").iter().enumerate() {
+                let op = op.as_array().expect("op");
+                let context = format!("script {s} op {n}: {}", Json::Array(op.clone()).stringify());
+                match op[0].as_str().expect("name") {
+                    "sync" => groups.sync(&ids(&op[1]), opt(&op[2]).as_ref()),
+                    "reorder" => {
+                        let index = op[3].as_f64().expect("index");
+                        let moved = index >= 0.0
+                            && groups.reorder(side(&op[1]), &id(&op[2]), index as usize);
+                        assert_eq!(Json::Bool(moved), op[4], "{context}");
+                    }
+                    "remove" => groups.remove(side(&op[1]), &id(&op[2])),
+                    "send" => groups.send(&id(&op[1]), op[2].as_bool().expect("move")),
+                    "merge" => groups.merge(),
+                    "pin" => groups.toggle_pin(&id(&op[1])),
+                    "restore" => groups.restore(&arrangement(&op[1])),
+                    "active" => groups.active = side(&op[1]),
+                    other => panic!("{other}"),
+                }
+                assert_eq!(
+                    snapshot(&groups),
+                    op.last().unwrap().stringify(),
+                    "{context}"
+                );
+                count += 1;
+            }
+        }
+        assert!(count >= 700, "{count}");
+    }
+
+    #[test]
+    fn arrangements_validate_and_map_like_the_reference() {
+        let f = fixture("groups.json");
+        for (index, case) in array(&f, "arrangements").iter().enumerate() {
+            let value = get(case, "value");
+            let available = array(case, "available");
+            let valid = if available.iter().all(|a| a.as_str().is_some()) {
+                let names: Vec<String> = available.iter().map(id).collect();
+                valid_tab_arrangement(value, &names, |j| j.as_str().map(str::to_owned)).is_some()
+            } else {
+                let numbers: Vec<f64> = available.iter().map(|a| a.as_f64().unwrap()).collect();
+                valid_tab_arrangement(value, &numbers, Json::as_f64).is_some()
+            };
+            assert_eq!(
+                Json::Bool(valid),
+                *get(case, "valid"),
+                "case {index}: {}",
+                value.stringify()
+            );
+        }
+        for (index, case) in array(&f, "mapped").iter().enumerate() {
+            let input = arrangement(get(case, "input"));
+            let mapping: Vec<(String, String)> = array(case, "mapping")
+                .iter()
+                .map(|pair| {
+                    let pair = pair.as_array().unwrap();
+                    (id(&pair[0]), id(&pair[1]))
+                })
+                .collect();
+            let all = ids(get(case, "all"));
+            let output = map_tab_arrangement(
+                &input,
+                |a| mapping.iter().find(|(k, _)| k == a).map(|(_, v)| v.clone()),
+                &all,
+            );
+            assert_eq!(
+                output.to_json(|s| Json::from(s.as_str())).stringify(),
+                get(case, "output").stringify(),
+                "mapped {index}"
+            );
+        }
+    }
+
+    /// The host side of `EditorSession` over the reference's document store: the open ids in
+    /// opening order, the store's active document, the session's document and the notice.
+    #[derive(Default)]
+    struct Host {
+        ids: Vec<String>,
+        active: Option<String>,
+        current: Option<String>,
+        groups: EditorGroups<String>,
+        canceled: Vec<String>,
+        untitled: usize,
+        notice: Option<String>,
+    }
+
+    impl Host {
+        fn create(&mut self) -> bool {
+            self.untitled += 1;
+            let name = format!("Sem título {}", self.untitled);
+            self.ids.push(name.clone());
+            self.active = Some(name.clone());
+            self.notice = None;
+            self.groups.sync(&self.ids, Some(&name));
+            self.current = Some(name);
+            true
+        }
+        fn focus(&mut self, plan: Option<Focus<String>>) -> bool {
+            let Some(focus) = plan else { return false };
+            if focus.activate {
+                // `run('activate')`: the store activates it.
+                self.active = focus.id.clone();
+                self.notice = None;
+            }
+            self.groups.apply_focus(&focus, &self.ids);
+            self.current = focus.id;
+            true
+        }
+        fn close(&mut self, side: Side, id: Option<String>) -> bool {
+            match self.groups.plan_close(side, id) {
+                None => false,
+                Some(Close::Release { side, id, then }) => {
+                    self.notice = None;
+                    if self.canceled.contains(&id) {
+                        // A canceled decision keeps the document; `run` still views the
+                        // session's document.
+                        let current = self.current.clone();
+                        self.groups.apply_release(&self.ids, current.as_ref());
+                        return false;
+                    }
+                    let index = self.ids.iter().position(|x| *x == id).unwrap();
+                    self.ids.remove(index);
+                    if self.active.as_ref() == Some(&id) {
+                        self.active = index
+                            .checked_sub(1)
+                            .map_or(self.ids.first(), |i| self.ids.get(i))
+                            .cloned();
+                    }
+                    let active = self.active.clone();
+                    self.groups.apply_release(&self.ids, active.as_ref());
+                    self.current = active;
+                    match then {
+                        Some(next) if self.ids.contains(&next) => {
+                            let plan =
+                                self.groups
+                                    .plan_focus(side, Some(next), self.current.as_ref());
+                            self.focus(plan)
+                        }
+                        _ => true,
+                    }
+                }
+                Some(Close::Occurrence { side, id, focus }) => {
+                    if let Some((to, tab)) = focus {
+                        let plan = self.groups.plan_focus(to, Some(tab), self.current.as_ref());
+                        if !self.focus(plan) {
+                            return false;
+                        }
+                    }
+                    let current = self.current.clone();
+                    self.groups
+                        .apply_occurrence(side, &id, &self.ids, current.as_ref());
+                    true
+                }
+            }
+        }
+        fn close_tabs(&mut self, scope: CloseScope) -> bool {
+            let plan = self.groups.plan_close_tabs(scope);
+            let (mut closed, mut stopped) = (0, false);
+            for (side, id) in &plan {
+                let done = self.close(*side, Some(id.clone()));
+                if !self.groups.group(*side).tabs.contains(id) {
+                    closed += 1;
+                }
+                if !done {
+                    stopped = true;
+                    break;
+                }
+            }
+            self.notice = Some(close_tabs_feedback(
+                closed,
+                plan.len(),
+                stopped,
+                self.notice.as_deref(),
+            ));
+            !stopped
+        }
+        fn merge(&mut self) {
+            let plan = self.groups.plan_merge(self.current.as_ref());
+            if plan.activate {
+                self.active = plan.selected.clone();
+                self.notice = None;
+            }
+            self.groups.apply_merge(&plan, &self.ids);
+            self.current = plan.selected;
+        }
+    }
+
+    #[test]
+    fn session_operations_match() {
+        let f = fixture("groups.json");
+        let mut steps = 0;
+        for (s, session) in array(&f, "sessions").iter().enumerate() {
+            let mut host = Host::default();
+            for (n, step) in session.as_array().expect("steps").iter().enumerate() {
+                let op = get(step, "op");
+                let context = format!("session {s} step {n}: {}", op.stringify());
+                let explicit = |key: &str| op.get(key).map(opt);
+                let result: Json = match text(op, "kind") {
+                    "create" => host.create().into(),
+                    "focus" => {
+                        let side = side(get(op, "side"));
+                        let current = host.current.clone();
+                        let plan = match explicit("id") {
+                            None => host.groups.plan_focus_selected(side, current.as_ref()),
+                            Some(id) => host.groups.plan_focus(side, id, current.as_ref()),
+                        };
+                        host.focus(plan).into()
+                    }
+                    "close" => host
+                        .close(side(get(op, "side")), explicit("id").flatten())
+                        .into(),
+                    "closeTabs" => host
+                        .close_tabs(match text(op, "scope") {
+                            "others" => CloseScope::Others,
+                            "group" => CloseScope::Group,
+                            _ => CloseScope::All,
+                        })
+                        .into(),
+                    "pin" => {
+                        let current = host.current.clone();
+                        host.groups
+                            .pin(&id(get(op, "id")), &host.ids, current.as_ref());
+                        Json::Null
+                    }
+                    "reorder" => {
+                        let index = num(op, "index");
+                        let current = host.current.clone();
+                        (index >= 0.0
+                            && host.groups.move_tab(
+                                side(get(op, "side")),
+                                &id(get(op, "id")),
+                                index as usize,
+                                &host.ids,
+                                current.as_ref(),
+                            ))
+                        .into()
+                    }
+                    "send" => {
+                        let current = host.current.clone();
+                        host.groups.send_current(
+                            get(op, "move").as_bool().unwrap(),
+                            &host.ids,
+                            current.as_ref(),
+                        );
+                        Json::Null
+                    }
+                    "merge" => {
+                        host.merge();
+                        Json::Null
+                    }
+                    "cancel" => {
+                        let name = id(get(op, "id"));
+                        match host.canceled.iter().position(|c| *c == name) {
+                            Some(at) => {
+                                host.canceled.remove(at);
+                            }
+                            None => host.canceled.push(name),
+                        }
+                        Json::Null
+                    }
+                    other => panic!("{other}"),
+                };
+                assert_eq!(result, *get(step, "result"), "{context}: result");
+                assert_eq!(
+                    host.current,
+                    opt(get(step, "current")),
+                    "{context}: current"
+                );
+                assert_eq!(
+                    snapshot(&host.groups),
+                    get(step, "arrangement").stringify(),
+                    "{context}: arrangement"
+                );
+                assert_eq!(
+                    menu(&tab_actions(&host.groups, false)),
+                    get(step, "menu").stringify(),
+                    "{context}: menu"
+                );
+                if let Some(notice) = step.get("notice") {
+                    assert_eq!(host.notice, opt(notice), "{context}: notice");
+                }
+                steps += 1;
+            }
+        }
+        assert!(steps >= 700, "{steps}");
+    }
+
+    #[test]
+    fn busy_menu_and_divider_match() {
+        let f = fixture("groups.json");
+        let mut groups = EditorGroups::<String>::new();
+        let all = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        groups.sync(&all, Some(&all[1]));
+        groups.toggle_pin(&all[0]);
+        assert_eq!(
+            menu(&tab_actions(&groups, true)),
+            get(&f, "busyMenu").stringify()
+        );
+        for case in array(&f, "split") {
+            let (width, ratio) = (num(case, "width"), num(case, "ratio"));
+            let g = SplitGeometry::new(width, ratio);
+            let context = format!("{width}x{ratio}");
+            let ours = JsonObject::new()
+                .with("usable", g.usable.into())
+                .with("first", g.first.into())
+                .with("valueMin", g.value_min.into())
+                .with("valueMax", g.value_max.into())
+                .with("valueNow", g.value_now.into());
+            for key in ["usable", "first", "valueMin", "valueMax", "valueNow"] {
+                assert_eq!(ours.get(key), case.get(key), "{context}: {key}");
+            }
+            let keys: Vec<Json> = [
+                DividerKey::Left,
+                DividerKey::Right,
+                DividerKey::Home,
+                DividerKey::End,
+            ]
+            .map(|k| g.key(k).into())
+            .to_vec();
+            assert_eq!(Json::Array(keys), *get(case, "keys"), "{context}: keys");
+            let drags: Vec<Json> = [0.0, 4.0, 120.5, 400.0, 5000.0]
+                .map(|offset| g.drag(offset).into())
+                .to_vec();
+            assert_eq!(Json::Array(drags), *get(case, "drags"), "{context}: drags");
+        }
+    }
+}
+
+/// Draft recovery against `recovery.json`: tokens, SHA-256, the file codec (byte-exact
+/// encodings and every rejection), the coordinator scripts (bridge routing, storage outcomes,
+/// tokens in the reference's order), the controls and the editor side's debounce and phase
+/// machine replayed event by event with the reference's bridge replies.
+mod recovery {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use geppio_core::digest::sha256_hex;
+    use geppio_core::document::recovery::codec::{
+        self, DraftGeneration, GenerationError, StoredDraft,
+    };
+    use geppio_core::document::recovery::controls::{control_label, notice, popover};
+    use geppio_core::document::recovery::coordinator::{
+        self, Captured, DraftRecovery, LiveDocument, Reconcile, RestoreTarget, Route, Step,
+    };
+    use geppio_core::document::recovery::editor::{
+        Call, ConfigureAction, EditorFacts, EditorRecovery, ObservedTab, Phase, RecoveryView,
+    };
+    use geppio_core::document::recovery::storage::StorageError;
+    use geppio_core::document::recovery::{Draft, RecoveryChoice, RecoveryStatus};
+    use geppio_core::document::registry::DocumentId;
+    use geppio_core::json::{Json, JsonObject};
+
+    use super::{array, fixture, flag, fnv1a, get, num, text};
+
+    fn token(n: u64) -> String {
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+    fn spec_text(v: &Json) -> String {
+        match v {
+            Json::String(s) => s.clone(),
+            _ => format!(
+                "{}{}{}",
+                v.get("prefix").and_then(Json::as_str).unwrap_or(""),
+                text(v, "repeat").repeat(num(v, "count") as usize),
+                v.get("suffix").and_then(Json::as_str).unwrap_or("")
+            ),
+        }
+    }
+    /// `docOut`: short texts as themselves, long ones by UTF-16 length, size and FNV-1a.
+    fn text_out(object: JsonObject, t: &str) -> JsonObject {
+        let units = t.encode_utf16().count();
+        if units <= 160 {
+            object.with("text", t.into())
+        } else {
+            object
+                .with("length", (units as f64).into())
+                .with("size", (t.len() as f64).into())
+                .with("digest", fnv1a(t).into())
+        }
+    }
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+    fn generation(spec: &Json) -> DraftGeneration {
+        DraftGeneration {
+            enabled: get(spec, "enabled").as_bool().expect("enabled"),
+            records: array(spec, "records")
+                .iter()
+                .map(|r| StoredDraft {
+                    key: text(r, "key").to_owned(),
+                    version: text(r, "version").to_owned(),
+                    name: text(r, "name").to_owned(),
+                    bom: flag(r, "bom"),
+                    text: spec_text(get(r, "text")),
+                })
+                .collect(),
+        }
+    }
+    fn generation_out(g: &DraftGeneration) -> Json {
+        let records = g
+            .records
+            .iter()
+            .map(|r| {
+                text_out(
+                    JsonObject::new()
+                        .with("key", r.key.as_str().into())
+                        .with("version", r.version.as_str().into())
+                        .with("name", r.name.as_str().into())
+                        .with("bom", r.bom.into()),
+                    &r.text,
+                )
+                .into()
+            })
+            .collect::<Vec<Json>>();
+        JsonObject::new()
+            .with("enabled", g.enabled.into())
+            .with("records", records.into())
+            .into()
+    }
+    fn status_out(s: &RecoveryStatus) -> Json {
+        let choices = s
+            .choices
+            .iter()
+            .map(|c| {
+                Json::Array(vec![
+                    c.key.as_str().into(),
+                    c.name.as_str().into(),
+                    c.bom.into(),
+                ])
+            })
+            .collect::<Vec<Json>>();
+        let mut object = JsonObject::new()
+            .with("epoch", s.epoch.as_str().into())
+            .with("enabled", s.enabled.into())
+            .with("choices", choices.into())
+            .with("error", s.error.as_deref().map_or(Json::Null, Json::from));
+        if let Some(ids) = &s.stale_ids {
+            object.insert(
+                "staleIds",
+                ids.iter()
+                    .map(|id| (id.0 as f64).into())
+                    .collect::<Vec<Json>>()
+                    .into(),
+            );
+        }
+        object.into()
+    }
+    fn parse_status(v: &Json) -> RecoveryStatus {
+        RecoveryStatus {
+            epoch: text(v, "epoch").to_owned(),
+            enabled: flag(v, "enabled"),
+            choices: array(v, "choices")
+                .iter()
+                .map(|c| {
+                    let c = c.as_array().expect("choice");
+                    RecoveryChoice {
+                        key: c[0].as_str().unwrap().to_owned(),
+                        name: c[1].as_str().unwrap().to_owned(),
+                        bom: c[2].as_bool().unwrap(),
+                    }
+                })
+                .collect(),
+            error: v.get("error").and_then(Json::as_str).map(str::to_owned),
+            stale_ids: v.get("staleIds").and_then(Json::as_array).map(|ids| {
+                ids.iter()
+                    .map(|id| DocumentId(id.as_f64().unwrap() as u64))
+                    .collect()
+            }),
+        }
+    }
+    fn reply_of(v: &Json) -> Result<RecoveryStatus, ()> {
+        match v {
+            Json::String(s) if s == "reject" => Err(()),
+            other => Ok(parse_status(other)),
+        }
+    }
+    fn bytes_out(bytes: &[u8]) -> Json {
+        if bytes.len() <= 4096 {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            JsonObject::new().with("hex", hex.into()).into()
+        } else {
+            JsonObject::new()
+                .with("size", (bytes.len() as f64).into())
+                .with("sha256", sha256_hex(bytes).into())
+                .into()
+        }
+    }
+    fn parts(v: &Json) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in v.as_array().expect("parts") {
+            if let Some(h) = part.get("hex") {
+                out.extend(hex(h.as_str().unwrap()));
+            } else if let Some(t) = part.get("text") {
+                out.extend(t.as_str().unwrap().as_bytes());
+            } else if part.get("fill").is_some() {
+                out.extend(std::iter::repeat_n(
+                    num(part, "fill") as u8,
+                    num(part, "count") as usize,
+                ));
+            } else {
+                out.extend((num(part, "u32") as u32).to_be_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tokens_digests_and_the_file_codec_match() {
+        let f = fixture("recovery.json");
+        let limits = get(&f, "limits");
+        assert_eq!(num(limits, "header") as usize, codec::HEADER_LIMIT);
+        assert_eq!(num(limits, "file") as usize, codec::FILE_LIMIT);
+        assert_eq!(text(limits, "name"), codec::RECOVERY_FILE);
+        for pair in array(&f, "tokens") {
+            let pair = pair.as_array().unwrap();
+            assert_eq!(
+                codec::document_token(pair[0].as_str().unwrap()),
+                pair[1].as_bool().unwrap(),
+                "{}",
+                pair[0].stringify()
+            );
+        }
+        for pair in array(&f, "digests") {
+            let pair = pair.as_array().unwrap();
+            assert_eq!(
+                sha256_hex(&hex(pair[0].as_str().unwrap())),
+                pair[1].as_str().unwrap()
+            );
+        }
+        let encode = array(&f, "encode");
+        for (index, case) in encode.iter().enumerate() {
+            let context = format!("encode {index}");
+            match codec::encode_generation(&generation(get(case, "spec"))) {
+                Ok(bytes) => {
+                    assert!(case.get("error").is_none(), "{context}: accepted");
+                    let ours = bytes_out(&bytes);
+                    for key in ["hex", "size", "sha256"] {
+                        assert_eq!(ours.get(key), case.get(key), "{context}: {key}");
+                    }
+                }
+                Err(error) => assert_eq!(
+                    match error {
+                        GenerationError::Quota => "quota",
+                        GenerationError::Invalid => "invalid",
+                    },
+                    text(case, "error"),
+                    "{context}"
+                ),
+            }
+        }
+        let mut rejected = 0;
+        for (index, case) in array(&f, "decode").iter().enumerate() {
+            let input = get(case, "input");
+            let bytes = match input.get("encoded") {
+                Some(i) => codec::encode_generation(&generation(get(
+                    &encode[i.as_f64().unwrap() as usize],
+                    "spec",
+                )))
+                .expect("a valid generation"),
+                None => parts(get(input, "parts")),
+            };
+            let context = format!(
+                "decode {index}: {}",
+                input.stringify().chars().take(300).collect::<String>()
+            );
+            match codec::decode_generation(&bytes) {
+                Ok(g) => {
+                    assert!(flag(case, "ok"), "{context}: accepted");
+                    let ours = generation_out(&g);
+                    assert_eq!(ours.get("enabled"), case.get("enabled"), "{context}");
+                    assert_eq!(ours.get("records"), case.get("records"), "{context}");
+                }
+                Err(_) => {
+                    assert!(!flag(case, "ok"), "{context}: refused");
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(rejected >= 40, "{rejected}");
+    }
+
+    #[derive(Clone, Debug)]
+    struct FakeDoc {
+        id: u64,
+        revision: u64,
+        name: String,
+        untitled: bool,
+        bom: bool,
+        text: String,
+    }
+    fn docs_of(v: &Json) -> Vec<FakeDoc> {
+        v.as_array()
+            .expect("docs")
+            .iter()
+            .map(|d| {
+                let d = d.as_array().unwrap();
+                FakeDoc {
+                    id: d[0].as_f64().unwrap() as u64,
+                    revision: d[1].as_f64().unwrap() as u64,
+                    name: d[2].as_str().unwrap().to_owned(),
+                    untitled: d[3].as_bool().unwrap(),
+                    bom: d[4].as_bool().unwrap(),
+                    text: d[5].as_str().unwrap().to_owned(),
+                }
+            })
+            .collect()
+    }
+    fn live(docs: &[FakeDoc]) -> Vec<LiveDocument<'_>> {
+        docs.iter()
+            .map(|d| LiveDocument {
+                id: DocumentId(d.id),
+                revision: d.revision,
+                name: &d.name,
+                untitled: d.untitled,
+                bom: d.bom,
+                text: &d.text,
+            })
+            .collect()
+    }
+    fn drafts(v: &Json, spec: bool) -> Vec<Draft> {
+        v.as_array()
+            .expect("drafts")
+            .iter()
+            .map(|d| {
+                let d = d.as_array().unwrap();
+                Draft {
+                    id: DocumentId(d[0].as_f64().unwrap() as u64),
+                    revision: d[1].as_f64().unwrap() as u64,
+                    text: if spec {
+                        spec_text(&d[2])
+                    } else {
+                        d[2].as_str().unwrap().to_owned()
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Finishes an operation as the reference's scripted storage does, logging every call.
+    fn finish(
+        recovery: &mut DraftRecovery,
+        step: Step,
+        docs: &[LiveDocument],
+        tokens: &mut dyn FnMut() -> String,
+        storage: &mut VecDeque<String>,
+        context: &str,
+    ) -> RecoveryStatus {
+        let write = match step {
+            Step::Done(status) => return status,
+            Step::Write(write) => write,
+        };
+        let logged = storage
+            .pop_front()
+            .unwrap_or_else(|| panic!("{context}: an unexpected write"));
+        let outcome = match codec::encode_generation(write.generation()) {
+            Err(GenerationError::Quota) => {
+                assert_eq!(logged, "write:quota", "{context}");
+                Err(StorageError::Quota)
+            }
+            Err(GenerationError::Invalid) => {
+                assert_eq!(logged, "write:invalid", "{context}");
+                Err(StorageError::Invalid)
+            }
+            Ok(_) => match logged.as_str() {
+                "write:ok" if recovery.is_current(&write, docs) => Ok(()),
+                "write:ok" | "write:stale" => Err(StorageError::Stale),
+                "write:fail" => Err(StorageError::Invalid),
+                other => panic!("{context}: {other}"),
+            },
+        };
+        recovery.written(write, outcome, docs, tokens)
+    }
+
+    #[test]
+    fn coordinator_scripts_match() {
+        let f = fixture("recovery.json");
+        let mut ops = 0;
+        for scenario in array(&f, "coordinator") {
+            let name = text(scenario, "name");
+            let mut issued = 0u64;
+            let mut tokens = move || {
+                issued += 1;
+                token(issued)
+            };
+            let loaded = match get(scenario, "loaded") {
+                Json::Null => Err(codec::Invalid),
+                spec => Ok(generation(spec)),
+            };
+            let mut recovery = DraftRecovery::new(tokens(), loaded, flag(scenario, "interrupted"));
+            let mut captures: BTreeMap<String, Captured> = BTreeMap::new();
+            for (n, step) in array(scenario, "steps").iter().enumerate() {
+                let op = text(step, "op");
+                let context = format!("{name} step {n} ({op})");
+                let mut storage: VecDeque<String> = step
+                    .get("storage")
+                    .and_then(Json::as_array)
+                    .map(|s| s.iter().map(|e| e.as_str().unwrap().to_owned()).collect())
+                    .unwrap_or_default();
+                let mut docs = step.get("docs").map(docs_of).unwrap_or_default();
+                let reply: Option<Json> = match op {
+                    "start" => {
+                        assert_eq!(
+                            status_out(&recovery.status()),
+                            *get(step, "status"),
+                            "{context}"
+                        );
+                        continue;
+                    }
+                    "note" => continue,
+                    "capture" => {
+                        captures.insert(text(step, "name").to_owned(), recovery.capture());
+                        continue;
+                    }
+                    "revoke" => {
+                        recovery.revoke(tokens());
+                        assert_eq!(recovery.epoch(), text(step, "epoch"), "{context}");
+                        continue;
+                    }
+                    "snapshot" => {
+                        let epoch = match text(step, "epoch") {
+                            "current" => recovery.epoch().to_owned(),
+                            other => other.to_owned(),
+                        };
+                        let live = live(&docs);
+                        let result = recovery.snapshot(
+                            &epoch,
+                            num(step, "sequence") as u64,
+                            drafts(get(step, "drafts"), true),
+                            &live,
+                            &mut tokens,
+                        );
+                        Some(status_out(&finish(
+                            &mut recovery,
+                            result,
+                            &live,
+                            &mut tokens,
+                            &mut storage,
+                            &context,
+                        )))
+                    }
+                    "retire" => {
+                        let ids: Vec<DocumentId> = array(step, "ids")
+                            .iter()
+                            .map(|i| DocumentId(i.as_f64().unwrap() as u64))
+                            .collect();
+                        let live = live(&docs);
+                        let result = recovery.retire(
+                            &ids,
+                            &captures[text(step, "captured")],
+                            &drafts(get(step, "resolved"), false),
+                            &live,
+                        );
+                        finish(
+                            &mut recovery,
+                            result,
+                            &live,
+                            &mut tokens,
+                            &mut storage,
+                            &context,
+                        );
+                        None
+                    }
+                    "restore" => {
+                        let expected = get(step, "reply");
+                        let epoch = match text(step, "epoch") {
+                            "current" => recovery.epoch().to_owned(),
+                            other => other.to_owned(),
+                        };
+                        // The documents before the restoration: without the one it created.
+                        if let Some(Json::Array(_)) =
+                            expected.get("target").and_then(|t| t.get("create"))
+                        {
+                            let created = num(expected, "id") as u64;
+                            docs.retain(|d| d.id != created);
+                        }
+                        let live = live(&docs);
+                        match recovery.restore(&epoch, text(step, "key"), &live) {
+                            Err(_) => {
+                                assert_eq!(expected.as_str(), Some("stale"), "{context}");
+                            }
+                            Ok(restore) => {
+                                let id = num(expected, "id") as u64;
+                                let target = get(expected, "target");
+                                match &restore.target {
+                                    RestoreTarget::Activate(DocumentId(at)) => {
+                                        assert_eq!(
+                                            target.get("activate").and_then(Json::as_f64),
+                                            Some(*at as f64),
+                                            "{context}"
+                                        );
+                                        assert_eq!(*at, id, "{context}");
+                                    }
+                                    RestoreTarget::Create { name, bom } => {
+                                        let create = array(target, "create");
+                                        assert_eq!(
+                                            create[0].as_str(),
+                                            Some(name.as_str()),
+                                            "{context}"
+                                        );
+                                        assert_eq!(create[1].as_bool(), Some(*bom), "{context}");
+                                    }
+                                }
+                                assert_eq!(restore.text, text(expected, "text"), "{context}");
+                                recovery.restored(&restore, DocumentId(id));
+                            }
+                        }
+                        None
+                    }
+                    "configure" | "clear" => {
+                        let epoch = recovery.epoch().to_owned();
+                        let live = live(&docs);
+                        let route = if op == "clear" {
+                            recovery.route_clear(&epoch)
+                        } else {
+                            recovery.route_configure(&epoch, flag(step, "enabled"))
+                        };
+                        let status = match route {
+                            None => coordinator::expired(),
+                            Some(Route::Reconcile) => match recovery.reconcile(&epoch) {
+                                Reconcile::Done(status) => status,
+                                Reconcile::Storage(inspect) => {
+                                    let logged = storage.pop_front().expect("a reconciliation");
+                                    let result = match logged.as_str() {
+                                        "reconcile:expected" => Ok(inspect.expected.clone()),
+                                        "reconcile:attempted" => Ok(inspect
+                                            .attempted
+                                            .clone()
+                                            .unwrap_or_else(|| inspect.expected.clone())),
+                                        "reconcile:fail" => Err(StorageError::Invalid),
+                                        other => panic!("{context}: {other}"),
+                                    };
+                                    let next =
+                                        recovery.inspected(inspect, result, &live, &mut tokens);
+                                    finish(
+                                        &mut recovery,
+                                        next,
+                                        &live,
+                                        &mut tokens,
+                                        &mut storage,
+                                        &context,
+                                    )
+                                }
+                            },
+                            Some(Route::Confirm { enabled }) => {
+                                if flag(step, "confirm") {
+                                    let next = recovery.reset(&epoch, enabled, &live);
+                                    finish(
+                                        &mut recovery,
+                                        next,
+                                        &live,
+                                        &mut tokens,
+                                        &mut storage,
+                                        &context,
+                                    )
+                                } else {
+                                    recovery.status()
+                                }
+                            }
+                            Some(Route::Reset { enabled }) => {
+                                let next = recovery.reset(&epoch, enabled, &live);
+                                finish(
+                                    &mut recovery,
+                                    next,
+                                    &live,
+                                    &mut tokens,
+                                    &mut storage,
+                                    &context,
+                                )
+                            }
+                        };
+                        Some(status_out(&status))
+                    }
+                    other => panic!("{context}: {other}"),
+                };
+                assert!(
+                    storage.is_empty(),
+                    "{context}: storage calls left {storage:?}"
+                );
+                if let Some(reply) = reply {
+                    assert_eq!(reply, *get(step, "reply"), "{context}: reply");
+                }
+                assert_eq!(
+                    status_out(&recovery.status()),
+                    *get(step, "status"),
+                    "{context}: status"
+                );
+                assert_eq!(
+                    generation_out(recovery.data()),
+                    *get(step, "data"),
+                    "{context}: data"
+                );
+                ops += 1;
+            }
+        }
+        assert!(ops >= 45, "{ops}");
+    }
+
+    fn phase(key: &str) -> Phase {
+        [
+            Phase::Loading,
+            Phase::Ready,
+            Phase::Pending,
+            Phase::Confirmed,
+            Phase::Failed,
+        ]
+        .into_iter()
+        .find(|p| p.key() == key)
+        .expect("a phase")
+    }
+    fn button(label: &str, disabled: bool, title: Option<&str>) -> Json {
+        Json::Array(vec![
+            label.into(),
+            disabled.into(),
+            title.map_or(Json::Null, Json::from),
+        ])
+    }
+
+    #[test]
+    fn control_labels_and_popovers_match() {
+        let f = fixture("recovery.json");
+        for (index, case) in array(&f, "controls").iter().enumerate() {
+            let status = match get(case, "status") {
+                Json::Null => None,
+                s => Some(parse_status(s)),
+            };
+            let phase = phase(text(case, "phase"));
+            let context = format!("controls {index}");
+            for p in array(case, "popovers") {
+                let view = RecoveryView {
+                    status: status.clone(),
+                    phase,
+                    message: p.get("message").and_then(Json::as_str).map(str::to_owned),
+                    busy: flag(p, "busy"),
+                };
+                assert_eq!(control_label(&view), text(case, "label"), "{context}");
+                let (blocked, full) = (flag(p, "blocked"), flag(p, "full"));
+                let ours = popover(&view, blocked, full);
+                assert_eq!(
+                    ours.message.as_deref(),
+                    p.get("message").and_then(Json::as_str),
+                    "{context}"
+                );
+                assert_eq!(ours.hint, p.get("hint").and_then(Json::as_str), "{context}");
+                let choices = ours
+                    .choices
+                    .iter()
+                    .map(|c| {
+                        button(
+                            &c.button.label,
+                            !c.button.enabled,
+                            c.button.title.as_deref(),
+                        )
+                    })
+                    .collect::<Vec<Json>>();
+                assert_eq!(
+                    Json::Array(choices),
+                    *get(p, "choices"),
+                    "{context}: choices"
+                );
+                assert_eq!(ours.later.is_some(), flag(p, "later"), "{context}: later");
+                for (ours, key) in [(&ours.toggle, "toggle"), (&ours.clear, "clear")] {
+                    assert_eq!(
+                        button(&ours.label, !ours.enabled, ours.title.as_deref()),
+                        *get(p, key),
+                        "{context}: {key}"
+                    );
+                }
+                let retry = ours.retry.map_or(Json::Null, |r| {
+                    Json::Array(vec![r.label.as_str().into(), (!r.enabled).into()])
+                });
+                assert_eq!(retry, *get(p, "retry"), "{context}: retry");
+                let note = notice(&view, blocked).map_or(Json::Null, |n| {
+                    button(&n.label, !n.enabled, n.title.as_deref())
+                });
+                assert_eq!(note, *get(p, "notice"), "{context}: notice");
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct Tab {
+        id: u64,
+        revision: u64,
+        untitled: bool,
+        text: String,
+        disk: String,
+    }
+
+    /// The fake editor and bridge of the reference scenario.
+    struct EditorHost {
+        tabs: Vec<Tab>,
+        disk_version: u64,
+        busy: bool,
+        connected: bool,
+        now: u64,
+        revisions: u64,
+        held: VecDeque<(Call, Json)>,
+        feedback: Vec<&'static str>,
+    }
+
+    impl EditorHost {
+        fn observed(&self) -> Vec<ObservedTab<'_>> {
+            self.tabs
+                .iter()
+                .map(|t| ObservedTab {
+                    id: DocumentId(t.id),
+                    revision: t.revision,
+                    untitled: t.untitled,
+                    text: &t.text,
+                    disk: &t.disk,
+                    detached: false,
+                })
+                .collect()
+        }
+        fn with_facts<R>(&self, run: impl FnOnce(&EditorFacts) -> R) -> R {
+            let tabs = self.observed();
+            run(&EditorFacts {
+                tabs: &tabs,
+                disk_version: self.disk_version,
+                busy: self.busy,
+                locked: false,
+            })
+        }
+        fn observe(&self, machine: &mut EditorRecovery) -> Option<Call> {
+            if !self.connected {
+                return None;
+            }
+            self.with_facts(|facts| machine.observe(facts, self.now))
+        }
+    }
+
+    fn drafts_out(drafts: &[Draft]) -> Json {
+        Json::Array(
+            drafts
+                .iter()
+                .map(|d| {
+                    Json::Array(vec![
+                        (d.id.0 as f64).into(),
+                        (d.revision as f64).into(),
+                        d.text.as_str().into(),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    /// Answers `call` and everything it leads to with the logged replies.
+    fn dispatch(
+        machine: &mut EditorRecovery,
+        host: &mut EditorHost,
+        call: Option<Call>,
+        logged: &mut VecDeque<Json>,
+        context: &str,
+    ) {
+        let mut queue: VecDeque<Call> = call.into_iter().collect();
+        while let Some(call) = queue.pop_front() {
+            let entry = logged
+                .pop_front()
+                .unwrap_or_else(|| panic!("{context}: an unexpected call {call:?}"));
+            let op = text(&entry, "op");
+            let reply = entry.get("reply").cloned().unwrap_or(Json::Null);
+            let next = match call {
+                Call::Read(ticket) => {
+                    assert_eq!(op, "read", "{context}");
+                    host.with_facts(|facts| {
+                        machine.read_done(ticket, reply_of(&reply), facts, host.now)
+                    })
+                }
+                Call::Snapshot(ticket) => {
+                    assert_eq!(op, "snapshot", "{context}");
+                    assert_eq!(ticket.epoch, text(&entry, "epoch"), "{context}");
+                    assert_eq!(ticket.sequence as f64, num(&entry, "sequence"), "{context}");
+                    assert_eq!(
+                        drafts_out(&ticket.drafts),
+                        *get(&entry, "drafts"),
+                        "{context}: drafts"
+                    );
+                    if flag(&entry, "held") {
+                        host.held.push_back((Call::Snapshot(ticket), reply));
+                        None
+                    } else {
+                        let next = host.with_facts(|facts| {
+                            machine.snapshot_done(ticket, reply_of(&reply), facts, host.now)
+                        });
+                        host.feedback.extend(next.feedback);
+                        next.call
+                    }
+                }
+                Call::Configure(ticket) => {
+                    assert_eq!(
+                        op,
+                        if ticket.clears() {
+                            "clear"
+                        } else {
+                            "configure"
+                        },
+                        "{context}"
+                    );
+                    assert_eq!(ticket.epoch, text(&entry, "epoch"), "{context}");
+                    if !ticket.clears() {
+                        assert_eq!(
+                            Some(ticket.enabled),
+                            get(&entry, "enabled").as_bool(),
+                            "{context}"
+                        );
+                    }
+                    host.with_facts(|facts| {
+                        machine.configure_done(ticket, reply_of(&reply), facts, host.now)
+                    })
+                }
+                Call::Restore(ticket) => {
+                    assert_eq!(op, "restore", "{context}");
+                    assert_eq!(ticket.epoch, text(&entry, "epoch"), "{context}");
+                    assert_eq!(ticket.key, text(&entry, "key"), "{context}");
+                    let result = get(&reply, "result");
+                    let mut recovered = None;
+                    if flag(result, "ok")
+                        && let Some(document) = result.get("document")
+                    {
+                        let (id, revision) =
+                            (num(document, "id") as u64, num(document, "revision") as u64);
+                        host.tabs.push(Tab {
+                            id,
+                            revision,
+                            untitled: true,
+                            text: String::new(),
+                            disk: String::new(),
+                        });
+                        queue.extend(host.observe(machine));
+                        // `adoptRecoveredText`.
+                        let adopted = text(&reply, "text").to_owned();
+                        let tab = host.tabs.iter_mut().find(|t| t.id == id).unwrap();
+                        tab.text = adopted.clone();
+                        queue.extend(host.observe(machine));
+                        recovered = Some(Draft {
+                            id: DocumentId(id),
+                            revision,
+                            text: adopted,
+                        });
+                    }
+                    host.with_facts(|facts| {
+                        machine.restore_opened(ticket, recovered, facts, host.now)
+                    })
+                }
+            };
+            queue.extend(next);
+        }
+    }
+
+    #[test]
+    fn editor_scenarios_match() {
+        let f = fixture("recovery.json");
+        let mut events = 0;
+        for scenario in array(&f, "editor") {
+            let name = text(scenario, "name");
+            let mut machine = EditorRecovery::new();
+            let mut host = EditorHost {
+                tabs: Vec::new(),
+                disk_version: 0,
+                busy: false,
+                connected: false,
+                now: 0,
+                revisions: 100,
+                held: VecDeque::new(),
+                feedback: Vec::new(),
+            };
+            for (n, step) in array(scenario, "steps").iter().enumerate() {
+                let event = text(step, "event");
+                let context = format!("{name} event {n} ({event})");
+                let mut logged: VecDeque<Json> = array(step, "calls").iter().cloned().collect();
+                if let Some(at) = step.get("at").and_then(Json::as_f64) {
+                    host.now = at as u64;
+                }
+                let tab_id = step.get("id").and_then(Json::as_f64).map(|i| i as u64);
+                let call = match event {
+                    "connect" => {
+                        host.connected = true;
+                        Some(machine.connect())
+                    }
+                    "disconnect" => {
+                        host.connected = false;
+                        machine.disconnect();
+                        None
+                    }
+                    "open" => {
+                        host.revisions += 1;
+                        host.tabs.push(Tab {
+                            id: tab_id.unwrap(),
+                            revision: host.revisions,
+                            untitled: flag(step, "untitled"),
+                            text: text(step, "text").to_owned(),
+                            disk: text(step, "disk").to_owned(),
+                        });
+                        host.observe(&mut machine)
+                    }
+                    "edit" => {
+                        let tab = host.tabs.iter_mut().find(|t| Some(t.id) == tab_id).unwrap();
+                        tab.text = text(step, "text").to_owned();
+                        host.observe(&mut machine)
+                    }
+                    "save" => {
+                        host.revisions += 1;
+                        let revision = host.revisions;
+                        let tab = host.tabs.iter_mut().find(|t| Some(t.id) == tab_id).unwrap();
+                        tab.disk = tab.text.clone();
+                        tab.untitled = false;
+                        tab.revision = revision;
+                        host.disk_version += 1;
+                        host.observe(&mut machine)
+                    }
+                    "close" => {
+                        host.tabs.retain(|t| Some(t.id) != tab_id);
+                        host.disk_version += 1;
+                        host.observe(&mut machine)
+                    }
+                    "busy" => {
+                        host.busy = flag(step, "value");
+                        host.observe(&mut machine)
+                    }
+                    "tick" => {
+                        let to = num(step, "to") as u64;
+                        while let Some(deadline) = machine.deadline().filter(|d| *d <= to) {
+                            host.now = deadline;
+                            let call = machine.flush();
+                            dispatch(&mut machine, &mut host, call, &mut logged, &context);
+                        }
+                        host.now = to;
+                        None
+                    }
+                    "configure" => {
+                        let action = match text(step, "action") {
+                            "toggle" => ConfigureAction::Toggle,
+                            _ => ConfigureAction::Clear,
+                        };
+                        host.with_facts(|facts| machine.configure(action, facts))
+                    }
+                    "retry" => host.with_facts(|facts| machine.retry(facts)),
+                    "restore" => {
+                        let key = text(step, "key").to_owned();
+                        host.with_facts(|facts| machine.restore(&key, facts))
+                    }
+                    "release" => match host.held.pop_front() {
+                        Some((Call::Snapshot(ticket), reply)) => {
+                            let next = host.with_facts(|facts| {
+                                machine.snapshot_done(ticket, reply_of(&reply), facts, host.now)
+                            });
+                            host.feedback.extend(next.feedback);
+                            next.call
+                        }
+                        _ => None,
+                    },
+                    other => panic!("{context}: {other}"),
+                };
+                dispatch(&mut machine, &mut host, call, &mut logged, &context);
+                assert!(logged.is_empty(), "{context}: calls not made {logged:?}");
+                let view = machine.view();
+                assert_eq!(view.phase.key(), text(step, "phase"), "{context}: phase");
+                assert_eq!(
+                    view.message.as_deref(),
+                    get(step, "message").as_str(),
+                    "{context}: message"
+                );
+                assert_eq!(view.busy, flag(step, "busy"), "{context}: busy");
+                assert_eq!(
+                    view.status.as_ref().map_or(Json::Null, status_out),
+                    *get(step, "status"),
+                    "{context}: status"
+                );
+                assert_eq!(
+                    machine.deadline().map(|d| d as f64),
+                    get(step, "deadline").as_f64(),
+                    "{context}: deadline"
+                );
+                assert_eq!(
+                    drafts_out(machine.pending()),
+                    *get(step, "pending"),
+                    "{context}: pending"
+                );
+                let feedback: Vec<Json> = host.feedback.drain(..).map(Json::from).collect();
+                assert_eq!(
+                    Json::Array(feedback),
+                    *get(step, "feedback"),
+                    "{context}: feedback"
+                );
+                events += 1;
+            }
+        }
+        assert!(events >= 90, "{events}");
+    }
+}

@@ -4,89 +4,78 @@
 //! - [`buffer`]: the LF-only text with line starts indexed in UTF-8 and UTF-16 units.
 //! - [`words`]: character classes, word motions and visible columns (Monaco's rules).
 //! - [`history`]: undo and redo with typing-run grouping.
-//! - [`state`]: the pure editing model: selection, motions and every editing command.
+//! - [`state`]: the pure model: the shared [`Document`], one view's [`Cursors`] and the
+//!   [`Commands`] over both (`commands`, `lines` and `select` implement them).
+//! - [`syntax`]: project-owned line tokenizers per [`Language`] and the incremental
+//!   [`Highlighter`].
+//! - [`search`]: literal search (case, whole words) for the multi-cursor commands.
+//! - [`find`]: the find widget's search and replace (literal or regular expression).
 //! - [`style`]: font, metrics and colours (from the GeppUI theme by default).
 //! - [`view`]: the GPUI view [`CodeEditor`] and its [`CodeEditorEvent`]s.
 //!
 //! Offsets are UTF-8 bytes of the LF text. The text never holds CR: inserted text is
 //! normalized, so a host that keeps other line endings maps them itself. Displayed columns
 //! count UTF-16 units from 1, as Monaco reports them.
+//!
+//! # Views of one document
+//!
+//! [`CodeEditor::new`] creates a document with one view; [`CodeEditor::shared_view`] adds a
+//! view of the same document (Monaco's model shown in two editor groups). The views share
+//! the text, the undo history, the versions, the indentation, the editing mode, the language
+//! and the highlighting; each has its own selections, scroll, focus and find widget. An edit
+//! in one view moves the other views' selections through it.
+//!
+//! # Change contract
+//!
+//! Every text change emits exactly one [`CodeEditorEvent::Changed`], from the view that
+//! made it (typing, a command, the clipboard, IME, undo, redo); the other views of the same
+//! document emit nothing for it (they only report [`CodeEditorEvent::SelectionChanged`]).
+//! Programmatic [`CodeEditor::set_text`] emits no change.
+//!
+//! An [`EditorChange`] carries:
+//! - `edits`: one [`TextEdit`] per replaced range. With one cursor and for most commands
+//!   there is exactly one, as before. With several cursors (or for commands that touch
+//!   several lines, such as comment toggles and indentation) there may be more. They never
+//!   overlap and come in **descending** order of `range.start`, and every `range` is read in
+//!   the text *before* the change. Because of the order, applying them one after another,
+//!   each to the text the previous one left, gives the same result.
+//! - `version`: grows by exactly one per change.
+//! - `alternative_version`: Monaco's alternative version id (equal for equal texts reached
+//!   through undo and redo).
+//!
+//! An undo or redo of a multi-cursor step is one change with as many edits.
+//!
+//! # Multiple cursors
+//!
+//! A view holds one or more selections; the first is the primary one (the status bar's
+//! position, the platform IME's selection, the reveal target). Typing, deletion, Enter, Tab,
+//! clipboard, motions and their Shift extension apply to every selection, and overlapping
+//! selections merge. IME composition applies to the primary selection only: the other
+//! selections follow its edits without receiving the composed text.
 pub mod buffer;
+mod commands;
+pub mod find;
 pub mod history;
+mod lines;
+pub mod search;
+mod select;
 pub mod state;
 pub mod style;
+pub mod syntax;
 pub mod view;
 pub mod words;
 
 pub use buffer::{Point, TextBuffer};
+pub use find::{FindOptions, Matcher};
 pub use history::EditKind;
+pub use select::MAX_OCCURRENCES;
 pub use state::{
-    ChangeKind, Clip, Editing, EditorChange, EditorState, Indent, Motion, Position, Selection,
-    TextEdit, detect_indent,
+    ChangeKind, Clip, Commands, Cursors, Document, Editing, EditorChange, EditorState, Indent,
+    Motion, Position, Selection, TextEdit, detect_indent,
 };
-pub use style::{EditorColors, EditorStyle};
+pub use style::{EditorColors, EditorStyle, SyntaxColors};
+pub use syntax::{Highlighter, Language, LineState, Token, TokenKind, tokenize_line};
 pub use view::{CodeEditor, CodeEditorEvent};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Offsets, UTF-16 offsets and displayed Ln/Col on CRLF input with astral characters.
-    #[test]
-    fn offsets_and_positions_on_normalized_text() {
-        let mut s = EditorState::new("a😀b\r\n\r\nx\rlast😀");
-        assert_eq!(s.text(), "a😀b\n\nx\nlast😀");
-        let b = s.buffer();
-        assert_eq!(b.line_count(), 4);
-        let at = |s: &EditorState, offset: usize| {
-            let p = s.position_of(offset);
-            (p.line, p.column)
-        };
-        assert_eq!(at(&s, 5), (1, 4), "after the emoji: 1 + 3 units");
-        assert_eq!(at(&s, 6), (1, 5));
-        assert_eq!(at(&s, 7), (2, 1));
-        assert_eq!(at(&s, 8), (3, 1));
-        assert_eq!(at(&s, s.text().len()), (4, 7));
-        // Offsets inside a character round down; UTF-16 round trips on boundaries.
-        assert_eq!(at(&s, 3), (1, 2));
-        for offset in [0, 1, 5, 6, 7, 8, 9, 10, 14, 18] {
-            assert_eq!(b.from_utf16(b.to_utf16(offset)), offset, "{offset}");
-        }
-        assert_eq!(b.to_utf16(s.text().len()), 14);
-        // After an edit the index still agrees with a fresh one.
-        s.set_selection(7, 7);
-        s.type_text("😀\r\n");
-        assert_eq!(s.text(), "a😀b\n😀\n\nx\nlast😀");
-        assert_eq!(s.position(), Position { line: 3, column: 1 });
-        assert_eq!(s.buffer(), &TextBuffer::new(s.text()));
-    }
-
-    /// A 1 MiB document: edits, a long typing run and its undo stay exact (and quick).
-    #[test]
-    fn a_megabyte_document_edits_and_undoes() {
-        let line = "    let value = compute(alpha, beta); // comment\n";
-        let text = line.repeat(1024 * 1024 / line.len());
-        let mut s = EditorState::new(&text);
-        let started = std::time::Instant::now();
-        let middle = text.len() / 2 / line.len() * line.len() + 20;
-        s.set_selection(middle, middle);
-        for _ in 0..500 {
-            s.type_text("x");
-        }
-        // Enter adds the break and four spaces of indentation; Backspace takes the spaces.
-        s.newline();
-        s.backspace(false);
-        s.move_caret(Motion::DocEnd, false);
-        s.type_text("end");
-        assert_eq!(s.text().len(), text.len() + 504);
-        assert_eq!(
-            s.history().undo_len(),
-            3,
-            "typing and Enter, the backspace, then 'end'"
-        );
-        while s.undo().is_some() {}
-        assert_eq!(s.text(), text);
-        assert_eq!(s.buffer(), &TextBuffer::new(&text));
-        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
-    }
-}
+mod tests;

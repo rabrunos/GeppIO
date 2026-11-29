@@ -1,7 +1,215 @@
-//! How a code editor looks: its monospace font and metrics, and its colours.
+//! How a code editor looks: its monospace font and metrics, its colours, the syntax palette
+//! and the find widget's colours.
 use gpui::{Hsla, SharedString, rgb, rgba};
 
+use super::syntax::{Language, TokenKind};
 use crate::theme::{Theme, ThemeName};
+
+fn hex(value: u32) -> Hsla {
+    rgb(value).into()
+}
+fn hexa(value: u32) -> Hsla {
+    rgba(value).into()
+}
+
+/// Token colours, named after the Monaco theme rules they follow (`vs` and `vs-dark`), plus
+/// calls and properties, which Monaco leaves plain, in VS Code's default colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyntaxColors {
+    pub comment: Hsla,
+    pub string: Hsla,
+    pub escape: Hsla,
+    pub number: Hsla,
+    pub keyword: Hsla,
+    pub type_name: Hsla,
+    pub function: Hsla,
+    pub property: Hsla,
+    pub operator: Hsla,
+    pub tag: Hsla,
+    pub attribute: Hsla,
+    pub attribute_value: Hsla,
+    pub html_delimiter: Hsla,
+    pub constant: Hsla,
+    pub regex: Hsla,
+    pub variable: Hsla,
+    pub meta: Hsla,
+    pub json_key: Hsla,
+    pub json_value: Hsla,
+}
+
+impl SyntaxColors {
+    /// Close to Monaco's `vs` (light) and `vs-dark` token colours.
+    pub fn monaco(name: ThemeName) -> Self {
+        match name {
+            ThemeName::Dark => Self {
+                comment: hex(0x608b4e),
+                string: hex(0xce9178),
+                escape: hex(0xd7ba7d),
+                number: hex(0xb5cea8),
+                keyword: hex(0x569cd6),
+                type_name: hex(0x3dc9b0),
+                function: hex(0xdcdcaa),
+                property: hex(0x9cdcfe),
+                operator: hex(0xdcdcdc),
+                tag: hex(0x569cd6),
+                attribute: hex(0x9cdcfe),
+                attribute_value: hex(0xce9178),
+                html_delimiter: hex(0x808080),
+                constant: hex(0x569cd6),
+                regex: hex(0xb46695),
+                variable: hex(0x74b0df),
+                meta: hex(0xcc6666),
+                json_key: hex(0x9cdcfe),
+                json_value: hex(0xce9178),
+            },
+            ThemeName::Light => Self {
+                comment: hex(0x008000),
+                string: hex(0xa31515),
+                escape: hex(0xee0000),
+                number: hex(0x098658),
+                keyword: hex(0x0000ff),
+                type_name: hex(0x008080),
+                function: hex(0x795e26),
+                property: hex(0x001080),
+                operator: hex(0x000000),
+                tag: hex(0x800000),
+                attribute: hex(0xff0000),
+                attribute_value: hex(0x0451a5),
+                html_delimiter: hex(0x383838),
+                constant: hex(0x0000ff),
+                regex: hex(0x800000),
+                variable: hex(0x001188),
+                meta: hex(0x808080),
+                json_key: hex(0xa31515),
+                json_value: hex(0x0451a5),
+            },
+        }
+    }
+
+    /// The colour of `kind` in `language` (`text` for plain emphasis); JSON, CSS, HTML, YAML
+    /// and Markdown use Monaco's language-specific rules.
+    pub fn color(&self, language: Language, kind: TokenKind, text: Hsla) -> Hsla {
+        use Language as L;
+        use TokenKind as K;
+        match (language, kind) {
+            (L::Json, K::Property) => self.json_key,
+            (L::Json, K::String | K::Constant) => self.json_value,
+            (L::Css, K::Constant | K::Function) => self.attribute_value,
+            (L::Html, K::String) => self.attribute_value,
+            (L::Html, K::Operator) => self.html_delimiter,
+            (L::Yaml, K::Property) => self.type_name,
+            (L::Yaml, K::Constant) => self.keyword,
+            (_, K::Comment) => self.comment,
+            (_, K::String | K::Link) => self.string,
+            (_, K::Escape) => self.escape,
+            (_, K::Number) => self.number,
+            (_, K::Keyword | K::Heading) => self.keyword,
+            (_, K::Type) => self.type_name,
+            (_, K::Function) => self.function,
+            (_, K::Property) => self.property,
+            (_, K::Operator) => self.operator,
+            (_, K::Tag) => self.tag,
+            (_, K::Attribute) => self.attribute,
+            (_, K::Constant) => self.constant,
+            (_, K::Regex) => self.regex,
+            (_, K::Variable | K::Code) => self.variable,
+            (_, K::Meta) => self.meta,
+            (_, K::Emphasis | K::Strong) => text,
+        }
+    }
+}
+
+/// Colours of the find widget (Monaco's `editorWidget`, `input` and `inputOption` colours).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetColors {
+    pub background: Hsla,
+    pub foreground: Hsla,
+    /// The 2px edge on the widget's left (its resize sash).
+    pub sash: Hsla,
+    pub shadow: Hsla,
+    pub input_background: Hsla,
+    pub input_foreground: Hsla,
+    pub input_placeholder: Hsla,
+    /// The focused input's outline.
+    pub focus_border: Hsla,
+    pub option_active_background: Hsla,
+    pub option_active_border: Hsla,
+    pub option_active_foreground: Hsla,
+    pub option_hover: Hsla,
+    pub toolbar_hover: Hsla,
+    pub icon: Hsla,
+    pub disabled: Hsla,
+    pub error_foreground: Hsla,
+    pub error_border: Hsla,
+}
+
+impl WidgetColors {
+    pub fn monaco(name: ThemeName) -> Self {
+        match name {
+            ThemeName::Dark => Self {
+                background: hex(0x252526),
+                foreground: hex(0xcccccc),
+                sash: hex(0x474747),
+                shadow: hexa(0x0000005c),
+                input_background: hex(0x3c3c3c),
+                input_foreground: hex(0xcccccc),
+                input_placeholder: hexa(0xcccccc80),
+                focus_border: hex(0x007fd4),
+                option_active_background: hexa(0x007fd466),
+                option_active_border: hex(0x007acc),
+                option_active_foreground: hex(0xffffff),
+                option_hover: hexa(0x5a5d5e80),
+                toolbar_hover: hexa(0x5a5d5e50),
+                icon: hex(0xcccccc),
+                disabled: hexa(0xcccccc80),
+                error_foreground: hex(0xf48771),
+                error_border: hex(0xbe1100),
+            },
+            ThemeName::Light => Self {
+                background: hex(0xf3f3f3),
+                foreground: hex(0x616161),
+                sash: hex(0xd5d5d5),
+                shadow: hexa(0x00000029),
+                input_background: hex(0xffffff),
+                input_foreground: hex(0x616161),
+                input_placeholder: hexa(0x61616180),
+                focus_border: hex(0x0090f1),
+                option_active_background: hexa(0x0090f133),
+                option_active_border: hex(0x007acc),
+                option_active_foreground: hex(0x000000),
+                option_hover: hexa(0xb8b8b850),
+                toolbar_hover: hexa(0xb8b8b850),
+                icon: hex(0x616161),
+                disabled: hexa(0x61616180),
+                error_foreground: hex(0xa1260d),
+                error_border: hex(0xbe1100),
+            },
+        }
+    }
+
+    /// From the GeppUI tokens of `theme`.
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            background: theme.elevated,
+            foreground: theme.text,
+            sash: theme.border,
+            shadow: theme.shadow_popover.color,
+            input_background: theme.input,
+            input_foreground: theme.text,
+            input_placeholder: theme.text_muted,
+            focus_border: theme.ring,
+            option_active_background: theme.ring.opacity(0.3),
+            option_active_border: theme.ring,
+            option_active_foreground: theme.text,
+            option_hover: theme.control_hover,
+            toolbar_hover: theme.control_hover,
+            icon: theme.text_muted,
+            disabled: theme.text_muted.opacity(0.5),
+            error_foreground: theme.destructive,
+            error_border: theme.destructive,
+        }
+    }
+}
 
 /// Colours of the editing surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,16 +229,22 @@ pub struct EditorColors {
     pub cursor: Hsla,
     pub scrollbar_thumb: Hsla,
     pub scrollbar_thumb_hover: Hsla,
-}
-
-fn hex(value: u32) -> Hsla {
-    rgb(value).into()
+    /// The current find match and the other matches.
+    pub find_match: Hsla,
+    pub find_match_highlight: Hsla,
+    /// The whole lines of the current find match.
+    pub range_highlight: Hsla,
+    /// Find in Selection's scope.
+    pub find_scope: Hsla,
+    pub syntax: SyntaxColors,
+    pub widget: WidgetColors,
 }
 
 impl EditorColors {
     /// From the GeppUI tokens of `theme`: the surface, its text, muted gutter numbers, a
     /// ring-tinted selection and the GeppUI scrollbar thumb.
     pub fn from_theme(theme: &Theme) -> Self {
+        let monaco = Self::monaco(theme.name);
         Self {
             background: theme.surface,
             text: theme.text,
@@ -44,11 +258,15 @@ impl EditorColors {
             cursor: theme.text,
             scrollbar_thumb: theme.scroll_thumb,
             scrollbar_thumb_hover: theme.scroll_thumb_hover,
+            widget: WidgetColors::from_theme(theme),
+            ..monaco
         }
     }
 
     /// Monaco's built-in `vs` (light) and `vs-dark` palettes.
     pub fn monaco(name: ThemeName) -> Self {
+        let syntax = SyntaxColors::monaco(name);
+        let widget = WidgetColors::monaco(name);
         match name {
             ThemeName::Dark => Self {
                 background: hex(0x1e1e1e),
@@ -61,8 +279,14 @@ impl EditorColors {
                 selection: hex(0x264f78),
                 inactive_selection: hex(0x3a3d41),
                 cursor: hex(0xaeafad),
-                scrollbar_thumb: rgba(0x79797966).into(),
-                scrollbar_thumb_hover: rgba(0x646464b3).into(),
+                scrollbar_thumb: hexa(0x79797966),
+                scrollbar_thumb_hover: hexa(0x646464b3),
+                find_match: hex(0x515c6a),
+                find_match_highlight: hexa(0xea5c0055),
+                range_highlight: hexa(0xffffff0b),
+                find_scope: hexa(0x3a3d4166),
+                syntax,
+                widget,
             },
             ThemeName::Light => Self {
                 background: hex(0xfffffe),
@@ -75,8 +299,14 @@ impl EditorColors {
                 selection: hex(0xadd6ff),
                 inactive_selection: hex(0xe5ebf1),
                 cursor: hex(0x000000),
-                scrollbar_thumb: rgba(0x64646466).into(),
-                scrollbar_thumb_hover: rgba(0x646464b3).into(),
+                scrollbar_thumb: hexa(0x64646466),
+                scrollbar_thumb_hover: hexa(0x646464b3),
+                find_match: hex(0xa8ac94),
+                find_match_highlight: hexa(0xea5c0055),
+                range_highlight: hexa(0xfdff0033),
+                find_scope: hexa(0xb4b4b44d),
+                syntax,
+                widget,
             },
         }
     }
@@ -103,8 +333,10 @@ pub struct EditorStyle {
 }
 
 impl Default for EditorStyle {
-    /// Monaco as the reference configures it: Consolas 14px, 19px lines (14 × 1.35), five
-    /// number digits, a 2px caret and 14/12px scrollbars.
+    /// Monaco as the reference configures it: Consolas 14px, 19px lines (14 × 1.35), no
+    /// glyph margin, five number digits (`lineNumbersMinChars`) ending at the margin, then
+    /// 26px of line decorations (`lineDecorationsWidth` 10 plus 16 for folding) before the
+    /// text, a 2px caret and 14/12px scrollbars.
     fn default() -> Self {
         Self {
             font_family: "Consolas".into(),
@@ -113,7 +345,7 @@ impl Default for EditorStyle {
             line_height: 19.0,
             line_numbers: true,
             min_number_digits: 5,
-            gutter_before: 18.0,
+            gutter_before: 0.0,
             gutter_after: 26.0,
             cursor_width: 2.0,
             vertical_scrollbar: 14.0,
@@ -154,5 +386,43 @@ mod tests {
                 .current_line_border
                 .is_some()
         );
+    }
+
+    #[test]
+    fn syntax_colours_follow_monaco_rules() {
+        let light = SyntaxColors::monaco(ThemeName::Light);
+        let dark = SyntaxColors::monaco(ThemeName::Dark);
+        let text = hex(0);
+        // Markdown headings are keywords; JSON keys and values swap red and blue in light.
+        assert_eq!(
+            dark.color(Language::Markdown, TokenKind::Heading, text),
+            hex(0x569cd6)
+        );
+        assert_eq!(
+            light.color(Language::Markdown, TokenKind::Heading, text),
+            hex(0x0000ff)
+        );
+        assert_eq!(
+            light.color(Language::Json, TokenKind::Property, text),
+            hex(0xa31515)
+        );
+        assert_eq!(
+            light.color(Language::Json, TokenKind::String, text),
+            hex(0x0451a5)
+        );
+        assert_eq!(
+            light.color(Language::TypeScript, TokenKind::String, text),
+            hex(0xa31515)
+        );
+        assert_eq!(
+            dark.color(Language::Markdown, TokenKind::Emphasis, text),
+            text
+        );
+        for kind in [TokenKind::Comment, TokenKind::Keyword, TokenKind::String] {
+            assert_ne!(
+                light.color(Language::Rust, kind, text),
+                dark.color(Language::Rust, kind, text)
+            );
+        }
     }
 }

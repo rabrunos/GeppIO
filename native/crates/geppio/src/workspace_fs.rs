@@ -29,9 +29,19 @@ use std::path::{Path, PathBuf};
 use geppio_core::workspace::{self, Invalid, WorkspaceRecord, WorkspaceState};
 
 /// The identity, link count, size, write time, change time and attributes of a regular
-/// file, compared on the path and on the open handle (the reference's `statKey`).
+/// file, compared on the path and on the open handle (the reference's `statKey`). Also the
+/// witness of the draft recovery slots ([`crate::draft_fs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Stat(String);
+pub(crate) struct Stat(String);
+
+impl Stat {
+    /// Whether both stats name the same file (volume, file index and creation time), even
+    /// after a rename changed its other fields.
+    pub(crate) fn same_file(&self, other: &Stat) -> bool {
+        let identity = |s: &Stat| s.0.splitn(4, ':').take(3).collect::<Vec<_>>().join(":");
+        identity(self) == identity(other)
+    }
+}
 
 /// What a read observed: absent, or the file's stat and its bytes (`None` for an oversized
 /// file read for "Esquecer", which is never read).
@@ -43,9 +53,11 @@ struct Witness {
 
 /// The profile folder as one read saw it: its canonical path and its ancestors' identities.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Folder {
-    canonical: PathBuf,
+pub(crate) struct Folder {
+    pub(crate) canonical: PathBuf,
     chain: String,
+    /// The folder's own identity (the chain's first entry), to pin it during a write.
+    pub(crate) identity: crate::platform::Identity,
 }
 
 /// One read of the session file.
@@ -57,7 +69,7 @@ struct Raw {
 
 /// The file cannot be confirmed (any IO failure, link, change or invalid content).
 #[derive(Debug)]
-struct Failed;
+pub(crate) struct Failed;
 
 /// The remembered project: the core state plus the witness of the file and the profile.
 #[derive(Clone, Debug)]
@@ -90,7 +102,7 @@ fn key_of(stamp: crate::platform::Stamp, meta: &std::fs::Metadata) -> Stat {
 
 /// `lstat` of a session file: `Ok(None)` when it does not exist; a link, a non-regular file
 /// or a hard-linked file is refused.
-fn stat_path(path: &Path) -> Result<Option<(Stat, u64)>, Failed> {
+pub(crate) fn stat_path(path: &Path) -> Result<Option<(Stat, u64)>, Failed> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -107,14 +119,52 @@ fn stat_path(path: &Path) -> Result<Option<(Stat, u64)>, Failed> {
 }
 
 /// `fstat` of an open session file.
-fn stat_handle(file: &std::fs::File) -> Result<Stat, Failed> {
+pub(crate) fn stat_handle(file: &std::fs::File) -> Result<Stat, Failed> {
     let meta = file.metadata().map_err(|_| Failed)?;
     let stamp = crate::platform::handle_stamp(file).ok_or(Failed)?;
     Ok(key_of(stamp, &meta))
 }
 
+/// `profileDirectory`: every ancestor that exists must be a plain directory (not a link or
+/// junction) before anything is created; the folder is then created when missing, and it
+/// and every ancestor must be a plain directory. Their identities form the chain, and the
+/// canonical path is where the files live.
+pub(crate) fn profile_folder(profile: Option<&Path>) -> Result<Folder, Failed> {
+    let profile = profile.ok_or(Failed)?;
+    if !profile.is_absolute() {
+        return Err(Failed);
+    }
+    for ancestor in profile.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(Failed),
+        }
+    }
+    std::fs::create_dir_all(profile).map_err(|_| Failed)?;
+    let mut chain = Vec::new();
+    let mut identity = None;
+    for ancestor in profile.ancestors() {
+        let meta = std::fs::symlink_metadata(ancestor).map_err(|_| Failed)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(Failed);
+        }
+        let id = crate::platform::file_identity(ancestor.to_str().ok_or(Failed)?).ok_or(Failed)?;
+        identity.get_or_insert(id);
+        chain.push(format!(
+            "{}:{}:{}",
+            id.volume_serial, id.file_index, id.creation_time
+        ));
+    }
+    Ok(Folder {
+        canonical: std::fs::canonicalize(profile).map_err(|_| Failed)?,
+        chain: chain.join("/"),
+        identity: identity.ok_or(Failed)?,
+    })
+}
+
 /// Opens a file as itself (a link is not followed) for reading.
-fn open_read(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_read(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -138,32 +188,8 @@ impl Memory {
         }
     }
 
-    /// `profileDirectory`: the folder is created when missing, then it and every ancestor
-    /// must be a plain directory; their identities form the chain, and the canonical path is
-    /// where the files live.
     fn folder(&self) -> Result<Folder, Failed> {
-        let profile = self.profile.as_deref().ok_or(Failed)?;
-        if !profile.is_absolute() {
-            return Err(Failed);
-        }
-        std::fs::create_dir_all(profile).map_err(|_| Failed)?;
-        let mut chain = Vec::new();
-        for ancestor in profile.ancestors() {
-            let meta = std::fs::symlink_metadata(ancestor).map_err(|_| Failed)?;
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                return Err(Failed);
-            }
-            let id =
-                crate::platform::file_identity(ancestor.to_str().ok_or(Failed)?).ok_or(Failed)?;
-            chain.push(format!(
-                "{}:{}:{}",
-                id.volume_serial, id.file_index, id.creation_time
-            ));
-        }
-        Ok(Folder {
-            canonical: std::fs::canonicalize(profile).map_err(|_| Failed)?,
-            chain: chain.join("/"),
-        })
+        profile_folder(self.profile.as_deref())
     }
 
     /// `raw`: one confirmed read of the session file. `forget` accepts an oversized file
