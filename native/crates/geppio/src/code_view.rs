@@ -1,41 +1,25 @@
-//! GeppIO Code's presentation (reference `apps/GeppIOCode.tsx`) before any document or
-//! terminal session exists:
+//! GeppIO Code's presentation (reference `apps/GeppIOCode.tsx`):
 //! - the activity rail "Atividades do Editor" on the Workbench rail frame;
 //! - the Sidebar panels: the shared Explorer ([`crate::explorer_view`]), project search
 //!   (`search/SearchPanel.tsx`) and Git (`git/GitChanges.tsx`);
 //! - the editor card in Main (`files-editor/FileEditor.tsx`, the live documents of
 //!   [`crate::document_view`]) and the terminal card in the Bottom tray
-//!   (`terminal/TerminalView.tsx`).
+//!   (`terminal/TerminalView.tsx`, the live session of [`crate::terminal_view`]).
 //!
-//! Each panel sits exactly on the Workbench region port it replaces. Controls that need an
-//! editor, a terminal, Git or floating windows are shown in place and disabled.
+//! Each panel sits exactly on the Workbench region port it replaces. Controls that need the
+//! project tools, Git or floating windows are shown in place and disabled.
 use geppio_core::apps::code::{self, CodeActivity, GitMode};
 use geppui::{
-    Metrics, Rect, TextField, Theme, ThemeName, button, checkbox, css_weight, disclosure,
-    icon_button, titled,
+    Metrics, Rect, TextField, Theme, button, checkbox, css_weight, disclosure, icon_button,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder,
 };
 
 use crate::bars::BAR_PITCH;
 use crate::workbench::Workbench;
-
-/// Chromium's `line-height: normal` for Segoe UI.
-fn normal_line(size: f32) -> f32 {
-    (size * 1.33).round()
-}
-
-/// The terminal emulator's background (`terminal/session.ts` themes).
-fn terminal_background(t: &Theme) -> Hsla {
-    if t.name == ThemeName::Dark {
-        gpui::rgb(0x141922).into()
-    } else {
-        gpui::rgb(0xffffff).into()
-    }
-}
 
 /// `.editor-region-panel` / `.direct-file-editor`: a 12px card on the surface colour.
 fn card(m: Metrics, t: Theme) -> Div {
@@ -529,70 +513,19 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// `TerminalView` without a session in the Bottom tray (`.direct-terminal`): every action
-    /// needs the terminal, so all are disabled; the emulator area stays empty.
-    pub(crate) fn code_terminal(&self, m: Metrics, t: Theme) -> AnyElement {
-        // `.terminal-toolbar .ui-button`: 5px side padding and 11px text on the 36px button.
-        let tool = |id: &'static str, label: &'static str, title: Option<&'static str>| {
-            let b = button(id)
-                .label(label)
-                .padding_x(5.0)
-                .text(11.0, 400.0)
-                .disabled(true);
-            match title {
-                Some(title) => b.tooltip(title),
-                None => b,
-            }
-        };
+    /// `TerminalView` in the Bottom tray (`.direct-terminal`): the window's live terminal in a
+    /// card ([`crate::terminal_view`]).
+    pub(crate) fn code_terminal(
+        &mut self,
+        m: Metrics,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = self.terminal_panel(false, m, t, cx);
         card(m, t)
             .id("code-terminal")
-            .role(gpui::Role::Region)
-            .aria_label("Terminal interativo")
             .size_full()
-            .flex()
-            .flex_col()
-            .text_color(t.text)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(m.px(6.0))
-                    .min_h(m.px(28.0))
-                    .overflow_hidden()
-                    .text_size(m.px(11.0))
-                    .line_height(m.px(normal_line(11.0)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(css_weight(700.0))
-                            .child("Terminal"),
-                    )
-                    .child(titled(
-                        div()
-                            .id("code-terminal-phase")
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(code::TERMINAL_NO_SESSION),
-                        "code-terminal-phase",
-                        Some(SharedString::from(code::TERMINAL_NO_SESSION)),
-                    ))
-                    .child(tool("code-terminal-start", "Iniciar terminal", None))
-                    .child(tool(
-                        "code-terminal-copy",
-                        "Copiar",
-                        Some("Copiar seleção (Ctrl+Shift+C). Cole com Ctrl+V."),
-                    ))
-                    .child(tool(
-                        "code-terminal-interrupt",
-                        "Interromper",
-                        Some("Interromper (Ctrl+C)"),
-                    ))
-                    .child(tool("code-terminal-close", "Encerrar", None)),
-            )
-            .child(div().flex_1().min_h_0().bg(terminal_background(&t)))
+            .child(panel)
             .into_any_element()
     }
 }

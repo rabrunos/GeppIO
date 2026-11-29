@@ -2,6 +2,34 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.115] — 2026-11-29
+
+- **Native host: the terminal (D2a, #75).** One new dependency, `alacritty_terminal` `=0.26.0` (default features off; adoption record on #75), used only for the grid and parser.
+  - **Session:** one PowerShell per window over a project-owned ConPTY in `platform.rs` (kernel32 only, never `conpty.dll`).
+    - pwsh 7, else Windows PowerShell, never `PATH`;
+    - the reference's fixed arguments (no profile, PSReadLine history off);
+    - an explicit environment without the test hooks, the hidden drive variables or the inherited `PSModulePath`;
+    - the project folder as the working directory, else home.
+  - **Controls:**
+    - "Iniciar/Reiniciar terminal", "Copiar" (Ctrl+Shift+C), "Interromper" (Ctrl+C) and "Encerrar";
+    - the reference phases and labels (e.g. "Terminal: encerrado pelo usuário (-1073741510)", "Terminal: falha (3)");
+    - the status bar button with the failure colour;
+    - "Mostrar Terminal" focuses the terminal.
+  - **Emulation:** the 16, 256 and truecolor palettes, the reference xterm theme, a block or hollow cursor, scrollback (2,000 lines), selection, bracketed paste and the xterm key encoding.
+  - **Placement:** GeppIO Code's Bottom card is live, and the "Terminal" widget (`host:terminal`, category "Terminal & Tarefas") is in the catalog. Both share one session and can be maximized.
+  - **Limits:** the input budget (64K/s) also covers emulator replies, the output ring is bounded, and the writer queue is bounded and never blocks.
+  - **Independent security review:** no High.
+    - Fixed: the Medium (a wheel delta in alternate-screen mode could abort the host) and every Low:
+      - reply budget and bounded queue;
+      - explicit dispose on quit and window close;
+      - pseudoconsole close off the UI thread;
+      - `=X:` variables;
+      - the `PSModulePath` collision;
+      - re-normalized start folders;
+      - pointer provenance;
+      - the error code read order;
+      - a `check-modules` rule against alacritty's tty.
+
 ## [0.1.0-alpha.114] — 2026-11-29
 
 - **Native host: editor v2 (D1b-2, #75).** One new direct dependency, `regex` (adoption record on #75; already in the graph through GPUI).

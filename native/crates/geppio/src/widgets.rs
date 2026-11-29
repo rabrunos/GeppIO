@@ -22,22 +22,25 @@ pub const DEMO: [(&str, &str); 7] = [
 pub const FILE_EXPLORER: &str = "file-explorer";
 /// The render key of the host file editor widget (`host:file-editor`).
 pub const FILE_EDITOR: &str = "file-editor";
+/// The render key of the host terminal widget (`host:terminal`).
+pub const TERMINAL: &str = "terminal";
 
 /// What this host draws for a widget type: a demo fixture, or a host widget it renders
-/// itself (the Explorer, the file editor). Other host and plugin types (no fixture) are not
+/// itself (the Explorer, the file editor, the terminal). Other host and plugin types (no fixture) are not
 /// placeable here yet; the core keeps `fixture: None` for every real widget, so this key
 /// lives on the app side.
 pub fn render_key(t: &geppio_core::workbench::WidgetType) -> Option<String> {
     t.fixture.clone().or_else(|| match t.id.as_str() {
         "host:file-explorer" => Some(FILE_EXPLORER.to_owned()),
         "host:file-editor" => Some(FILE_EDITOR.to_owned()),
+        "host:terminal" => Some(TERMINAL.to_owned()),
         _ => None,
     })
 }
 
 /// Whether the host draws this render key's content itself (it scrolls itself).
 pub fn host_drawn(key: &str) -> bool {
-    key == FILE_EXPLORER || key == FILE_EDITOR
+    key == FILE_EXPLORER || key == FILE_EDITOR || key == TERMINAL
 }
 
 pub fn title(id: &str) -> &'static str {
@@ -46,6 +49,9 @@ pub fn title(id: &str) -> &'static str {
     }
     if id == FILE_EDITOR {
         return "Editor de arquivo";
+    }
+    if id == TERMINAL {
+        return "Terminal";
     }
     DEMO.iter()
         .find(|(k, _)| *k == id)
@@ -416,9 +422,9 @@ pub fn content(
             .into_any_element(),
         "properties" => properties(&k, fit, props, on_props, name, locked).into_any_element(),
         "chart" => chart(&k, compact, fit.tight()).into_any_element(),
-        // The live Explorer and editor are drawn by the workbench; copies (drag picture,
-        // flight) stay empty.
-        FILE_EXPLORER | FILE_EDITOR => div().into_any_element(),
+        // The live Explorer, editor and terminal are drawn by the workbench; copies (drag
+        // picture, flight) stay empty.
+        FILE_EXPLORER | FILE_EDITOR | TERMINAL => div().into_any_element(),
         _ => k.text(13.0, 17.0, 400.0, t.text, "Widget de teste").into_any_element(),
     }
 }

@@ -76,6 +76,44 @@ owns ConPTY handles and attached-console teardown. Detached processes deliberate
 the console are not a general job-management guarantee. No public Worker/process SDK, cross-plugin
 grants, durable history, multiple profiles, SSH, tasks or per-command diagnostics are implemented.
 
+## Native host (GPUI)
+
+The native host keeps one terminal session per window (`native/crates/geppio/src/terminal_view.rs`,
+`terminal_session.rs`), shared by GeppIO Code's Bottom card and the `host:terminal` widget.
+`geppio-core::terminal` holds the pure contract: phases and labels (`terminalLabel`), the toolbar
+rules, the input budget (65,536 UTF-16 units per second), the output ring (262,144 units, 32,768
+per page), the shell paths, the fixed arguments, the environment filter and the xterm key encoding.
+
+- **Process.** A project-owned ConPTY in `platform.rs`, the only FFI file. It uses kernel32 only;
+  `conpty.dll` is never loaded:
+  - `CreatePseudoConsole`;
+  - `CreateProcessW` with an absolute application name (`%ProgramFiles%\PowerShell\7\pwsh.exe`,
+    else `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, never `PATH`), a
+    command line quoted from the reference's fixed arguments (`-NoLogo -NoProfile -NoExit -Command`
+    plus the PSReadLine `SaveNothing` script), an explicit sorted environment block, an explicit
+    working directory and no handle inheritance.
+- **Environment.** It drops:
+  - the reference's keys;
+  - every `GEPPIO_NATIVE_TEST_*` key;
+  - the hidden `=X:` drive variables;
+  - every spelling of `PSModulePath`, which is rebuilt first.
+- **Working directory.** It is the open project's root after a revalidation; a root Win32 would
+  re-normalize (a trailing dot or space, a device name) falls back to home with the reference note.
+- **Lifecycle.**
+  - "Encerrar" closes the pseudoconsole off the UI thread, then waits, then terminates.
+  - The window close and the app quit dispose the session explicitly, so no shell or conhost
+    remains.
+  - Emulator replies share the input budget.
+  - The writer queue is bounded and never blocks the UI.
+  - A wheel turn in alternate-screen mode is clamped to one screen.
+- **Emulation.** `alacritty_terminal` `=0.26.0` (default features off) provides the grid, parser,
+  scrollback (2,000 lines) and selection. Its `tty` and `event_loop` modules are never used, and
+  `tools/check-modules.ts` refuses them in first-party sources. OSC 52 is ignored.
+- **Drawing.** Consolas 13 px drawn with GPUI, the 16 ANSI colours plus 256 and truecolor, the
+  reference's xterm theme for both themes, a block cursor (hollow when unfocused or ended), the
+  selection, Ctrl+Shift+C copy and Ctrl+V paste (bracketed paste strips ESC).
+- **Trace.** The test trace carries the phase, shell name, columns, rows and exit code only.
+
 ## Dependencies and runtime
 
 Owner approval: [Issue #47 decision](https://github.com/rabrunos/GeppIO/issues/47#issuecomment-6882178786).

@@ -10,6 +10,8 @@
 //! - [`explorer`]: the Explorer: name and path rules, ordering, listing budgets, the
 //!   navigation grant behind an injected filesystem, write targets, the shared session and
 //!   the tree.
+//! - [`terminal`]: the first-party terminal's session contract, budgets, launch configuration
+//!   and keyboard encoding (`shared/terminal.ts`, `main/terminal.ts`).
 //! - [`workspace`]: the remembered project file (`workspace-session.v1.json`): schema,
 //!   validation, serialization and the status the project popover shows.
 //!
@@ -32,6 +34,8 @@ pub mod geometry;
 pub mod json;
 pub mod layout;
 pub mod shell;
+/// The first-party terminal: phases, labels, budgets, launch configuration and keys.
+pub mod terminal;
 pub mod workbench;
 pub mod workspace;
 

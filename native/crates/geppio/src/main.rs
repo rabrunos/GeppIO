@@ -26,6 +26,8 @@ mod prefs;
 mod presentations_view;
 mod recovery_view;
 mod regions;
+mod terminal_session;
+mod terminal_view;
 mod widgets;
 mod workbench;
 mod workspace_fs;

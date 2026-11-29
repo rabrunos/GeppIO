@@ -1,6 +1,6 @@
 //! Maximize and restore of a Main widget (reference `workbench/MaximizePresentation.tsx`,
-//! the `maxAction` of `App.tsx` and `WidgetFrame`'s maximize motion), for the Explorer
-//! and file editor widgets, the surfaces this host can show maximized.
+//! the `maxAction` of `App.tsx` and `WidgetFrame`'s maximize motion), for the Explorer,
+//! file editor and terminal widgets, the surfaces this host can show maximized.
 //!
 //! - The frame header's "Maximizar {0}" / "Restaurar {0}" button (`.widget-surface-actions`,
 //!   arrows pointing out/in) shows outside Edit and recovery on a surface the core rule
@@ -29,7 +29,7 @@ use crate::widgets;
 use crate::workbench::Workbench;
 
 /// The widget types this host can show maximized.
-const MAXIMIZE_TYPES: [&str; 2] = ["host:file-explorer", "host:file-editor"];
+const MAXIMIZE_TYPES: [&str; 3] = ["host:file-explorer", "host:file-editor", "host:terminal"];
 
 /// The maximize presentation of this window.
 #[derive(Default)]
@@ -228,6 +228,8 @@ impl Workbench {
         let content = if frame.fixture == widgets::FILE_EDITOR {
             self.document_card(shown.w - 2.0, false, m, t, window, cx)
                 .into_any_element()
+        } else if frame.fixture == widgets::TERMINAL {
+            self.terminal_panel(false, m, t, cx)
         } else {
             self.explorer_panel(shown.w - 2.0, shown.h - 2.0 - 42.0, true, false, m, t, cx)
         };

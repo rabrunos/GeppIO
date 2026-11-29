@@ -79,6 +79,8 @@ pub struct Workbench {
     pub(crate) explorer: crate::explorer_view::ExplorerUi,
     /// The documents shared by GeppIO Code's editor and the file editor widget.
     pub(crate) documents: crate::document_view::DocumentUi,
+    /// The terminal shared by GeppIO Code's Bottom card and the terminal widget.
+    pub(crate) terminal: Entity<crate::terminal_view::Terminal>,
     /// The maximized Main surface (presentation only).
     pub(crate) maximize: crate::maximize_view::MaximizeUi,
     /// Header triggers, which regain focus when their panel closes.
@@ -297,6 +299,17 @@ impl Workbench {
         })
         .detach();
         let initial = ShellLayout::compute(1280.0, 800.0, Tracks::default());
+        // One terminal per window; its changes redraw the window (status bar included).
+        let terminal = cx.new(crate::terminal_view::Terminal::new);
+        cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
+        // Every way this window closes ends its shell, whoever still holds the terminal.
+        let closed = (window.window_handle().window_id(), terminal.downgrade());
+        cx.on_window_closed(move |cx, id| {
+            if id == closed.0 {
+                let _ = closed.1.update(cx, |terminal, _| terminal.dispose());
+            }
+        })
+        .detach();
         let mut this = Self {
             focus,
             profile: options.profile.clone(),
@@ -319,6 +332,7 @@ impl Workbench {
                 options.profile.clone(),
                 cx,
             ),
+            terminal,
             maximize: Default::default(),
             triggers: Triggers {
                 plugins: cx.focus_handle(),
@@ -1334,7 +1348,7 @@ impl Workbench {
                 button("terminal")
                     .label("Mostrar Terminal")
                     .disabled(editing)
-                    .on_click(cx.listener(|this, _, _, cx| this.reveal_terminal(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.reveal_terminal(window, cx))),
             )
             // `DraftRecoveryNotice` while the Workbench shows and recovery copies wait.
             .when(!self.code_active(), |el| {
@@ -1730,7 +1744,6 @@ impl Workbench {
     /// The status bar (`StatusBar.tsx`, both experiences): the document and terminal
     /// summaries; the terminal item opens GeppIO Code's terminal like "Mostrar Terminal".
     fn status_bar(&self, c: &Ctx, s: &ShellLayout, cx: &mut Context<Self>) -> Stateful<Div> {
-        use geppio_core::apps::code;
         let (m, t) = (c.m, c.t);
         let gap = if c.r.narrow { 5.0 } else { 10.0 };
         let locked = self.editing();
@@ -1744,12 +1757,15 @@ impl Workbench {
             Some(title.into()),
         );
         let document_items = self.document_status_items(m, t, locked, cx);
-        // `.status-terminal`: a borderless 23px button; its focus outline is 1px inside.
+        let (label, terminal_title, failed) = self.terminal_status(cx);
+        // `.status-terminal`: a borderless 23px button; its focus outline is 1px inside;
+        // `[data-failed="true"]` shows a failure in the danger colour.
         let terminal = geppui::titled(
             div()
                 .id("status-terminal")
                 .role(gpui::Role::Button)
-                .aria_label(code::TERMINAL_NO_SESSION)
+                .aria_label(SharedString::from(label.clone()))
+                .when(failed, |el| el.text_color(Self::terminal_danger()))
                 .when(!locked, |el| el.track_focus(&terminal_focus))
                 .flex()
                 .items_center()
@@ -1761,11 +1777,11 @@ impl Workbench {
                 .focus_visible(move |st| st.border_color(fg))
                 .cursor_pointer()
                 .when(!locked, |el| {
-                    el.on_click(cx.listener(|this, _, _, cx| this.reveal_terminal(cx)))
+                    el.on_click(cx.listener(|this, _, window, cx| this.reveal_terminal(window, cx)))
                 })
-                .child(code::TERMINAL_NO_SESSION),
+                .child(label),
             "status-terminal",
-            Some(code::terminal_title(code::TERMINAL_NO_SESSION, None).into()),
+            Some(terminal_title.into()),
         );
         abs(m, s.status.into())
             .id("status-bar")
@@ -2063,7 +2079,7 @@ impl Render for Workbench {
                             .px(m.px(11.0))
                             .pb(m.px(10.0))
                             .child(if code {
-                                self.code_terminal(m, t)
+                                self.code_terminal(m, t, cx)
                             } else if bottom_frames.is_empty() {
                                 self.empty_region(&c, "bottom", cx).into_any_element()
                             } else {

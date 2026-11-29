@@ -6,7 +6,7 @@ members = ["crates/geppui/board", "crates/geppui/components", "crates/geppio-cor
 exclude = ["examples/geppui-consumer"]
 
 [workspace.package]
-version = "0.1.0-alpha.114"
+version = "0.1.0-alpha.115"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -24,6 +24,9 @@ regex = "=1.13.2"
 geppui-board = { path = "crates/geppui/board" }
 geppui = { path = "crates/geppui/components" }
 geppio-core = { path = "crates/geppio-core" }
+# The terminal's grid and parser only (Term, vte Processor, selection); its tty module is never used.
+# Owner approval recorded on Issue #75.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

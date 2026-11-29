@@ -157,13 +157,14 @@ impl Workbench {
 
     /// "Mostrar Terminal" and the status bar's terminal item (`revealTerminal`): GeppIO Code
     /// with the Bottom at its maximum, saved to the shared layout ("Preferência salva." when
-    /// it changed).
-    pub(crate) fn reveal_terminal(&mut self, cx: &mut Context<Self>) {
+    /// it changed), and the terminal focused. Showing it never starts a shell.
+    pub(crate) fn reveal_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.select_experience(apps::GEPPIO_CODE.id, cx) {
             return;
         }
         let p = self.regions.expand_bottom();
         self.publish(p, cx);
+        self.terminal_focus(window, cx);
         cx.notify();
     }
 

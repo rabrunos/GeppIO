@@ -27,7 +27,7 @@ const nativeDirections: Record<string, string[]> = {
   'geppui-board': [],
   geppui: ['gpui', 'geppui-board', 'regex'],
   'geppio-core': ['serde', 'serde_json', 'geppui-board'],
-  geppio: ['geppui', 'geppio-core', 'gpui', 'gpui_platform', 'serde', 'serde_json'],
+  geppio: ['geppui', 'geppio-core', 'gpui', 'gpui_platform', 'serde', 'serde_json', 'alacritty_terminal'],
   'geppui-consumer': ['geppui', 'gpui', 'gpui_platform']
 }
 /** The single approved git source: GPUI at Zed v1.30.2, pinned by full SHA. */
@@ -174,8 +174,12 @@ export function checkNative(root: string): string[] {
   // geppui-board is the pure layout calculation: it reaches nothing, neither GPUI nor GeppIO.
   for (const target of reaches('geppui-board')) errors.add('geppui-board must not depend on ' + target)
   for (const source of found.sources) {
+    const raw = readFileSync(join(root, source), 'utf8')
+    // alacritty_terminal is approved for its grid and parser only (#75): never its PTY or event loop.
+    if (/alacritty_terminal\s*::\s*(?:\{[^}]*?\b)?(?:tty|event_loop)\b/.test(raw))
+      errors.add('alacritty_terminal::tty and ::event_loop are not approved (grid and parser only): ' + source)
     if (source === NATIVE_FFI_FILE) continue
-    const text = readFileSync(join(root, source), 'utf8').replace(/forbid\(unsafe_code\)/g, '')
+    const text = raw.replace(/forbid\(unsafe_code\)/g, '')
     if (/\bunsafe\b|unsafe_code|#\s*\[\s*link\b|no_mangle|export_name|extern\s+"/.test(text))
       errors.add('unsafe code or FFI outside ' + NATIVE_FFI_FILE + ': ' + source)
   }

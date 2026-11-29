@@ -13,6 +13,7 @@ name = "geppio"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal.workspace = true
 geppui.workspace = true
 geppio-core.workspace = true
 gpui.workspace = true

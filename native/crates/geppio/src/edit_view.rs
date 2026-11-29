@@ -1966,6 +1966,9 @@ impl Workbench {
                 // Main only: one live copy (the maximized surface is drawn by its layer).
                 self.document_card(local.w - 2.0, editing, m, t, window, cx)
                     .into_any_element()
+            } else if f.fixture == widgets::TERMINAL {
+                // Main or Bottom, single view: one live copy; inert while editing.
+                self.terminal_panel(editing, m, t, cx)
             } else {
                 widgets::content(
                     &f.fixture,
@@ -3073,6 +3076,8 @@ impl Workbench {
         // The remembered project (names only), the name form and the maximized surface.
         state["workspace"] = self.trace_workspace();
         state["explorerForm"] = self.trace_form(cx);
+        // The terminal: phase, shell name, size and exit code (never a path or output).
+        state["terminal"] = self.trace_terminal(cx);
         state["maximized"] = serde_json::json!(self.maximized_surface());
         state["maximizePhase"] = serde_json::json!(
             self.maximized_surface()

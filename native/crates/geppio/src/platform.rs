@@ -18,12 +18,17 @@
 //!   with `ReplaceIfExists`) or deleted through it when the save does not commit;
 //! - the restore consent ([`confirm`]) and the document dialogs ([`choose`]: unsaved
 //!   changes, overwrite, reload), modal task dialogs owned by the app window, and the window
-//!   that owns them ([`active_window`]).
+//!   that owns them ([`active_window`]);
+//! - the terminal's pseudoconsole and shell process ([`Pty`]).
 //!
 //! User-derived input crosses the boundary only as paths and dialog text. A path is a
 //! folder the user picked or an entry the Explorer listed below it, in the verbatim
 //! `\\?\C:\...` form the host uses for every Explorer call; it becomes a NUL-terminated
-//! UTF-16 buffer (a path with an interior NUL is refused before any call).
+//! UTF-16 buffer (a path with an interior NUL is refused before any call). The terminal
+//! passes a fixed absolute shell path and fixed arguments, the host's filtered environment
+//! and its startup folder (the revalidated project root or the user's folder), all checked
+//! here (absolute drive paths, no NUL, valid names and size); the user's keystrokes only ever
+//! travel through the input pipe, as data.
 //!
 //! [`file_identity`] opens the object with `CreateFileW(path, 0, FILE_SHARE_READ |
 //! FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
@@ -75,6 +80,25 @@
 //! never on the UI thread. Every other buffer is a fixed-size struct on the caller's stack,
 //! and the results are plain values (the pressed button's index, checked against the
 //! button count).
+//!
+//! [`Pty`] is the terminal's pseudoconsole, kernel32's ConPTY only (no `conpty.dll` and
+//! nothing from the executable's folder is loaded): two anonymous pipes (`CreatePipe`), the
+//! pseudoconsole on their far ends (`CreatePseudoConsole`, whose copies of those ends are
+//! closed at once), and the shell started by `CreateProcessW` with an absolute application
+//! name, a command line quoted here from fixed arguments, an explicit environment block
+//! (`CREATE_UNICODE_ENVIRONMENT`, never inherited implicitly), an explicit working directory,
+//! no inherited handles and a `STARTUPINFOEXW` whose attribute list carries only
+//! `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` (with `STARTF_USESTDHANDLES` and null standard
+//! handles, so the host's own standard handles never reach the shell). Before the start,
+//! `SetConsoleCtrlHandler(NULL, FALSE)` clears an "ignore Ctrl+C" attribute this console-less
+//! process may have inherited from its launcher, so the shell's Ctrl+C works ("Interromper").
+//! Every handle is owned
+//! by a guard and closed exactly once; the pseudoconsole closes once (`ClosePseudoConsole`),
+//! outside its lock, while the host keeps reading the output pipe. The operations are
+//! `ResizePseudoConsole`, writes to the input pipe and blocking reads of the output pipe
+//! (`std::fs::File` on the owned pipe ends), the exit code (`WaitForSingleObject`,
+//! `GetExitCodeProcess`) and close: `ClosePseudoConsole`, a bounded wait, then
+//! `TerminateProcess` if the shell is still running.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
@@ -124,6 +148,53 @@ mod windows {
             universal: *const SystemTime,
             local: *mut SystemTime,
         ) -> i32;
+        fn CreatePipe(
+            read: *mut *mut c_void,
+            write: *mut *mut c_void,
+            attributes: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn CreatePseudoConsole(
+            size: Coord,
+            input: *mut c_void,
+            output: *mut c_void,
+            flags: u32,
+            console: *mut *mut c_void,
+        ) -> i32;
+        fn ResizePseudoConsole(console: *mut c_void, size: Coord) -> i32;
+        fn ClosePseudoConsole(console: *mut c_void);
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *const c_void,
+            size: usize,
+            previous: *mut c_void,
+            returned: *const usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+        fn CreateProcessW(
+            application: *const u16,
+            command_line: *mut u16,
+            process_attributes: *const c_void,
+            thread_attributes: *const c_void,
+            inherit_handles: i32,
+            flags: u32,
+            environment: *const c_void,
+            directory: *const u16,
+            startup: *const StartupInfoW,
+            information: *mut ProcessInformation,
+        ) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+        fn SetConsoleCtrlHandler(handler: *const c_void, add: i32) -> i32;
     }
 
     // `comctl32.dll` version 6 (the application manifest selects it; GPUI's own prompts use
@@ -812,6 +883,370 @@ mod windows {
         };
         ok != 0 && enabled == 0
     }
+
+    // ---- the terminal's pseudoconsole -------------------------------------------------------
+
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::sync::Mutex;
+
+    /// `COORD`, passed by value.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    /// `STARTUPINFOW`.
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        reserved2_size: u16,
+        reserved2: *mut u8,
+        std_input: *mut c_void,
+        std_output: *mut c_void,
+        std_error: *mut c_void,
+    }
+
+    /// `STARTUPINFOEXW`.
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup: StartupInfoW,
+        attributes: *mut c_void,
+    }
+
+    /// `PROCESS_INFORMATION`.
+    #[repr(C)]
+    struct ProcessInformation {
+        process: *mut c_void,
+        thread: *mut c_void,
+        process_id: u32,
+        thread_id: u32,
+    }
+
+    // The documented x64 sizes.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(core::mem::size_of::<StartupInfoW>() == 104);
+        assert!(core::mem::size_of::<StartupInfoExW>() == 112);
+        assert!(core::mem::size_of::<ProcessInformation>() == 24);
+    };
+
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = u32::MAX;
+    /// The exit code a shell that outlived the close bound is terminated with.
+    const TERMINATED: u32 = 1;
+
+    /// A pseudoconsole (`HPCON`), closed exactly once when dropped.
+    struct Console(*mut c_void);
+
+    // SAFETY: an HPCON is an opaque handle that kernel32 accepts from any thread; its owner
+    // ([`Pty`]) keeps it behind a lock, resizes it there and closes it only after taking it
+    // out, so no call can race the close.
+    unsafe impl Send for Console {}
+    // SAFETY: see `Send`; a shared `Console` is only reachable through the owner's lock.
+    unsafe impl Sync for Console {}
+
+    impl Drop for Console {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful `CreatePseudoConsole` and is closed
+            // exactly once, here. The call may wait until the output pipe drains, which the
+            // host's reader (or the dropped read end) guarantees.
+            unsafe { ClosePseudoConsole(self.0) };
+        }
+    }
+
+    /// A one-entry process attribute list, deleted when dropped.
+    struct Attributes {
+        buffer: Vec<u64>,
+        ready: bool,
+    }
+
+    impl Attributes {
+        fn new() -> Result<Self, u32> {
+            let mut size = 0usize;
+            // SAFETY: a null list with a live `size` asks for the size only; the call fails
+            // with ERROR_INSUFFICIENT_BUFFER after writing it.
+            unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size) };
+            if size == 0 {
+                // SAFETY: takes no arguments; reads this thread's last error.
+                return Err(unsafe { GetLastError() });
+            }
+            let mut list = Self {
+                buffer: vec![0u64; size.div_ceil(8)],
+                ready: false,
+            };
+            // SAFETY: `buffer` is a live, 8-byte aligned allocation of at least `size` bytes
+            // for one attribute, as the first call reported.
+            let ok =
+                unsafe { InitializeProcThreadAttributeList(list.pointer(), 1, 0, &mut size) } != 0;
+            if !ok {
+                // SAFETY: takes no arguments; reads this thread's last error.
+                return Err(unsafe { GetLastError() });
+            }
+            list.ready = true;
+            Ok(list)
+        }
+
+        fn pointer(&mut self) -> *mut c_void {
+            self.buffer.as_mut_ptr().cast()
+        }
+    }
+
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            if self.ready {
+                // SAFETY: the list was initialized by `InitializeProcThreadAttributeList` in
+                // this buffer, which is still live, and is deleted exactly once, here.
+                unsafe { DeleteProcThreadAttributeList(self.pointer()) };
+            }
+        }
+    }
+
+    /// Takes ownership of a handle a successful call returned.
+    fn owned(raw: *mut c_void) -> OwnedHandle {
+        // SAFETY: callers pass a valid handle that nothing else owns; the `OwnedHandle`
+        // becomes its only owner and closes it exactly once.
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    }
+
+    /// An anonymous pipe: (read end, write end).
+    fn pipe() -> Result<(OwnedHandle, OwnedHandle), u32> {
+        let (mut read, mut write) = (core::ptr::null_mut(), core::ptr::null_mut());
+        // SAFETY: both out-pointers are live locals; the security attributes are null (the
+        // handles are not inheritable) and the size 0 asks for the default buffer.
+        let ok = unsafe { CreatePipe(&mut read, &mut write, core::ptr::null(), 0) } != 0;
+        if !ok {
+            // SAFETY: takes no arguments; reads this thread's last error.
+            return Err(unsafe { GetLastError() });
+        }
+        Ok((owned(read), owned(write)))
+    }
+
+    /// The pseudoconsole, the shell process and the host's ends of the pipes.
+    pub struct Pty {
+        console: Mutex<Option<Console>>,
+        process: OwnedHandle,
+        input: Mutex<Option<std::fs::File>>,
+        output: Mutex<Option<std::fs::File>>,
+    }
+
+    /// Starts the shell on a new pseudoconsole. Every buffer is NUL-terminated (the
+    /// environment block ends with two NULs) and checked by the caller; the size is valid.
+    pub fn spawn(
+        application: &[u16],
+        mut command_line: Vec<u16>,
+        environment: &[u16],
+        directory: &[u16],
+        cols: i16,
+        rows: i16,
+    ) -> Result<Pty, u32> {
+        // Ctrl+C must reach the shell: clear an "ignore Ctrl+C" attribute this process may have
+        // inherited (from a launcher that created it in a new process group), which the shell
+        // would inherit in turn. This GUI process has no console of its own.
+        // SAFETY: a null handler with FALSE only clears that process attribute; no pointer is
+        // read.
+        unsafe { SetConsoleCtrlHandler(core::ptr::null(), 0) };
+        let (input_read, input_write) = pipe()?;
+        let (output_read, output_write) = pipe()?;
+        let mut raw_console = core::ptr::null_mut();
+        // SAFETY: both pipe ends are open handles owned here; the size is passed by value and
+        // `raw_console` is a live out-pointer. The pseudoconsole duplicates the two ends.
+        let result = unsafe {
+            CreatePseudoConsole(
+                Coord { x: cols, y: rows },
+                input_read.as_raw_handle(),
+                output_write.as_raw_handle(),
+                0,
+                &mut raw_console,
+            )
+        };
+        if result != 0 {
+            return Err(result as u32);
+        }
+        let console = Console(raw_console);
+        // The pseudoconsole holds its own copies of its pipe ends.
+        drop(input_read);
+        drop(output_write);
+        let output = std::fs::File::from(output_read);
+        let fail = |code: u32, output: std::fs::File, console: Console| {
+            // Nobody reads the output: drop the read end first, so the pseudoconsole never
+            // waits on a full pipe while it closes.
+            drop(output);
+            drop(console);
+            Err(code)
+        };
+        let mut attributes = match Attributes::new() {
+            Ok(list) => list,
+            Err(code) => return fail(code, output, console),
+        };
+        // SAFETY: the list was initialized for one attribute; for the pseudoconsole attribute
+        // the value is the HPCON itself (not a pointer to it) and the size is a pointer's;
+        // the previous-value and return-size outputs are null.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                attributes.pointer(),
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                console.0,
+                core::mem::size_of::<*mut c_void>(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        } != 0;
+        if !ok {
+            // SAFETY: takes no arguments; reads this thread's last error.
+            let code = unsafe { GetLastError() };
+            return fail(code, output, console);
+        }
+        let startup = StartupInfoExW {
+            startup: StartupInfoW {
+                cb: core::mem::size_of::<StartupInfoExW>() as u32,
+                reserved: core::ptr::null_mut(),
+                desktop: core::ptr::null_mut(),
+                title: core::ptr::null_mut(),
+                x: 0,
+                y: 0,
+                x_size: 0,
+                y_size: 0,
+                x_count_chars: 0,
+                y_count_chars: 0,
+                fill_attribute: 0,
+                flags: STARTF_USESTDHANDLES,
+                show_window: 0,
+                reserved2_size: 0,
+                reserved2: core::ptr::null_mut(),
+                std_input: core::ptr::null_mut(),
+                std_output: core::ptr::null_mut(),
+                std_error: core::ptr::null_mut(),
+            },
+            attributes: attributes.pointer(),
+        };
+        let mut information = ProcessInformation {
+            process: core::ptr::null_mut(),
+            thread: core::ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        // SAFETY: the application name, directory and environment block are live,
+        // NUL-terminated UTF-16 buffers (the block ends with two NULs) and the command line is
+        // a live, mutable NUL-terminated buffer the call may modify; no attributes are passed
+        // and no handle is inherited; the startup pointer is derived from the whole live
+        // `STARTUPINFOEXW` (its first member is the `STARTUPINFOW`, its `cb` and
+        // EXTENDED_STARTUPINFO_PRESENT announce the extended size), whose attribute list stays
+        // initialized for the call; `information` is a live local the call fills.
+        let ok = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                directory.as_ptr(),
+                (&startup as *const StartupInfoExW).cast(),
+                &mut information,
+            )
+        } != 0;
+        // The failure's code, read before anything else can change it.
+        // SAFETY: takes no arguments; reads this thread's last error.
+        let error = if ok { 0 } else { unsafe { GetLastError() } };
+        drop(attributes);
+        if !ok {
+            return fail(error, output, console);
+        }
+        // The primary thread's handle is not needed.
+        drop(owned(information.thread));
+        Ok(Pty {
+            console: Mutex::new(Some(console)),
+            process: owned(information.process),
+            input: Mutex::new(Some(std::fs::File::from(input_write))),
+            output: Mutex::new(Some(output)),
+        })
+    }
+
+    impl Pty {
+        /// The host's end of the input pipe (once).
+        pub fn take_input(&self) -> Option<std::fs::File> {
+            self.input.lock().ok()?.take()
+        }
+
+        /// The host's end of the output pipe (once).
+        pub fn take_output(&self) -> Option<std::fs::File> {
+            self.output.lock().ok()?.take()
+        }
+
+        /// `ResizePseudoConsole`, while the pseudoconsole is open.
+        pub fn resize(&self, cols: i16, rows: i16) -> bool {
+            let Ok(console) = self.console.lock() else {
+                return false;
+            };
+            let Some(console) = console.as_ref() else {
+                return false;
+            };
+            // SAFETY: the pseudoconsole is open (it is closed only after being taken out of
+            // this lock, which is held for the call); the size is passed by value.
+            unsafe { ResizePseudoConsole(console.0, Coord { x: cols, y: rows }) == 0 }
+        }
+
+        /// Waits up to `milliseconds` (`INFINITE` with `None`) for the shell to exit; its exit
+        /// code once it has.
+        pub fn wait(&self, milliseconds: Option<u32>) -> Option<i32> {
+            let handle = self.process.as_raw_handle();
+            // SAFETY: the process handle is open for the life of `self`.
+            let waited = unsafe { WaitForSingleObject(handle, milliseconds.unwrap_or(INFINITE)) };
+            if waited != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut code = 0u32;
+            // SAFETY: the process handle is open and `code` is a live local the call fills.
+            let ok = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+            // An exit code is a DWORD; the reference reports NTSTATUS codes signed.
+            ok.then_some(code as i32)
+        }
+
+        /// Closes the pseudoconsole (once): the attached shell and its console clients end.
+        /// The lock is released before the call, which may wait for the output to drain.
+        pub fn release_console(&self) {
+            let console = self.console.lock().ok().and_then(|mut c| c.take());
+            drop(console);
+        }
+
+        /// `TerminateProcess` with [`TERMINATED`].
+        pub fn terminate(&self) -> bool {
+            // SAFETY: the process handle is open for the life of `self`; terminating a process
+            // that already exited fails harmlessly.
+            unsafe { TerminateProcess(self.process.as_raw_handle(), TERMINATED) != 0 }
+        }
+    }
+
+    impl Drop for Pty {
+        fn drop(&mut self) {
+            // An unread output pipe would keep the pseudoconsole waiting while it closes.
+            drop(self.take_output());
+            self.release_console();
+            if self.wait(Some(0)).is_none() {
+                self.terminate();
+            }
+        }
+    }
 }
 
 /// The native identity of a file system object (`BY_HANDLE_FILE_INFORMATION`).
@@ -1238,6 +1673,245 @@ pub fn reduced_motion() -> bool {
     }
 }
 
+// ---- the terminal's pseudoconsole ------------------------------------------------------------
+
+/// What a pseudoconsole start needs: an absolute application, its fixed arguments (quoted
+/// here), the complete environment, the working directory and the initial size.
+pub struct PtySpec<'a> {
+    pub application: &'a str,
+    pub arguments: &'a [&'a str],
+    pub environment: &'a [(String, String)],
+    pub directory: &'a str,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Why a pseudoconsole did not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtyError {
+    /// The spec was refused before any call (a relative or quoted path, a NUL, an invalid
+    /// environment name or size).
+    Invalid,
+    /// No pseudoconsole on this platform.
+    #[cfg_attr(windows, allow(dead_code))]
+    Unsupported,
+    /// A system call failed with this code.
+    Os(u32),
+}
+
+/// `text` as NUL-terminated UTF-16, or `None` when it holds a NUL.
+fn wide_exact(text: &str) -> Option<Vec<u16>> {
+    (!text.contains('\0')).then(|| text.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+/// The `CREATE_UNICODE_ENVIRONMENT` block: `name=value` strings sorted by name without regard
+/// to case (the order Windows documents), the first of names that differ only in case kept
+/// (compared as [`geppio_core::terminal::environment_key`]), and a final NUL. `None` for an
+/// empty name, a name holding `=` anywhere (the hidden `=C:` drive variables included) or any
+/// NUL.
+fn environment_block(environment: &[(String, String)]) -> Option<Vec<u16>> {
+    let mut entries: Vec<(Vec<u16>, &str, &str)> = Vec::with_capacity(environment.len());
+    for (name, value) in environment {
+        // The hidden per-drive `=C:` variables never reach the shell; nor does any name
+        // holding `=`.
+        if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+            return None;
+        }
+        // The same name comparison as the environment filter, so a replacement placed first
+        // wins over any spelling that collides with it.
+        let key: Vec<u16> = geppio_core::terminal::environment_key(name)
+            .encode_utf16()
+            .collect();
+        if !entries.iter().any(|(k, _, _)| *k == key) {
+            entries.push((key, name, value));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut block: Vec<u16> = Vec::new();
+    for (_, name, value) in entries {
+        block.extend(name.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Some(block)
+}
+
+/// The terminal's pseudoconsole and its shell (see the module documentation). Shared between
+/// the UI and the threads that wait for the shell; dropping the last owner closes the
+/// pseudoconsole and terminates a shell that is still running.
+pub struct Pty {
+    #[cfg(windows)]
+    inner: windows::Pty,
+}
+
+/// The host's end of the output pipe: blocking reads, 0 once the pseudoconsole closed.
+pub struct PtyReader(std::fs::File);
+
+impl std::io::Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.0, buf)
+    }
+}
+
+/// The host's end of the input pipe.
+pub struct PtyWriter(std::fs::File);
+
+impl std::io::Write for PtyWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut self.0, buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.0)
+    }
+}
+
+impl Pty {
+    /// Starts `spec.application` on a new pseudoconsole of `spec.cols` × `spec.rows`.
+    pub fn spawn(spec: &PtySpec<'_>) -> Result<Self, PtyError> {
+        use geppio_core::terminal::{absolute_drive_path, command_line, valid_size};
+        if !absolute_drive_path(spec.application)
+            || !absolute_drive_path(spec.directory)
+            || !valid_size(spec.cols, spec.rows)
+        {
+            return Err(PtyError::Invalid);
+        }
+        let application = wide_exact(spec.application).ok_or(PtyError::Invalid)?;
+        let directory = wide_exact(spec.directory).ok_or(PtyError::Invalid)?;
+        let line = command_line(spec.application, spec.arguments).ok_or(PtyError::Invalid)?;
+        let line = wide_exact(&line).ok_or(PtyError::Invalid)?;
+        let block = environment_block(spec.environment).ok_or(PtyError::Invalid)?;
+        #[cfg(windows)]
+        {
+            // Valid sizes are at most 500 × 200, inside COORD's range.
+            windows::spawn(
+                &application,
+                line,
+                &block,
+                &directory,
+                spec.cols as i16,
+                spec.rows as i16,
+            )
+            .map(|inner| Self { inner })
+            .map_err(PtyError::Os)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (application, directory, line, block);
+            Err(PtyError::Unsupported)
+        }
+    }
+
+    /// The output reader (once).
+    pub fn reader(&self) -> Option<PtyReader> {
+        #[cfg(windows)]
+        {
+            self.inner.take_output().map(PtyReader)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// The input writer (once).
+    pub fn writer(&self) -> Option<PtyWriter> {
+        #[cfg(windows)]
+        {
+            self.inner.take_input().map(PtyWriter)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Resizes the pseudoconsole while it is open; false for an invalid size or a refusal.
+    pub fn resize(&self, cols: u16, rows: u16) -> bool {
+        if !geppio_core::terminal::valid_size(cols, rows) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            self.inner.resize(cols as i16, rows as i16)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// The shell's exit code once it exited (never blocks).
+    pub fn exit_code(&self) -> Option<i32> {
+        #[cfg(windows)]
+        {
+            self.inner.wait(Some(0))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Blocks until the shell exits; its exit code.
+    pub fn wait(&self) -> Option<i32> {
+        #[cfg(windows)]
+        {
+            self.inner.wait(None)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Closes the pseudoconsole (once), which ends its console clients; the host keeps
+    /// reading until the output reports the end.
+    pub fn release_console(&self) {
+        #[cfg(windows)]
+        self.inner.release_console();
+    }
+
+    /// Terminates the shell at once (`TerminateProcess`); false if it had already exited or
+    /// the call failed. Never blocks.
+    pub fn terminate(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.terminate()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Ends the session: closes the pseudoconsole, waits up to `bound` for the shell to exit
+    /// and terminates it otherwise. The exit code, if the shell exited. Blocks for up to
+    /// twice `bound` (and `ClosePseudoConsole` may wait for the output to drain): call it on
+    /// a thread of its own, never on the UI thread.
+    pub fn close(&self, bound: std::time::Duration) -> Option<i32> {
+        #[cfg(windows)]
+        {
+            self.inner.release_console();
+            let milliseconds = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX - 1);
+            if let Some(code) = self.inner.wait(Some(milliseconds)) {
+                return Some(code);
+            }
+            self.inner.terminate();
+            self.inner.wait(Some(milliseconds))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bound;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::*;
@@ -1534,5 +2208,222 @@ mod identity_tests {
             let other_id = file_identity(&other).unwrap();
             assert!(pin_folder(&real, other_id).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod pty_tests {
+    use super::*;
+
+    /// The test process's environment without the hidden `=C:` drive variables, which the
+    /// block refuses (the host filters them with the rest of its environment).
+    #[cfg(windows)]
+    fn host_environment() -> Vec<(String, String)> {
+        std::env::vars()
+            .filter(|(k, _)| !k.starts_with('='))
+            .collect()
+    }
+
+    #[test]
+    fn environment_blocks_are_sorted_deduplicated_and_checked() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let block = environment_block(&env(&[("b", "2"), ("A", "1"), ("B", "3")])).unwrap();
+        let text = String::from_utf16(&block).unwrap();
+        assert_eq!(text, "A=1\0b=2\0\0");
+        assert_eq!(environment_block(&[]).unwrap(), vec![0, 0]);
+        // The hidden drive variables and any other name holding `=` are refused.
+        for bad in [
+            ("", "x"),
+            ("A=B", "x"),
+            ("=C:", r"C:\x"),
+            ("=", "x"),
+            ("A\0", "x"),
+            ("A", "x\0"),
+        ] {
+            assert_eq!(environment_block(&env(&[bad])), None, "{bad:?}");
+        }
+        // A replacement placed first wins over a Unicode case collision.
+        let block = environment_block(&env(&[
+            ("PSModulePath", "safe"),
+            ("PſModulePath", "project"),
+        ]))
+        .unwrap();
+        assert_eq!(String::from_utf16(&block).unwrap(), "PSModulePath=safe\0\0");
+        assert_eq!(wide_exact("a"), Some(vec![97, 0]));
+        assert_eq!(wide_exact("a\0"), None);
+    }
+
+    #[test]
+    fn invalid_specs_are_refused_before_any_call() {
+        let environment = vec![("A".to_owned(), "1".to_owned())];
+        let spec = |application, directory, cols, rows| PtySpec {
+            application,
+            arguments: &[],
+            environment: &environment,
+            directory,
+            cols,
+            rows,
+        };
+        for (application, directory, cols, rows) in [
+            ("cmd.exe", r"C:\", 80, 24),
+            (r"C:\Windows\System32\cmd.exe", "relative", 80, 24),
+            (r"C:\Windows\System32\cmd.exe", r"C:\", 1, 24),
+            (r"C:\Windows\System32\cmd.exe", r"C:\", 80, 201),
+            (r#"C:\a"b.exe"#, r"C:\", 80, 24),
+        ] {
+            assert!(matches!(
+                Pty::spawn(&spec(application, directory, cols, rows)),
+                Err(PtyError::Invalid)
+            ));
+        }
+    }
+
+    /// `cmd.exe /c echo geppio` through the pseudoconsole: the output carries "geppio" and
+    /// the exit code is 0.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_runs_through_the_pseudoconsole() {
+        use std::io::Read as _;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let cmd = format!(r"{}\System32\cmd.exe", root.trim_end_matches('\\'));
+        let environment = host_environment();
+        let directory = std::env::temp_dir();
+        let directory = directory
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\\')
+            .to_owned();
+        let pty = Pty::spawn(&PtySpec {
+            application: &cmd,
+            arguments: &["/d", "/c", "echo geppio"],
+            environment: &environment,
+            directory: &directory,
+            cols: 80,
+            rows: 24,
+        })
+        .expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        assert!(pty.reader().is_none(), "the reader is handed out once");
+        let read = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+        assert_eq!(pty.wait(), Some(0));
+        assert_eq!(pty.exit_code(), Some(0));
+        pty.release_console();
+        let out = String::from_utf8_lossy(&read.join().unwrap()).into_owned();
+        assert!(out.contains("geppio"), "{out:?}");
+        // Closing an ended session is harmless.
+        assert_eq!(pty.close(std::time::Duration::from_millis(100)), Some(0));
+    }
+
+    /// A shell that keeps running ends when the session closes.
+    #[cfg(windows)]
+    #[test]
+    fn closing_ends_a_running_shell() {
+        use std::io::{Read as _, Write as _};
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let cmd = format!(r"{}\System32\cmd.exe", root.trim_end_matches('\\'));
+        let environment = host_environment();
+        let directory = std::env::temp_dir();
+        let directory = directory
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\\')
+            .to_owned();
+        let pty = Pty::spawn(&PtySpec {
+            application: &cmd,
+            arguments: &["/d", "/k"],
+            environment: &environment,
+            directory: &directory,
+            cols: 40,
+            rows: 5,
+        })
+        .expect("spawn");
+        let mut reader = pty.reader().unwrap();
+        let read = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+        let mut writer = pty.writer().unwrap();
+        writer.write_all(b"echo typed\r").unwrap();
+        assert!(pty.resize(60, 10));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(pty.exit_code(), None, "still running");
+        let code = pty.close(std::time::Duration::from_secs(3));
+        assert!(code.is_some(), "the shell ended");
+        drop(writer);
+        let out = String::from_utf8_lossy(&read.join().unwrap()).into_owned();
+        assert!(out.contains("typed"), "{out:?}");
+    }
+
+    /// Ctrl+C (`\x03`, "Interromper") interrupts the running command, whatever process
+    /// group launched the host, and the shell takes input again.
+    #[cfg(windows)]
+    #[test]
+    fn ctrl_c_interrupts_the_running_command() {
+        use std::io::{Read as _, Write as _};
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let cmd = format!(r"{}\System32\cmd.exe", root.trim_end_matches('\\'));
+        let environment = host_environment();
+        let directory = std::env::temp_dir();
+        let directory = directory
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\\')
+            .to_owned();
+        let pty = Pty::spawn(&PtySpec {
+            application: &cmd,
+            arguments: &["/d", "/k"],
+            environment: &environment,
+            directory: &directory,
+            cols: 80,
+            rows: 25,
+        })
+        .expect("spawn");
+        let mut reader = pty.reader().unwrap();
+        let read = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+        let mut writer = pty.writer().unwrap();
+        writer.write_all(b"ping -n 30 127.0.0.1\r").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        writer.write_all(b"\x03").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        writer.write_all(b"echo after-interrupt\r").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        pty.close(std::time::Duration::from_secs(2));
+        drop(writer);
+        let out = String::from_utf8_lossy(&read.join().unwrap()).into_owned();
+        assert!(out.contains("^C"), "{out:?}");
+        // The command line and its output: the shell read input again.
+        assert!(out.matches("after-interrupt").count() >= 2, "{out:?}");
     }
 }

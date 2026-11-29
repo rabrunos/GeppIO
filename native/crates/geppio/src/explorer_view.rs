@@ -180,6 +180,18 @@ impl ExplorerUi {
     pub fn root_name(&self) -> Option<&str> {
         self.session.root().map(|root| root.name.as_str())
     }
+
+    /// What the terminal's start revalidates (`startupDirectory`): `None` while an operation
+    /// holds the grant; otherwise the open root, if any, as its id, the grant's generation and
+    /// a copy of the grant to revalidate the folder off the UI thread.
+    pub fn terminal_grant(&self) -> Option<Option<(NodeId, u64, DirectoryStore)>> {
+        let held = self.held.as_ref()?;
+        Some(
+            self.session
+                .root()
+                .map(|root| (root.id, held.store.generation(), held.store.clone())),
+        )
+    }
 }
 
 /// The folders a chosen project must not contain: the profile in use, the owner's default
