@@ -10,7 +10,9 @@
 //!   finished operation is applied only when its ticket is still current.
 //! - Collapsing and expanding an already listed folder touch memory only and apply at once.
 //! - Writes come from the name form ("Criar arquivo", "Criar pasta", "Renomear arquivo").
-//!   Files cannot open yet (no editor): a created file takes the focus instead.
+//!   A created file takes the focus (opening it in the editor comes with D1b-2).
+//! - A file row's click or Enter opens the file in the editor through the grant
+//!   ([`Op::OpenFile`], [`crate::document_view`]).
 //! - The remembered project is read once at startup (status only), written when a folder
 //!   opens or closes and when the window closes, and restored only after the native consent.
 use std::path::PathBuf;
@@ -86,6 +88,8 @@ enum After {
     Form,
     /// The project was remembered for the window close.
     Close,
+    /// A file was read for the editor.
+    Open,
 }
 
 /// The Explorer's session state for this window.
@@ -165,6 +169,14 @@ impl ExplorerUi {
     }
 
     /// The open folder's name (never a path).
+    /// The selected root's native folder, while no operation holds the grant.
+    pub fn root_folder(&self) -> Option<String> {
+        self.held
+            .as_ref()
+            .and_then(|held| held.store.descriptor())
+            .map(|(path, _)| path.to_owned())
+    }
+
     pub fn root_name(&self) -> Option<&str> {
         self.session.root().map(|root| root.name.as_str())
     }
@@ -190,10 +202,13 @@ pub fn protected_folders(profile: Option<&PathBuf>) -> Vec<PathBuf> {
 }
 
 impl Workbench {
-    /// `disabled` of the reference: busy, or Edit (`session.locked`); also while the window
-    /// is closing.
+    /// `disabled` of the reference: busy (one flag with the documents' operations), or Edit
+    /// (`session.locked`); also while the window is closing.
     pub(crate) fn explorer_disabled(&self) -> bool {
-        self.explorer.busy || self.editing() || self.explorer.closing != Closing::Open
+        self.explorer.busy
+            || self.documents.busy
+            || self.editing()
+            || self.explorer.closing != Closing::Open
     }
 
     /// The name the header and the context bar show: the open folder, else the layout name.
@@ -334,7 +349,19 @@ impl Workbench {
             mut held,
             git,
             offer,
+            opened,
+            renamed,
         } = outcome;
+        // A confirmed rename of an open document's file happened on disk: the document
+        // follows it even when this operation was superseded.
+        if let Some((from, result)) = renamed {
+            self.document_renamed(&from, result, cx);
+        }
+        if matches!(after, After::Open) && (ticket != self.explorer.ticket || opened.is_none()) {
+            // The document side waited for this open: it ends without a document.
+            self.documents.busy = false;
+            self.document_sync_editing(cx);
+        }
         if ticket != self.explorer.ticket {
             // A superseded operation: its grant comes back revoked with an empty session, so
             // the Explorer is never left busy without a grant nor shows a root it lost.
@@ -396,9 +423,16 @@ impl Workbench {
                 self.explorer.closing = Closing::Done;
                 self.explorer_close_window(cx);
             }
+            After::Open => {
+                if let Some((node, result)) = opened {
+                    self.document_explorer_opened(node, result, cx);
+                }
+            }
             After::Nothing | After::Done => {}
         }
         self.explorer_resume_close(cx);
+        // A finished write unlocks the editors.
+        self.document_sync_editing(cx);
         cx.notify();
     }
 
@@ -515,7 +549,19 @@ impl Workbench {
         cx.notify();
     }
 
-    /// A click on a row: focus it, then toggle a folder (a file has no editor to open yet).
+    /// Opens the file `id` in the editor through the grant (`session.open`).
+    pub(crate) fn explorer_open_file(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if self.explorer.held.is_none() {
+            // No grant to read through: the document side stops waiting.
+            self.documents.busy = false;
+            self.document_sync_editing(cx);
+            cx.notify();
+            return;
+        }
+        self.explorer_start(Op::OpenFile(id), After::Open, cx);
+    }
+
+    /// A click on a row: focus it, then toggle a folder or open a file in the editor.
     fn explorer_click(
         &mut self,
         id: NodeId,
@@ -527,6 +573,8 @@ impl Workbench {
         window.focus(&self.explorer.tree_focus, cx);
         if kind == NodeKind::Directory {
             self.explorer_toggle(id, kind, cx);
+        } else if kind == NodeKind::File {
+            self.document_open_node(id, cx);
         }
         cx.notify();
     }
@@ -588,8 +636,8 @@ impl Workbench {
                     self.explorer_toggle(id, kind, cx);
                 }
             }
-            // Files open in the editor, which arrives later.
-            KeyEffect::Open(_) | KeyEffect::None => {}
+            KeyEffect::Open(id) => self.document_open_node(id, cx),
+            KeyEffect::None => {}
         }
         cx.notify();
     }
@@ -690,6 +738,7 @@ impl Workbench {
             return;
         }
         let name = self.explorer.form_field.read(cx).text().to_owned();
+        let bound = self.document_bound_paths();
         let Some(form) = self.explorer.form.as_mut() else {
             return;
         };
@@ -702,7 +751,10 @@ impl Workbench {
             node: form.node,
             parent: form.parent,
             name,
+            bound,
         };
+        // The editors stay read-only until the write ends.
+        self.document_sync_editing(cx);
         self.explorer_start(op, After::Form, cx);
     }
 
@@ -736,11 +788,31 @@ impl Workbench {
 
     /// The window is closing (caption button, Alt+F4, Ctrl+W). With a project open and the
     /// preference on, the project is remembered first (off the UI thread) and the window
-    /// closes when that ends, whatever the outcome; there are no documents to ask about yet.
+    /// closes when that ends, whatever the outcome. The documents' decisions run before this
+    /// ([`Workbench::close_requested`]).
     /// Returns whether the window may close now.
-    pub(crate) fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn explorer_close_requested(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.explorer.window = Some(window.window_handle());
         self.explorer_close_flow(cx)
+    }
+
+    /// The window a close was asked for (the documents' decisions run first).
+    pub(crate) fn explorer_remember_window(&mut self, window: &Window) {
+        self.explorer.window = Some(window.window_handle());
+    }
+
+    /// The close goes on after the documents' decisions; whether the window may close now.
+    pub(crate) fn explorer_close_resume(&mut self, cx: &mut Context<Self>) -> bool {
+        self.explorer_close_flow(cx)
+    }
+
+    /// Closes the window the close was asked for.
+    pub(crate) fn explorer_close_now(&mut self, cx: &mut Context<Self>) {
+        self.explorer_close_window(cx);
     }
 
     fn explorer_close_flow(&mut self, cx: &mut Context<Self>) -> bool {

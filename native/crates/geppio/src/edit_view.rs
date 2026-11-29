@@ -1962,6 +1962,10 @@ impl Workbench {
                 // One live copy: a docked Sidebar painted under the floating peek is static.
                 let live = !(region == Region::Sidebar && self.regions.floating);
                 self.explorer_panel(local.w - 2.0, local.h - 2.0 - 42.0, live, editing, m, t, cx)
+            } else if f.fixture == widgets::FILE_EDITOR {
+                // Main only: one live copy (the maximized surface is drawn by its layer).
+                self.document_card(local.w - 2.0, editing, m, t, window, cx)
+                    .into_any_element()
             } else {
                 widgets::content(
                     &f.fixture,
@@ -1978,7 +1982,7 @@ impl Workbench {
                 selected: editing && self.edit.selected.as_deref() == Some(f.id.as_str()),
                 invalid: editing && self.edit.blocked.as_deref() == Some(f.id.as_str()),
                 locked: editing,
-                fill: explorer,
+                fill: widgets::host_drawn(&f.fixture),
                 surface_actions: maximize.is_some(),
                 ..Default::default()
             };
@@ -3061,6 +3065,8 @@ impl Workbench {
         // The open folder's name and the visible tree (names only, never a path).
         state["project"] = serde_json::json!(self.explorer.root_name());
         state["explorer"] = self.trace_explorer();
+        // The documents (names, dirty marks, scopes, feedback and status; never a path).
+        state["documents"] = self.trace_documents(cx);
         // The remembered project (names only), the name form and the maximized surface.
         state["workspace"] = self.trace_workspace();
         state["explorerForm"] = self.trace_form(cx);

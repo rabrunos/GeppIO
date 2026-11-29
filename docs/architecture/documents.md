@@ -259,6 +259,48 @@ References: [Electron security](https://www.electronjs.org/docs/latest/tutorial/
 [ReplaceFile metadata semantics](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew).
 These platform references do not replace application tests or owner acceptance.
 
+## Native host (GPUI)
+
+The native host keeps one document session per window (`native/crates/geppio/src/document_view.rs`):
+up to eight documents shared by GeppIO Code's editor card and the `host:file-editor` widget, each
+with its own `geppui::editor::CodeEditor`. `geppio-core::document` holds the pure parts (codec,
+EOL ledger, drafts, history budget, registry, dialog texts, status labels); the differential
+fixture `documents.json` replays them against the TypeScript runtime. Paths stay in the host's
+evidence map; the registry, the UI and the test trace see names and `parent/name` labels.
+
+Disk work runs off the UI thread, one operation at a time, in `document_fs.rs`:
+
+- **Read.** The Explorer's identity chain (`store::inspect`), the 1 MiB cap, one bounded read on a
+  handle whose stamp (identity, attributes, change time) equals the path's before and after,
+  strict decoding, then the chain again. The evidence keeps the chain, stamp, size and bytes.
+- **Save.** The target must still match its evidence byte for byte; equal bytes write nothing; a
+  read-only target refuses. The folder is pinned as the identity its chain froze, then an exclusive
+  temporary is created under the pin (`platform::create_in`: `CREATE_NEW`, read/write/delete
+  access, read-only sharing, its handle name checked under the pin), flushed and verified. The
+  target is checked again, and the temporary's own handle is renamed over it
+  (`PinnedFile::rename_replace`, `ReplaceIfExists`). The result is read back. A save that does not
+  commit deletes the temporary through its handle, never by path; a doubtful outcome is
+  `unconfirmed`.
+- **Save As.** A drive path outside the protected folders, with a valid basename and no `.git`
+  component, in a plain folder. A new file is created exclusively under the pinned folder and
+  deleted through its handle if anything fails before the flush. An existing supported text file
+  is replaced like a save after the native confirmation; the document's own file must still match
+  its evidence (a deleted or changed file is a conflict).
+- **Reload.** Two complete reads must agree, in the folder the document was opened from.
+
+Dialogs are task dialogs (`platform::choose`) on a thread of their own, with the reference's texts,
+buttons and default button. While an operation, a dialog or the window close runs, every control
+is disabled and every editor is read-only. A window close asks about each dirty document in
+opening order, and the drafts stay locked until the window goes; a running operation blocks the
+close. The Explorer refuses to create over an open document's file or inside a path bound to one
+("vínculo ativo"). Renaming an open document's file is the reference's rename binding: after a
+confirmed rename the file is read again at the new name and, when it is the same file with the
+same bytes, the document takes the new name, label, location and evidence and keeps its draft;
+otherwise it stays on the old evidence with "Renomeação não confirmada…" and saving refuses.
+
+Not ported yet: the unconfirmed-save and uncertain-destination states and their reconcile dialog,
+two editor groups, draft recovery copies, find/replace and syntax highlighting.
+
 ## Deferred
 
 Alpha.39 adds the [bounded first-party Explorer](explorer.md) through this same store/session.

@@ -4,6 +4,7 @@
 //! - [`codec`]: disk bytes ↔ text (strict UTF-8, preserved byte-order mark, the 1 MiB cap,
 //!   binary refusal) and the Portuguese refusal messages
 //!   (`src/geppio/src/main/documents.ts`).
+//! - [`dialogs`]: the native dialogs of the document flows (texts, buttons, defaults).
 //! - [`eol`]: the LF editor model and each version's exact disk endings
 //!   (`documents.ts` `editorText`, `files-editor/model-eols.ts`) and the status bar's EOL label.
 //! - [`edits`]: LF-model edits applied to the exact draft so untouched EOL tokens survive
@@ -13,17 +14,20 @@
 //! - [`history`]: the accepted-history budget (`document-history.ts`) and its messages.
 //! - [`language`]: language by extension and the status bar's list (`shared/document-status.ts`).
 //! - [`status`]: Ln/Col and the status bar's labels (`document-status.ts`, `StatusBar.tsx`).
+//! - [`registry`]: the window's open documents (tabs, active, drafts, scopes) without I/O.
 //! - [`session`]: open-document and draft limits, untitled names and tab labels
 //!   (`main/documents.ts`, `files-editor/session.ts`).
 //!
 //! Offsets are UTF-8 byte offsets into the LF-normalized model unless a name says UTF-16;
 //! the reference counts UTF-16 units and the tests convert at their boundary.
 pub mod codec;
+pub mod dialogs;
 pub mod draft;
 pub mod edits;
 pub mod eol;
 pub mod history;
 pub mod language;
+pub mod registry;
 pub mod session;
 pub mod status;
 

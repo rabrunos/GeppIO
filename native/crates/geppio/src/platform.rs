@@ -12,8 +12,13 @@
 //! - the Explorer's one native write that the standard library cannot express:
 //!   [`rename_no_replace`], a rename that never replaces an existing name, on a handle that
 //!   is checked to be the expected file first;
-//! - the restore consent ([`confirm`]), a modal task dialog owned by the app window, and the
-//!   window that owns it ([`active_window`]).
+//! - a document save's temporary and a Save As's new file: [`create_in`], an exclusive
+//!   creation inside the pinned folder held as a [`PinnedFile`], renamed over the target
+//!   through its own handle ([`PinnedFile::rename_replace`], the same checked handle rename
+//!   with `ReplaceIfExists`) or deleted through it when the save does not commit;
+//! - the restore consent ([`confirm`]) and the document dialogs ([`choose`]: unsaved
+//!   changes, overwrite, reload), modal task dialogs owned by the app window, and the window
+//!   that owns them ([`active_window`]).
 //!
 //! User-derived input crosses the boundary only as paths and dialog text. A path is a
 //! folder the user picked or an entry the Explorer listed below it, in the verbatim
@@ -48,10 +53,28 @@
 //! name plus the new name, or the outcome is unconfirmed. The rename buffer is built on the
 //! heap with its exact length.
 //!
-//! [`confirm`] fills a `TASKDIALOGCONFIG` (packed, as `commctrl.h` declares it) whose strings
-//! live in local buffers for the whole call, and blocks until the dialog closes; the host
-//! calls it on a thread of its own, never on the UI thread. Every other buffer is a
-//! fixed-size struct on the caller's stack, and the results are plain values.
+//! [`create_in`] builds the new name's path from the held folder's path and one bare
+//! component and calls `CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE,
+//! FILE_SHARE_READ, null, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+//! null)`: an existing name (a link included) fails, nothing is opened or truncated, and while
+//! the handle is held nobody else can write, rename or delete the file. That handle must be a
+//! single-link regular file whose own name is the held folder's current name plus the new
+//! name; otherwise it is deleted through itself (`SetFileInformationByHandle(
+//! FileDispositionInfo)`). A [`PinnedFile`] dropped before it is kept is deleted the same way,
+//! never by path.
+//!
+//! [`PinnedFile::rename_replace`] runs the checks of [`rename_no_replace`] on the held handle
+//! itself (no path is opened again) with the `ReplaceIfExists` byte set: the destination is
+//! the pinned folder's path plus the target's bare name. A read-only target, or one another
+//! process holds without delete sharing, refuses (`ERROR_ACCESS_DENIED`, a sharing
+//! violation) and nothing is replaced; once the rename may have happened the file is kept.
+//!
+//! [`choose`] (and [`confirm`] through it) fills a `TASKDIALOGCONFIG` (packed, as
+//! `commctrl.h` declares it) whose strings and button array live in local buffers for the
+//! whole call, and blocks until the dialog closes; the host calls it on a thread of its own,
+//! never on the UI thread. Every other buffer is a fixed-size struct on the caller's stack,
+//! and the results are plain values (the pressed button's index, checked against the
+//! button count).
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
@@ -208,6 +231,13 @@ mod windows {
     const FILE_SHARE_WRITE: u32 = 0x2;
     const FILE_SHARE_DELETE: u32 = 0x4;
     const OPEN_EXISTING: u32 = 3;
+    /// Creates only when the name is free (a link of that name counts as taken).
+    const CREATE_NEW: u32 = 1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileDispositionInfo`.
+    const FILE_DISPOSITION_INFO: i32 = 4;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// The standard right a rename needs on the source.
@@ -225,11 +255,11 @@ mod windows {
     const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
     const TDF_POSITION_RELATIVE_TO_WINDOW: u32 = 0x1000;
     const TDF_SIZE_TO_CONTENT: u32 = 0x0100_0000;
-    /// `TD_INFORMATION_ICON` (`MAKEINTRESOURCEW(-3)`).
+    /// `TD_INFORMATION_ICON` (`MAKEINTRESOURCEW(-3)`) and `TD_WARNING_ICON` (`-1`).
     const TD_INFORMATION_ICON: usize = 0xFFFD;
-    /// The custom buttons' ids (`IDOK` and friends stay below 100).
-    const CONFIRM_ID: i32 = 100;
-    const CANCEL_ID: i32 = 101;
+    const TD_WARNING_ICON: usize = 0xFFFF;
+    /// The first custom button's id (`IDOK` and friends stay below 100).
+    const FIRST_ID: i32 = 100;
 
     /// An open handle, closed when dropped whatever path the call took.
     struct Handle(*mut c_void);
@@ -239,6 +269,15 @@ mod windows {
             // SAFETY: the handle came from a successful `CreateFileW` and is closed exactly
             // once, here.
             unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl Handle {
+        /// Gives the handle up to a new owner, which closes it.
+        fn into_raw(self) -> *mut c_void {
+            let raw = self.0;
+            core::mem::forget(self);
+            raw
         }
     }
 
@@ -440,12 +479,14 @@ mod windows {
             && name != [dot, dot]
     }
 
-    /// See `super::rename_no_replace`. `source` is NUL-terminated; `name` is not.
-    pub fn rename_no_replace(
+    /// See `super::rename_no_replace`. `source` is
+    /// NUL-terminated; `name` is not.
+    pub fn rename_in(
         pin: &FolderPin,
         source: &[u16],
         name: &[u16],
         expected: super::Identity,
+        replace: bool,
     ) -> super::RenameOutcome {
         use super::RenameOutcome;
         // The new name is one bare component, and the source is a direct child of the
@@ -464,7 +505,24 @@ mod windows {
         let Ok(handle) = open(source, DELETE) else {
             return RenameOutcome::Denied;
         };
-        let Some((actual, attributes)) = query(handle.0) else {
+        rename_checked(pin, handle.0, base, name, expected, replace)
+    }
+
+    /// Renames the open `handle` (DELETE access), which must be the single-link regular file
+    /// `expected` named `base` directly inside the pinned folder, to the bare `name` there.
+    pub fn rename_checked(
+        pin: &FolderPin,
+        handle: *mut c_void,
+        base: &[u16],
+        name: &[u16],
+        expected: super::Identity,
+        replace: bool,
+    ) -> super::RenameOutcome {
+        use super::RenameOutcome;
+        if !bare(name) || !bare(base) {
+            return RenameOutcome::Denied;
+        }
+        let Some((actual, attributes)) = query(handle) else {
             return RenameOutcome::Denied;
         };
         if actual.volume_serial != expected.volume_serial
@@ -475,7 +533,7 @@ mod windows {
         {
             return RenameOutcome::Denied;
         }
-        if !handle_name(handle.0).is_some_and(|n| same_name(&n, &joined(&pin.name, base))) {
+        if !handle_name(handle).is_some_and(|n| same_name(&n, &joined(&pin.name, base))) {
             return RenameOutcome::Denied;
         }
         // The destination is the pinned folder's own path plus the bare name, built here.
@@ -484,15 +542,17 @@ mod windows {
         // folder stays held meanwhile and the landing is verified on the handles below.
         let mut destination = joined(&pin.path, name);
         destination.push(0);
-        // `FILE_RENAME_INFO`: the `ReplaceIfExists`/`Flags` union (zero: never replace), the
-        // pointer-aligned `RootDirectory` (null: `FileName` is a full path), the name length
-        // in bytes without its NUL, then the name and its NUL.
+        // `FILE_RENAME_INFO`: the `ReplaceIfExists`/`Flags` union (its first byte is the
+        // `ReplaceIfExists` BOOLEAN: zero never replaces), the pointer-aligned
+        // `RootDirectory` (null: `FileName` is a full path), the name length in bytes
+        // without its NUL, then the name and its NUL.
         let pointer = core::mem::size_of::<*mut c_void>();
         let Ok(length) = u32::try_from((destination.len() - 1) * 2) else {
             return RenameOutcome::Denied;
         };
         let offset = 2 * pointer + 4;
         let mut bytes = vec![0u8; offset + destination.len() * 2];
+        bytes[0] = u8::from(replace);
         bytes[2 * pointer..2 * pointer + 4].copy_from_slice(&length.to_ne_bytes());
         for (i, unit) in destination.iter().enumerate() {
             bytes[offset + 2 * i..offset + 2 * i + 2].copy_from_slice(&unit.to_ne_bytes());
@@ -507,11 +567,11 @@ mod windows {
         let Ok(size) = u32::try_from(aligned.len() * 8) else {
             return RenameOutcome::Denied;
         };
-        // SAFETY: the source handle is open with DELETE access; `aligned` is a live, 8-byte
+        // SAFETY: the caller keeps the handle open with DELETE access; `aligned` is a live, 8-byte
         // aligned buffer of `size` bytes holding a complete `FILE_RENAME_INFO` (header and
         // the NUL-terminated name), which the call only reads.
         let ok = unsafe {
-            SetFileInformationByHandle(handle.0, FILE_RENAME_INFO, aligned.as_ptr().cast(), size)
+            SetFileInformationByHandle(handle, FILE_RENAME_INFO, aligned.as_ptr().cast(), size)
         } != 0;
         if !ok {
             // SAFETY: takes no arguments; reads this thread's last error.
@@ -523,7 +583,7 @@ mod windows {
         }
         // The renamed file, by its own handle, is the new name inside the held folder, by
         // the folder's handle; anything else is reported as unconfirmed.
-        let landed = match (handle_name(handle.0), handle_name(pin.handle.0)) {
+        let landed = match (handle_name(handle), handle_name(pin.handle.0)) {
             (Some(file), Some(folder)) => {
                 same_name(&folder, &pin.name) && same_name(&file, &joined(&folder, name))
             }
@@ -536,6 +596,90 @@ mod windows {
         }
     }
 
+    /// How [`create_in`] failed: the name is taken, the system refused before anything
+    /// existed (or a mismatching creation was deleted again), or the outcome is unknown.
+    pub enum CreateFailure {
+        Exists,
+        Denied,
+        Unknown,
+    }
+
+    /// Creates the new file `name` (one bare component) inside the pinned folder: exclusive
+    /// (`CREATE_NEW`, a link of that name counts as taken), held with read, write and delete
+    /// access and shared for reading only, so nobody else can write, rename or delete it while
+    /// held. The created handle must be a single-link regular file named `name` under the
+    /// pinned folder's current name; otherwise it is deleted through its own handle.
+    pub fn create_in(
+        pin: &FolderPin,
+        name: &[u16],
+    ) -> Result<(std::fs::File, super::Identity), CreateFailure> {
+        if !bare(name) {
+            return Err(CreateFailure::Denied);
+        }
+        let mut path = joined(&pin.path, name);
+        path.push(0);
+        // SAFETY: `path` is a live NUL-terminated UTF-16 buffer without an interior NUL (a
+        // bare name joined to the pinned folder's path); the security attributes and the
+        // template are null ("none"); CREATE_NEW never opens or truncates an existing object.
+        let raw = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | DELETE,
+                FILE_SHARE_READ,
+                core::ptr::null(),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if raw.is_null() || raw as isize == -1 {
+            // SAFETY: takes no arguments; reads this thread's last error.
+            return Err(match unsafe { GetLastError() } {
+                80 | 183 => CreateFailure::Exists,
+                2 | 3 | 5 | 19 | 32 | 33 | 123 | 206 => CreateFailure::Denied,
+                _ => CreateFailure::Unknown,
+            });
+        }
+        let handle = Handle(raw);
+        let checked = query(handle.0).filter(|(identity, attributes)| {
+            identity.links == 1
+                && attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        });
+        let placed = match (handle_name(handle.0), handle_name(pin.handle.0)) {
+            (Some(file), Some(folder)) => {
+                same_name(&folder, &pin.name) && same_name(&file, &joined(&pin.name, name))
+            }
+            _ => false,
+        };
+        match checked {
+            Some((identity, _)) if placed => {
+                use std::os::windows::io::FromRawHandle as _;
+                // SAFETY: the handle is a valid file handle this call opened; `into_raw` gives
+                // it up, and the `File` becomes its only owner and closes it.
+                let file = unsafe { std::fs::File::from_raw_handle(handle.into_raw()) };
+                Ok((file, identity))
+            }
+            _ if dispose(handle.0) => Err(CreateFailure::Denied),
+            _ => Err(CreateFailure::Unknown),
+        }
+    }
+
+    /// Deletes the file behind the open `handle` (DELETE access) when its last handle closes.
+    pub fn dispose(handle: *mut c_void) -> bool {
+        // `FILE_DISPOSITION_INFO`: one BOOLEAN, `DeleteFile`.
+        let delete: u8 = 1;
+        // SAFETY: the caller keeps the handle open with DELETE access; `delete` is a live
+        // one-byte `FILE_DISPOSITION_INFO`, which the call only reads.
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FILE_DISPOSITION_INFO,
+                (&delete as *const u8).cast(),
+                1,
+            ) != 0
+        }
+    }
+
     /// The calling thread's active window, if any.
     pub fn active_window() -> Option<isize> {
         // SAFETY: takes no arguments and returns a window handle by value.
@@ -543,31 +687,36 @@ mod windows {
         (!window.is_null()).then_some(window as isize)
     }
 
-    /// See `super::confirm`. Every text buffer is NUL-terminated and outlives the call.
-    pub fn confirm(
+    /// See `super::choose`. Every text buffer is NUL-terminated and outlives the call.
+    pub fn choose(
         owner: Option<isize>,
         title: &[u16],
         instruction: &[u16],
         content: &[u16],
-        yes: &[u16],
-        no: &[u16],
-    ) -> bool {
+        labels: &[Vec<u16>],
+        default: usize,
+        warning: bool,
+    ) -> Option<usize> {
         // A window that closed meanwhile is not an owner.
         // SAFETY: `IsWindow` accepts any value and only reports whether it names a window.
         let parent = owner
             .map(|w| w as *mut c_void)
             .filter(|&w| unsafe { IsWindow(w) } != 0)
             .unwrap_or(core::ptr::null_mut());
-        let buttons = [
-            TaskDialogButton {
-                id: CONFIRM_ID,
-                text: yes.as_ptr(),
-            },
-            TaskDialogButton {
-                id: CANCEL_ID,
-                text: no.as_ptr(),
-            },
-        ];
+        let buttons: Vec<TaskDialogButton> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, text)| TaskDialogButton {
+                id: FIRST_ID + i as i32,
+                text: text.as_ptr(),
+            })
+            .collect();
+        let default_id = FIRST_ID + default.min(labels.len().saturating_sub(1)) as i32;
+        let icon = if warning {
+            TD_WARNING_ICON
+        } else {
+            TD_INFORMATION_ICON
+        };
         let config = TaskDialogConfig {
             size: core::mem::size_of::<TaskDialogConfig>() as u32,
             parent,
@@ -577,12 +726,12 @@ mod windows {
                 | TDF_SIZE_TO_CONTENT,
             common_buttons: 0,
             title: title.as_ptr(),
-            main_icon: TD_INFORMATION_ICON as *const u16,
+            main_icon: icon as *const u16,
             main_instruction: instruction.as_ptr(),
             content: content.as_ptr(),
             button_count: buttons.len() as u32,
             buttons: buttons.as_ptr(),
-            default_button: CANCEL_ID,
+            default_button: default_id,
             radio_count: 0,
             radios: core::ptr::null(),
             default_radio: 0,
@@ -596,7 +745,7 @@ mod windows {
             callback_data: 0,
             width: 0,
         };
-        let mut pressed: i32 = CANCEL_ID;
+        let mut pressed: i32 = 0;
         // SAFETY: `config` and `buttons` are live locals of the packed `commctrl.h` layouts;
         // every string they point to is a NUL-terminated buffer borrowed for this call; the
         // instance is null (no resource strings are used); only the pressed button is
@@ -609,8 +758,9 @@ mod windows {
                 core::ptr::null_mut(),
             )
         };
-        // Escape, the close button and any failure answer like Cancel.
-        result >= 0 && pressed == CONFIRM_ID
+        // Escape, the close button and any failure answer none of the buttons.
+        let index = usize::try_from(pressed.checked_sub(FIRST_ID)?).ok()?;
+        (result >= 0 && index < labels.len()).then_some(index)
     }
 
     /// Milliseconds between 1601-01-01 and 1970-01-01.
@@ -823,12 +973,147 @@ pub fn rename_no_replace(
     let name: Vec<u16> = name.encode_utf16().collect();
     #[cfg(windows)]
     {
-        windows::rename_no_replace(&pin.inner, &source, &name, expected)
+        windows::rename_in(&pin.inner, &source, &name, expected, false)
     }
     #[cfg(not(windows))]
     {
         let _ = (pin, source, name, expected);
         RenameOutcome::Denied
+    }
+}
+
+/// How [`create_in`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// The name is taken (also by a link): nothing was created.
+    Exists,
+    /// Refused before anything existed, or a creation that was not the expected file was
+    /// deleted again through its own handle.
+    Denied,
+    /// The outcome cannot be confirmed.
+    Unknown,
+}
+
+/// A new file this host created inside a pinned folder and still holds: read, write and
+/// delete access, shared for reading only, so while it is held nobody else can write,
+/// rename or delete it. Dropped before [`PinnedFile::keep`] or a rename that may have
+/// happened, it is deleted through its own handle (never by path).
+pub struct PinnedFile {
+    file: Option<std::fs::File>,
+    identity: Identity,
+    name: String,
+    keep: bool,
+}
+
+impl PinnedFile {
+    pub fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    /// The open file (`None` only after [`PinnedFile::close`]).
+    pub fn file(&mut self) -> Option<&mut std::fs::File> {
+        self.file.as_mut()
+    }
+
+    /// Keeps the file: dropping it then only closes the handle.
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+
+    /// Closes the handle (the file is kept or deleted as [`Drop`] decides).
+    pub fn close(mut self) {
+        self.release();
+    }
+
+    /// Deletes the file through its handle (unless it was kept) and closes it; whether the
+    /// file is gone.
+    pub fn discard(mut self) -> bool {
+        !self.keep && self.release()
+    }
+
+    /// Closes the handle, deleting the file first unless it is kept; whether a delete that
+    /// was due succeeded (`true` when none was due).
+    fn release(&mut self) -> bool {
+        let Some(file) = self.file.take() else {
+            return true;
+        };
+        #[cfg(windows)]
+        let deleted = self.keep || {
+            use std::os::windows::io::AsRawHandle as _;
+            windows::dispose(file.as_raw_handle())
+        };
+        #[cfg(not(windows))]
+        let deleted = self.keep;
+        drop(file);
+        deleted
+    }
+
+    /// Renames this file, which must still be directly inside the pinned folder under the
+    /// name it was created with, to the bare `name` there, replacing an existing file of that
+    /// name (a save's replacement of its target, the reference's `fs.rename`). The checks of
+    /// [`rename_no_replace`] run on this very handle. Once the rename may have happened the
+    /// file is kept (it may be the target now). A read-only or busy target refuses
+    /// (`Denied`): nothing was replaced.
+    pub fn rename_replace(&mut self, pin: &FolderPin, name: &str) -> RenameOutcome {
+        let Some(file) = self.file.as_ref() else {
+            return RenameOutcome::Denied;
+        };
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let base: Vec<u16> = self.name.encode_utf16().collect();
+        #[cfg(windows)]
+        let outcome = {
+            use std::os::windows::io::AsRawHandle as _;
+            windows::rename_checked(
+                &pin.inner,
+                file.as_raw_handle(),
+                &base,
+                &name,
+                self.identity,
+                true,
+            )
+        };
+        #[cfg(not(windows))]
+        let outcome = {
+            let _ = (pin, file, name, base);
+            RenameOutcome::Denied
+        };
+        if !matches!(outcome, RenameOutcome::Denied | RenameOutcome::Exists) {
+            self.keep = true;
+        }
+        outcome
+    }
+}
+
+impl Drop for PinnedFile {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Creates the new file `name` (one bare component) inside the pinned folder, exclusively
+/// (a link of that name counts as taken), and holds it as a [`PinnedFile`]. The created
+/// handle must be a single-link regular file named `name` under the pinned folder's current
+/// name; otherwise it is deleted again through its own handle ([`CreateOutcome::Denied`]).
+pub fn create_in(pin: &FolderPin, name: &str) -> Result<PinnedFile, CreateOutcome> {
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    #[cfg(windows)]
+    {
+        match windows::create_in(&pin.inner, &wide) {
+            Ok((file, identity)) => Ok(PinnedFile {
+                file: Some(file),
+                identity,
+                name: name.to_owned(),
+                keep: false,
+            }),
+            Err(windows::CreateFailure::Exists) => Err(CreateOutcome::Exists),
+            Err(windows::CreateFailure::Denied) => Err(CreateOutcome::Denied),
+            Err(windows::CreateFailure::Unknown) => Err(CreateOutcome::Unknown),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pin, wide);
+        Err(CreateOutcome::Denied)
     }
 }
 
@@ -867,21 +1152,51 @@ pub fn confirm(
     yes: &str,
     no: &str,
 ) -> bool {
+    choose(owner, title, instruction, content, &[yes, no], 1, false) == Some(0)
+}
+
+/// A modal task dialog owned by `owner` with the window `title`, the main `instruction`,
+/// the `content` and one button per label, `default` focused (the reference's `defaultId`),
+/// with the warning icon when `warning` (Electron's `type: 'warning'`), else the information
+/// icon. Blocks until the dialog closes: call it on a thread of its own, never on the UI
+/// thread. The pressed button's index; `None` for Escape, the close button or a failure
+/// (the caller answers its `cancelId`).
+pub fn choose(
+    owner: Option<isize>,
+    title: &str,
+    instruction: &str,
+    content: &str,
+    labels: &[&str],
+    default: usize,
+    warning: bool,
+) -> Option<usize> {
+    if labels.is_empty() {
+        return None;
+    }
     #[cfg(windows)]
     {
-        windows::confirm(
+        let labels: Vec<Vec<u16>> = labels.iter().map(|l| wide_text(l)).collect();
+        windows::choose(
             owner,
             &wide_text(title),
             &wide_text(instruction),
             &wide_text(content),
-            &wide_text(yes),
-            &wide_text(no),
+            &labels,
+            default,
+            warning,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (owner, wide_text(title), instruction, content, yes, no);
-        false
+        let _ = (
+            owner,
+            wide_text(title),
+            instruction,
+            content,
+            default,
+            warning,
+        );
+        None
     }
 }
 
@@ -1106,6 +1421,77 @@ mod identity_tests {
                 RenameOutcome::Denied
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_files_are_exclusive_held_and_deleted_through_their_handle() {
+        use std::io::Write as _;
+        let scratch = Scratch::new("pinned");
+        let folder = scratch.root.to_str().expect("unicode").to_owned();
+        let target = scratch.path("alvo.txt");
+        std::fs::write(&target, b"antigo").unwrap();
+        let pin = pin_folder(&folder, file_identity(&folder).unwrap()).expect("pin");
+        // An existing name is never opened; a name that is not one bare component refuses.
+        assert_eq!(
+            create_in(&pin, "alvo.txt").err(),
+            Some(CreateOutcome::Exists)
+        );
+        for name in ["", "..", r"sub\x.tmp", "x:stream"] {
+            assert_eq!(
+                create_in(&pin, name).err(),
+                Some(CreateOutcome::Denied),
+                "{name}"
+            );
+        }
+        // Dropped before it is kept: deleted through its handle.
+        let temporary = scratch.path("t1.tmp");
+        let mut staged = create_in(&pin, "t1.tmp").expect("create");
+        staged.file().unwrap().write_all(b"novo").unwrap();
+        assert_eq!(staged.identity().links, 1);
+        // While held, nobody else can write, rename or delete it.
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&temporary)
+                .is_err()
+        );
+        assert!(std::fs::rename(&temporary, scratch.path("t2.tmp")).is_err());
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"novo");
+        drop(staged);
+        assert!(std::fs::symlink_metadata(&temporary).is_err());
+        // Renamed over the target through its own handle: the target is replaced and kept.
+        let mut staged = create_in(&pin, "t3.tmp").expect("create");
+        staged.file().unwrap().write_all(b"novo").unwrap();
+        let identity = staged.identity();
+        assert_eq!(
+            staged.rename_replace(&pin, "alvo.txt"),
+            RenameOutcome::Moved
+        );
+        staged.close();
+        assert_eq!(std::fs::read(&target).unwrap(), b"novo");
+        assert_eq!(file_identity(&target), Some(identity));
+        assert!(std::fs::symlink_metadata(scratch.path("t3.tmp")).is_err());
+        // A read-only target refuses; the temporary is then deleted when dropped.
+        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions.clone()).unwrap();
+        let mut staged = create_in(&pin, "t4.tmp").expect("create");
+        assert_eq!(
+            staged.rename_replace(&pin, "alvo.txt"),
+            RenameOutcome::Denied
+        );
+        drop(staged);
+        assert!(std::fs::symlink_metadata(scratch.path("t4.tmp")).is_err());
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&target, permissions).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"novo");
+        // A kept file stays.
+        let mut kept = create_in(&pin, "novo.md").expect("create");
+        kept.keep();
+        kept.close();
+        assert!(std::fs::symlink_metadata(scratch.path("novo.md")).is_ok());
     }
 
     /// The rename lands in the pinned folder; a source outside it is refused; a folder

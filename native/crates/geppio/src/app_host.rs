@@ -260,7 +260,7 @@ impl Workbench {
     }
 
     /// The "Projeto local e recuperação" popover: the open folder (or none), open or switch,
-    /// close, the loose file (not available yet), the notes, the "Lembrar" preference, the
+    /// close, the loose file, the notes, the "Lembrar" preference, the
     /// remembered project and its restoration, "Esquecer recuperação local" and the status
     /// line. Its actions are disabled in Edit and while the Explorer works.
     pub(crate) fn workspace_popover(
@@ -347,11 +347,12 @@ impl Workbench {
                                 .on_click(cx.listener(|this, _, _, cx| this.release_project(cx))),
                         )
                     })
-                    // Opening a loose file needs the editor: shown, not available yet.
+                    // `standalone`: a picked file opens; then the project closes.
                     .child(
                         button("workspace-standalone")
                             .label("Abrir arquivo avulso")
-                            .disabled(true),
+                            .disabled(locked || self.documents_disabled())
+                            .on_click(cx.listener(|this, _, _, cx| this.document_open(true, cx))),
                     )
                     .child(note(
                         "Trocar ou fechar projeto mantém as abas e o Terminal abertos. Salve os rascunhos antes de sair.",

@@ -34,7 +34,7 @@ use crate::workspace_fs::Memory;
 
 /// The verbatim form of a drive path (`C:\x` → `\\?\C:\x`). The core only hands out
 /// lexical drive paths; anything else is refused rather than guessed.
-fn verbatim(path: &str) -> Result<String, ExplorerError> {
+pub(crate) fn verbatim(path: &str) -> Result<String, ExplorerError> {
     let bytes = path.as_bytes();
     let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
     if !drive || path.contains('\0') {
@@ -118,7 +118,7 @@ fn raw_name(name: &std::ffi::OsStr) -> RawName {
 
 /// A canonical path as the drive spelling the Explorer compares: `\\?\C:\x` → `C:\x`.
 /// `\\?\UNC\…`, any other device form and non-Unicode paths give `None`.
-fn plain_path(path: &Path) -> Option<String> {
+pub(crate) fn plain_path(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let text = text.strip_prefix(r"\\?\").unwrap_or(text);
     let bytes = text.as_bytes();
@@ -140,6 +140,18 @@ pub fn overlaps_protected(project: &str, protected: &[String]) -> bool {
         dir == project
             || dir.starts_with(&format!("{project}\\"))
             || project.starts_with(&format!("{dir}\\"))
+    })
+}
+
+/// Whether the file `path` is a protected folder or lies inside one (a Save As destination
+/// the reference's `permitted` refuses: never write into an app profile). Compared like
+/// [`overlaps_protected`], with the protected folders' canonical spellings.
+pub fn inside_protected(path: &str, protected: &[PathBuf]) -> bool {
+    let fold = |p: &str| p.trim_end_matches('\\').to_lowercase();
+    let path = fold(path);
+    protected_spellings(protected).iter().any(|dir| {
+        let dir = fold(dir);
+        path == dir || path.starts_with(&format!("{dir}\\"))
     })
 }
 
@@ -185,6 +197,10 @@ struct HostBridge<'a> {
     fs: HostFs,
     pick: Option<Result<String, ExplorerError>>,
     protected: &'a [String],
+    /// The open documents' paths, lowercased (`workspace.hasFileBinding`).
+    bound: &'a [String],
+    /// A confirmed rename of a bound file: its old and new drive paths.
+    moved: Option<(String, String)>,
 }
 
 impl ExplorerBridge for HostBridge<'_> {
@@ -208,7 +224,15 @@ impl ExplorerBridge for HostBridge<'_> {
         self.store.release(root)
     }
     fn mutate(&mut self, operation: Mutation, root: NodeId, node: NodeId, name: &str) -> Receipt {
-        write(self.store, operation, root, node, name)
+        write(
+            self.store,
+            operation,
+            root,
+            node,
+            name,
+            self.bound,
+            &mut self.moved,
+        )
     }
 }
 
@@ -255,6 +279,9 @@ pub enum Op {
         node: NodeId,
         parent: Option<NodeId>,
         name: String,
+        /// The open documents' paths, lowercased: a bound destination or parent refuses; a
+        /// bound source is renamed and the document follows it (the rename binding).
+        bound: Vec<String>,
     },
     /// "Lembrar projeto e abas salvas".
     Configure(bool),
@@ -267,7 +294,17 @@ pub enum Op {
     RestoreCommit(Project),
     /// The window is closing with a project open: remember it.
     Persist,
+    /// Open a listed file in the editor through the grant (`explorer:open`): its path is
+    /// revalidated, the file is read as a document and the grant is checked once more.
+    OpenFile(NodeId),
 }
+
+/// A file the Explorer read for the editor: the document and its names below the root, or
+/// the refusal (a document error, or the Explorer's own message).
+pub type FileOpen = Result<
+    (crate::document_fs::Opened, Vec<String>),
+    (Option<geppio_core::document::DocumentError>, String),
+>;
 
 /// The consent the restore asks for: the folder's name and exact path, the remembered
 /// drafts, and the project witness the commit checks again.
@@ -287,6 +324,14 @@ pub struct Outcome {
     pub held: Held,
     pub git: Option<bool>,
     pub offer: Option<Offer>,
+    /// An [`Op::OpenFile`]'s node and result.
+    pub opened: Option<(NodeId, FileOpen)>,
+    /// A confirmed rename of an open document's file: its old drive path and the file read
+    /// again at the new name.
+    pub renamed: Option<(
+        String,
+        Result<crate::document_fs::Evidence, geppio_core::document::DocumentError>,
+    )>,
 }
 
 /// Whether the selected root holds a `.git` entry (file, folder or link), looked up
@@ -350,6 +395,8 @@ fn restore_commit(
         fs: HostFs,
         pick: Some(Ok(project.path.clone())),
         protected,
+        bound: &[],
+        moved: None,
     };
     session.select(&mut bridge);
     let committed = session.root().is_some()
@@ -361,7 +408,7 @@ fn restore_commit(
         *session = ExplorerSession::new();
         return false;
     }
-    // The native host has no editor yet: remembered files are not reopened.
+    // Remembered files are not reopened yet (D1b-2): the project root only.
     memory.state.message = Some(workspace::restored_message(
         record.files.len(),
         0,
@@ -383,6 +430,8 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
     };
     let looks = matches!(op, Op::Select(_) | Op::Refresh | Op::RestoreCommit(_));
     let mut offer = None;
+    let mut opened = None;
+    let mut renamed = None;
     match op {
         Op::Load => memory.load(),
         Op::Select(pick) => {
@@ -392,6 +441,8 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
                 fs: HostFs,
                 pick: Some(pick),
                 protected: &spellings,
+                bound: &[],
+                moved: None,
             };
             session.select(&mut bridge);
             let after = session.root().map(|root| root.id);
@@ -410,6 +461,8 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
                 fs: HostFs,
                 pick: None,
                 protected: &spellings,
+                bound: &[],
+                moved: None,
             },
         ),
         Op::Refresh => session.refresh(&mut HostBridge {
@@ -417,6 +470,8 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
             fs: HostFs,
             pick: None,
             protected: &spellings,
+            bound: &[],
+            moved: None,
         }),
         Op::Release => {
             // `WorkspaceOwner.close`: the project is remembered first (a failure reports
@@ -432,18 +487,25 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
             node,
             parent,
             name,
-        } => session.mutate(
-            operation,
-            node,
-            parent,
-            &name,
-            &mut HostBridge {
+            bound,
+        } => {
+            let mut bridge = HostBridge {
                 store: &mut store,
                 fs: HostFs,
                 pick: None,
                 protected: &spellings,
-            },
-        ),
+                bound: &bound,
+                moved: None,
+            };
+            session.mutate(operation, node, parent, &name, &mut bridge);
+            // The rename binding: the open document follows its file, reread at the new name.
+            if let Some((from, to)) = bridge.moved.take() {
+                renamed = Some((
+                    from,
+                    crate::document_fs::read(&to).map(|(evidence, _)| evidence),
+                ));
+            }
+        }
         Op::Configure(remember) => {
             session.set_error(None);
             if !memory.configure(remember, store.descriptor()) {
@@ -471,6 +533,7 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
         Op::Persist => {
             memory.persist(store.descriptor());
         }
+        Op::OpenFile(node) => opened = Some((node, open_file(&session, &store, node))),
     }
     let git = session
         .root()
@@ -482,11 +545,33 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
         held: Held { store, memory },
         git,
         offer,
+        opened,
+        renamed,
     }
 }
 
+/// `explorer:open`: the grant's revalidated path, the document read, the grant checked
+/// again (`authorize`), and the names below the revalidated root.
+fn open_file(session: &ExplorerSession, store: &DirectoryStore, node: NodeId) -> FileOpen {
+    let refused = |error: ExplorerError| (None, error.message().to_owned());
+    let root = session
+        .root()
+        .map(|root| root.id)
+        .ok_or_else(|| refused(ExplorerError::Stale))?;
+    let path = store.file(root, node, &mut HostFs).map_err(refused)?;
+    let opened =
+        crate::document_fs::open(&path).map_err(|code| (Some(code), code.message().to_owned()))?;
+    if store.file(root, node, &mut HostFs).map_err(refused)? != path {
+        return Err(refused(ExplorerError::Stale));
+    }
+    let folder = store.folder(root, &mut HostFs).map_err(refused)?;
+    let names = crate::document_fs::names_below(&folder, &path)
+        .ok_or_else(|| refused(ExplorerError::Stale))?;
+    Ok((opened, names))
+}
+
 /// The identity a frozen chain recorded for its first object (`volume:index:creation`).
-fn frozen_identity(chain: &str) -> Option<crate::platform::Identity> {
+pub(crate) fn frozen_identity(chain: &str) -> Option<crate::platform::Identity> {
     let mut parts = chain.split('/').next()?.split(':');
     let identity = crate::platform::Identity {
         volume_serial: parts.next()?.parse().ok()?,
@@ -545,14 +630,19 @@ fn known_refusal(error: &std::io::Error) -> bool {
 
 /// `mutateExplorer` (`main/explorer-write.ts`) for the native host: one create-file,
 /// create-directory or rename-file through the grant, with the reference's checks and
-/// receipts. There is no open document yet, so no binding is checked. The rename is the
-/// platform's non-replacing handle rename instead of the reference's PowerShell helper.
+/// receipts. A destination or parent that an open document is bound to (`bound`, lowercased
+/// paths) refuses with the reference's `unavailable()` message. A bound rename source is the
+/// reference's rename binding: the rename goes ahead and `moved` receives the old and new
+/// paths once it is confirmed, so the document follows. The rename is the platform's
+/// non-replacing handle rename instead of the reference's PowerShell helper.
 pub fn write(
     store: &mut DirectoryStore,
     operation: Mutation,
     root: NodeId,
     node: NodeId,
     name: &str,
+    bound: &[String],
+    moved: &mut Option<(String, String)>,
 ) -> Receipt {
     if !valid_basename(name) {
         return Receipt::refused(write::INVALID);
@@ -560,7 +650,15 @@ pub fn write(
     // Set once a write may have happened: every later failure is unconfirmed, never
     // rolled back.
     let mut possible = false;
-    match attempt(store, operation, root, node, name, &mut possible) {
+    match attempt(
+        store,
+        operation,
+        root,
+        node,
+        name,
+        (bound, moved),
+        &mut possible,
+    ) {
         Ok(receipt) => receipt,
         Err(_) if possible => Receipt::unconfirmed(),
         Err(Fail::Exists) => Receipt::collision(),
@@ -576,10 +674,22 @@ fn attempt(
     root: NodeId,
     node: NodeId,
     name: &str,
+    (bound, moved): (&[String], &mut Option<(String, String)>),
     possible: &mut bool,
 ) -> Result<Receipt, Fail> {
     let fs = &mut HostFs;
     let target = store.mutation_target(root, node, operation, name)?;
+    let is_bound = |path: &str| {
+        let path = path.to_lowercase();
+        bound.contains(&path)
+    };
+    let binding = target.source.as_ref().is_some_and(|s| is_bound(&s.path));
+    if is_bound(&target.parent)
+        || is_bound(&target.destination)
+        || (binding && operation != Mutation::RenameFile)
+    {
+        return Ok(Receipt::refused(write::BOUND));
+    }
     store.authorize(&target, fs)?;
     let destination = verbatim(&target.destination)?;
     // The receiving folder is held open, as the identity the grant froze for it, through
@@ -689,6 +799,9 @@ fn attempt(
         }
         let created = store.register_file(&target, &last.chain);
         return Ok(Receipt::confirmed(operation, created));
+    }
+    if binding && let Some(source) = &target.source {
+        *moved = Some((source.path.clone(), target.destination.clone()));
     }
     Ok(Receipt::confirmed(operation, None))
 }
@@ -1051,6 +1164,7 @@ mod tests {
                 node,
                 parent,
                 name: name.to_owned(),
+                bound: Vec::new(),
             },
             outcome.session,
             outcome.held,

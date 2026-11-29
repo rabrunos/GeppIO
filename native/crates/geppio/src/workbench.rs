@@ -77,6 +77,8 @@ pub struct Workbench {
     pub(crate) apps: crate::app_host::AppHost,
     /// The Explorer shared by GeppIO Code and the widget.
     pub(crate) explorer: crate::explorer_view::ExplorerUi,
+    /// The documents shared by GeppIO Code's editor and the file editor widget.
+    pub(crate) documents: crate::document_view::DocumentUi,
     /// The maximized Main surface (presentation only).
     pub(crate) maximize: crate::maximize_view::MaximizeUi,
     /// Header triggers, which regain focus when their panel closes.
@@ -311,6 +313,9 @@ impl Workbench {
                 crate::explorer_view::protected_folders(options.profile.as_ref()),
                 options.profile.clone(),
                 cx,
+            ),
+            documents: crate::document_view::DocumentUi::new(
+                crate::explorer_view::protected_folders(options.profile.as_ref()),
             ),
             maximize: Default::default(),
             triggers: Triggers {
@@ -874,6 +879,10 @@ impl Workbench {
             }
         }
         if self.menu.is_none() && self.edit_key(event, cx) {
+            return;
+        }
+        // Ctrl+S saves the active document wherever the focus is.
+        if self.document_shortcut(event, cx) {
             return;
         }
         if event.keystroke.key == "escape" {
@@ -1720,11 +1729,13 @@ impl Workbench {
         let terminal_focus =
             geppui::button::registered_focus(&SharedString::from("status-terminal"), cx);
         let fg = t.status_foreground;
+        let (state, title) = self.document_status();
         let document = geppui::titled(
-            div().id("status-document").child(code::NO_DOCUMENT),
+            div().id("status-document").child(state.label()),
             "status-document",
-            Some(code::document_title(None, code::NO_DOCUMENT).into()),
+            Some(title.into()),
         );
+        let document_items = self.document_status_items(m, t, locked, cx);
         // `.status-terminal`: a borderless 23px button; its focus outline is 1px inside.
         let terminal = geppui::titled(
             div()
@@ -1773,7 +1784,16 @@ impl Workbench {
                     .child(document)
                     .child(terminal),
             )
-            .when(!c.r.narrow, |el| el.child(div().child(VERSION)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap(m.px(gap))
+                    .children(document_items.into_iter().flatten())
+                    .when(!c.r.narrow, |el| el.child(div().child(VERSION))),
+            )
     }
 }
 
@@ -1961,7 +1981,7 @@ impl Render for Workbench {
         );
         // Main region.
         layers.push(if code {
-            self.code_editor(main_port, m, t)
+            self.code_editor(main_port, m, t, window, cx)
         } else if main_frames.is_empty() {
             abs(m, main_rect)
                 .child(self.empty_region(&c, "main", cx))

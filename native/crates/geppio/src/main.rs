@@ -7,6 +7,8 @@ mod bars;
 mod catalog;
 mod code_view;
 mod compositions_view;
+mod document_fs;
+mod document_view;
 mod drag_layer;
 mod edit;
 mod edit_chrome;

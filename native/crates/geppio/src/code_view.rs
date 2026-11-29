@@ -3,8 +3,9 @@
 //! - the activity rail "Atividades do Editor" on the Workbench rail frame;
 //! - the Sidebar panels: the shared Explorer ([`crate::explorer_view`]), project search
 //!   (`search/SearchPanel.tsx`) and Git (`git/GitChanges.tsx`);
-//! - the editor card in Main (`files-editor/FileEditor.tsx`) and the terminal card in the
-//!   Bottom tray (`terminal/TerminalView.tsx`).
+//! - the editor card in Main (`files-editor/FileEditor.tsx`, the live documents of
+//!   [`crate::document_view`]) and the terminal card in the Bottom tray
+//!   (`terminal/TerminalView.tsx`).
 //!
 //! Each panel sits exactly on the Workbench region port it replaces. Controls that need an
 //! editor, a terminal, Git or floating windows are shown in place and disabled.
@@ -504,132 +505,18 @@ impl Workbench {
             .child(div().child("Abra uma pasta no Explorador para consultar sua raiz Git."))
     }
 
-    /// `FileEditor` without documents on the Main port (`.direct-file-editor`). Below a
-    /// 700px-wide card the toolbar keeps only 18px icons (`@container (max-width: 700px)`).
-    pub(crate) fn code_editor(&self, rect: Rect, m: Metrics, t: Theme) -> AnyElement {
-        let compact = rect.w - 2.0 <= 700.0;
-        let tool = |id: &'static str,
-                    label: &'static str,
-                    icon: &'static str,
-                    title: Option<&'static str>| {
-            let b = button(id).disabled(true);
-            if compact {
-                b.icon(icon, 18.0)
-                    .padding_x(4.0)
-                    .accessible_name(label)
-                    .tooltip(title.unwrap_or(label))
-            } else {
-                let b = b.label(label);
-                match title {
-                    Some(title) => b.tooltip(title),
-                    None => b,
-                }
-            }
-        };
-        let group_tool = |id: &'static str, label: &'static str| {
-            button(id)
-                .plain()
-                .label(label)
-                .text(12.0, 400.0)
-                .disabled(true)
-        };
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .border_b(m.border(1.0))
-            .border_color(t.border)
-            .map(|el| {
-                if compact {
-                    el.gap(m.px(4.0)).px(m.px(6.0)).py(m.px(4.0))
-                } else {
-                    el.flex_wrap().gap(m.px(6.0)).p(m.px(10.0))
-                }
-            })
-            .child(
-                div()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .when(!compact, |el| el.flex_basis(m.px(100.0)))
-                    .when(compact, |el| el.flex_basis(m.px(0.0)))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font_weight(css_weight(700.0))
-                    .child(code::NO_OPEN_FILE),
-            )
-            // Documents need the editor: shown in place, not available yet.
-            .child(tool(
-                "code-editor-new",
-                "Novo documento",
-                "document-plus",
-                None,
-            ))
-            .child(tool(
-                "code-editor-open",
-                "Abrir arquivo",
-                "folder-open",
-                None,
-            ))
-            .child(tool(
-                "code-editor-save",
-                "Salvar arquivo",
-                "document-arrow-down",
-                None,
-            ))
-            .child(tool(
-                "code-editor-save-as",
-                "Salvar como",
-                "pencil-square",
-                Some("Abra ou crie um documento."),
-            ))
-            .child(tool(
-                "code-editor-save-all",
-                "Salvar todos",
-                "document-duplicate",
-                Some("Abra ou crie um documento."),
-            ));
-        let group_tools = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(m.px(6.0))
-            .px(m.px(6.0))
-            .py(m.px(2.0))
-            .overflow_hidden()
-            .child(group_tool("code-editor-tabs", "Organizar abas").expanded(false))
-            .child(
-                group_tool("code-editor-recovery", "Recuperação ativa · texto simples")
-                    .expanded(false),
-            )
-            .child(group_tool("code-editor-split", "Dividir editor"));
-        let empty = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .child(
-                div()
-                    .max_w(m.px(520.0))
-                    .p(m.px(24.0))
-                    .child(
-                        div()
-                            .id("code-editor-heading")
-                            .role(gpui::Role::Heading)
-                            .aria_level(2)
-                            .text_size(m.px(20.0))
-                            .line_height(m.px(normal_line(20.0)))
-                            .mb(m.px(12.0))
-                            .child("Seu primeiro documento"),
-                    )
-                    .child(div().mb(m.px(10.0)).child(
-                        "Abra um arquivo de texto ou código UTF-8 de até 1 MiB. O mesmo documento fica disponível no widget Editor de arquivo.",
-                    )),
-            );
+    /// `FileEditor` on the Main port (`.direct-file-editor`): the window's documents in a
+    /// card ([`crate::document_view`]). Below a 700px-wide card the toolbar keeps only 18px
+    /// icons (`@container (max-width: 700px)`).
+    pub(crate) fn code_editor(
+        &mut self,
+        rect: Rect,
+        m: Metrics,
+        t: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content = self.document_card(rect.w - 2.0, false, m, t, window, cx);
         crate::workbench::abs(m, rect.into())
             .child(
                 card(m, t)
@@ -637,43 +524,7 @@ impl Workbench {
                     .role(gpui::Role::Region)
                     .aria_label("Arquivos & Editor")
                     .size_full()
-                    .flex()
-                    .flex_col()
-                    .text_size(m.px(13.0))
-                    .line_height(m.px(normal_line(13.0)))
-                    .text_color(t.text)
-                    .child(toolbar)
-                    .child(group_tools)
-                    .child(empty)
-                    .child(
-                        div()
-                            .id("code-editor-feedback")
-                            .role(gpui::Role::Status)
-                            .flex()
-                            .flex_none()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(m.px(8.0))
-                            .py(m.px(8.0))
-                            .px(m.px(10.0))
-                            .border_t(m.border(1.0))
-                            .border_color(t.border)
-                            .text_size(m.px(12.0))
-                            .line_height(m.px(16.0))
-                            .child(div().child("Seleção por diálogo nativo")),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(m.px(4.0))
-                            .px(m.px(10.0))
-                            .pb(m.px(8.0))
-                            .text_size(m.px(11.0))
-                            .line_height(m.px(11.0 * 1.4))
-                            .text_color(t.text_muted)
-                            .child("Piloto para arquivos comuns em pasta privada. Salvar substitui o arquivo: permissões específicas e metadados adicionais do Windows não são preservados."),
-                    ),
+                    .child(content),
             )
             .into_any_element()
     }

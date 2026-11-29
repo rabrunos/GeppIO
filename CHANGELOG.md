@@ -2,6 +2,34 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.113] — 2026-11-29
+
+- **Native host: the native editor in the app (D1b-1, #75).** No new crate.
+  - **Document session.** One per window, shared by GeppIO Code's editor card and the "Editor de arquivo" widget (`host:file-editor`, in the catalog and maximizable):
+    - up to 8 documents and 8 MiB, in tabs with close buttons; each tab has its own editor (`geppui::editor`), undo history, selection and scroll;
+    - "Novo documento" ("Sem título N"), "Abrir arquivo" (system dialog), a click or Enter on an Explorer file, and "Abrir arquivo avulso" in the project popover;
+    - "Salvar arquivo" and Ctrl+S, "Salvar como", "Salvar todos" in opening order, "Recarregar do disco", "Fechar arquivo" and "Copiar rascunho";
+    - "No projeto · …" / "Arquivo avulso" in the title, and the reference's feedback lines.
+  - **Status bar:** the document state, "Ln, Col" (UTF-16 columns), UTF-8/BOM, the actual line endings, and the session-only language select.
+  - **Native dialogs** (task dialogs with the reference's texts and default buttons): unsaved changes on closing a tab and on closing the window (each dirty document in opening order), overwrite on Save As, and discard on reload.
+  - **Disk side (`document_fs.rs`):**
+    - reads check the Explorer's identity chain, the 1 MiB cap and the handle stamp before and after, then decode strictly;
+    - a save compares the evidence byte for byte, writes nothing when the bytes are equal, refuses a read-only target, and creates an exclusive temporary under the pinned folder;
+    - the temporary is flushed and verified, then renamed over the target through its own handle, and the result is read back;
+    - a save that does not commit deletes the temporary through its handle, never by path;
+    - Save As refuses protected folders, `.git` and the paths of other open documents, and creates the new file exclusively under the pinned folder;
+    - BOM and every line-ending pattern are preserved exactly.
+  - **`platform.rs`:** `create_in`/`PinnedFile`, an exclusive creation inside a pinned folder that is renamed or deleted through its own handle, and `choose`, an N-button task dialog.
+  - **Locks.** While an operation, a dialog or the window close runs, every control is disabled and every editor is read-only. A running operation blocks the window close.
+  - **Rename binding.** Renaming an open document's file in the Explorer moves the document along, keeping its draft. The file is read again at the new name and must be the same file with the same bytes; otherwise saving stays refused with the reference's "Renomeação não confirmada…". Writes over an open document's file refuse ("vínculo ativo").
+  - **Independent security review:** no High. Fixed:
+    - M1: Save As onto the document's own file keeps the conflict guard;
+    - M2: drafts stay locked through the window close;
+    - L1/L2: pinned creation, and handle rename and delete;
+    - L4: one busy flag for the Explorer, plus open-file binding checks;
+    - L6, L7, L8, and the re-review's N1–N4;
+    - a third look at the rename binding: documents are now locked while an Explorer write runs.
+
 ## [0.1.0-alpha.112] — 2026-11-29
 
 - **Native host: project memory, Explorer writes and maximize (D1a-2, #75).**

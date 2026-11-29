@@ -141,6 +141,9 @@ pub const COLLISION: &str = "Já existe um item com esse nome. Escolha outro nom
 /// `unconfirmed()` without an open-file binding.
 pub const UNCONFIRMED: &str =
     "Não foi possível confirmar a alteração. Confira a pasta antes de tentar novamente.";
+/// `unconfirmed()` with a rename binding: the open document's new file could not be
+/// confirmed as the same file.
+pub const RENAME_UNCONFIRMED: &str = "Renomeação não confirmada. O rascunho foi mantido. Use Recarregar do disco para conferir o vínculo antes de salvar.";
 /// The rename helper reported a refusal (`denied`), verbatim from the reference.
 pub const RENAME_DENIED: &str = "A renomeação foi recusada. Confira o vínculo, as permissões e a disponibilidade do PowerShell.";
 /// An operating-system refusal before any write.

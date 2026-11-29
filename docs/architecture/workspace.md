@@ -84,7 +84,8 @@ are not certified. Existing document replacement ACL/ADS/metadata limits still a
 
 ## Native host (GPUI)
 
-The native host remembers the project root only (no documents yet, so `files` stays empty).
+The native host remembers the project root only (open documents are not remembered yet, so
+`files` stays empty).
 `workspace-session.v1.json` lives in the native profile beside `workbench.json`, never in
 Electron's `%APPDATA%\geppio`. `geppio-core` (`workspace.rs`) holds the schema, the strict
 validator, the serializer and the popover status; `tools/native-fixtures.ts` replays the
