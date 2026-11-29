@@ -65,6 +65,36 @@ pub struct HoverState {
     progress: Transition,
 }
 
+/// Hover states a host reads back by element id (automation traces only). Empty unless a
+/// host asked for an id with [`probe_hover`].
+#[derive(Default)]
+struct HoverProbes(std::collections::HashMap<SharedString, Option<Entity<HoverState>>>);
+
+impl gpui::Global for HoverProbes {}
+
+/// Keeps the hover state of the element `id` readable through [`probed_hover`].
+pub fn probe_hover(id: impl Into<SharedString>, cx: &mut App) {
+    cx.default_global::<HoverProbes>()
+        .0
+        .entry(id.into())
+        .or_insert(None);
+}
+
+/// The probed element's hover progress at `now` and whether it animates. Read only: a
+/// pending change is applied by the element itself when it renders.
+pub fn probed_hover(id: &str, now: f64, cx: &App) -> Option<(f32, bool)> {
+    let state = cx
+        .try_global::<HoverProbes>()?
+        .0
+        .get(id)?
+        .as_ref()?
+        .read(cx);
+    Some((
+        state.progress.value(now) as f32,
+        state.progress.animating(now),
+    ))
+}
+
 /// Returns the element's hover state and its eased progress at frame time.
 pub fn hover_state(
     id: &SharedString,
@@ -77,6 +107,14 @@ pub fn hover_state(
         pressed: false,
         progress: Transition::new(0.0),
     });
+    if cx
+        .try_global::<HoverProbes>()
+        .is_some_and(|p| p.0.contains_key(id))
+    {
+        cx.global_mut::<HoverProbes>()
+            .0
+            .insert(id.clone(), Some(state.clone()));
+    }
     let now = appearance(cx).clock.now();
     let (hovered, progress, animating) = state.update(cx, |s, _| {
         let p = s.progress.sample(now) as f32;
@@ -232,6 +270,8 @@ pub struct IconButton {
     hover_bg: Option<Hsla>,
     hover_color: Option<Hsla>,
     selected: bool,
+    /// `aria-pressed` without a visual state of its own.
+    pressed: Option<bool>,
     destructive: bool,
     disabled: bool,
     on_click: Option<ClickHandler>,
@@ -250,6 +290,7 @@ pub fn icon_button(id: impl Into<SharedString>, icon: impl Into<SharedString>) -
         hover_bg: None,
         hover_color: None,
         selected: false,
+        pressed: None,
         destructive: false,
         disabled: false,
         on_click: None,
@@ -287,6 +328,12 @@ impl IconButton {
     /// Current/selected (`aria-current`): accent on accent-soft.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+    /// A toggle (`aria-pressed`) that looks like a plain icon button: hosts whose reference
+    /// styles only `aria-current` (the Code activity rail) keep the rest colours.
+    pub fn pressed(mut self, pressed: bool) -> Self {
+        self.pressed = Some(pressed);
         self
     }
     /// Close-button variant: destructive background and white glyph on hover.
@@ -344,6 +391,9 @@ impl RenderOnce for IconButton {
             .role(gpui::Role::Button)
             .when_some(self.label.clone(), |el, label| el.aria_label(label))
             .when(self.selected, |el| el.aria_selected(true))
+            .when_some(self.pressed, |el, pressed| {
+                el.aria_toggled(toggled(pressed))
+            })
             .when(!self.disabled, |el| el.track_focus(&focus))
             .focus_visible(move |s| {
                 s.shadow(vec![
@@ -384,7 +434,8 @@ impl RenderOnce for IconButton {
     }
 }
 
-/// The 36px tool button (`.tool-button`) and the experience-switch pressed variant.
+/// The 36px tool button (`.tool-button`), its pressed toggle (the experience switch) and the
+/// bare `.ui-button` ([`Button::plain`]).
 #[derive(IntoElement)]
 pub struct Button {
     id: SharedString,
@@ -393,14 +444,21 @@ pub struct Button {
     width: Option<f32>,
     height: f32,
     radius: f32,
-    pressed: bool,
+    /// `aria-pressed`; `None` is not a toggle.
+    pressed: Option<bool>,
     primary: bool,
     accent: bool,
+    plain: bool,
     text_size: f32,
     weight: f32,
     padding_x: f32,
+    foreground: Option<Hsla>,
     disabled: bool,
     tooltip: Option<SharedString>,
+    /// `aria-label` when it differs from the visible label.
+    name: Option<SharedString>,
+    /// `aria-expanded` of a popup or disclosure trigger.
+    expanded: Option<bool>,
     /// `max-width` with `min-width: 0`: shrinks in a flex row, the label ends with "…".
     max_width: Option<f32>,
     on_click: Option<ClickHandler>,
@@ -415,14 +473,18 @@ pub fn button(id: impl Into<SharedString>) -> Button {
         width: None,
         height: 36.0,
         radius: 10.0,
-        pressed: false,
+        pressed: None,
         primary: false,
         accent: false,
+        plain: false,
         text_size: 13.0,
         weight: 400.0,
         padding_x: 11.0,
+        foreground: None,
         disabled: false,
         tooltip: None,
+        name: None,
+        expanded: None,
         max_width: None,
         on_click: None,
         focus: None,
@@ -456,9 +518,10 @@ impl Button {
         self.radius = radius;
         self
     }
-    /// `aria-pressed`: accent text and a 1px inset accent ring.
+    /// `aria-pressed`: a pressed tool button has accent text and a 1px accent ring inside its
+    /// border (`box-shadow: inset 0 0 0 1px currentColor`).
     pub fn pressed(mut self, pressed: bool) -> Self {
-        self.pressed = pressed;
+        self.pressed = Some(pressed);
         self
     }
     pub fn primary(mut self) -> Self {
@@ -468,6 +531,13 @@ impl Button {
     /// Accent-soft surface with an accent border and icon (the header Plugins button).
     pub fn accent(mut self) -> Self {
         self.accent = true;
+        self
+    }
+    /// The bare `.ui-button`: no border, background, padding or fixed height; the text takes
+    /// the host's size and colour (see [`Button::foreground`]). A pressed plain button only
+    /// reports its state; hosts draw their own pressed look.
+    pub fn plain(mut self) -> Self {
+        self.plain = true;
         self
     }
     /// Horizontal padding in CSS pixels (11 by default).
@@ -481,12 +551,27 @@ impl Button {
         self.weight = weight;
         self
     }
+    /// The text colour the button inherits from its host (the theme text by default).
+    pub fn foreground(mut self, color: Hsla) -> Self {
+        self.foreground = Some(color);
+        self
+    }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
+        self
+    }
+    /// The accessible name when it differs from the visible label (`aria-label`).
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+    /// Whether the popup or section this button opens is shown (`aria-expanded`).
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
     pub fn on_click(
@@ -503,6 +588,15 @@ impl Button {
     }
 }
 
+/// `aria-pressed` as an accessibility toggle state.
+fn toggled(pressed: bool) -> gpui::Toggled {
+    if pressed {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    }
+}
+
 impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = crate::theme(cx);
@@ -510,50 +604,61 @@ impl RenderOnce for Button {
         let (state, hovered, progress) = hover_state(&self.id, window, cx);
         let hovered = hovered && !self.disabled;
         let quiet = state.read(cx).pressed;
+        let pressed = self.pressed == Some(true);
+        let inherited = self.foreground.unwrap_or(t.text);
         let mut icon_color = None;
-        let (bg, border, fg) = if self.primary {
+        let mut ring = None;
+        let (bg, border, fg) = if self.plain {
+            (None, None, inherited)
+        } else if self.primary {
             (
-                if hovered { t.primary_hover } else { t.accent },
-                t.primary_border,
+                Some(if hovered { t.primary_hover } else { t.accent }),
+                Some(t.primary_border),
                 t.primary_foreground,
             )
         } else if self.accent {
             icon_color = Some(t.accent);
             (
-                if hovered {
+                Some(if hovered {
                     t.brand_soft_hover
                 } else {
                     t.accent_soft
-                },
-                t.accent_border,
+                }),
+                Some(t.accent_border),
                 t.text,
             )
         } else {
+            if pressed {
+                ring = Some(t.accent);
+            }
             (
-                if hovered { t.control_hover } else { t.surface },
-                if self.pressed {
-                    t.accent
-                } else {
-                    t.input_border
-                },
-                if self.pressed { t.accent } else { t.text },
+                Some(if hovered { t.control_hover } else { t.surface }),
+                Some(t.input_border),
+                if pressed { t.accent } else { inherited },
             )
         };
         let scale = 1.0 + 0.1 * progress;
         let on_click = self.on_click.clone();
         let focus = focus_handle(&self.id, self.focus.clone(), window, cx);
-        let ring = t.ring;
+        let focus_ring = t.ring;
+        let line = (self.text_size * 1.33).round();
+        let name = self
+            .name
+            .clone()
+            .or(self.label.clone())
+            .or(self.tooltip.clone());
         div()
             .id(ElementId::Name(self.id.clone()))
             .role(gpui::Role::Button)
-            .when_some(self.label.clone().or(self.tooltip.clone()), |el, label| {
-                el.aria_label(label)
+            .when_some(name, |el, name| el.aria_label(name))
+            .when_some(self.pressed, |el, pressed| {
+                el.aria_toggled(toggled(pressed))
             })
-            .when(self.pressed, |el| el.aria_toggled(gpui::Toggled::True))
+            .when_some(self.expanded, |el, expanded| el.aria_expanded(expanded))
             .when(!self.disabled, |el| el.track_focus(&focus))
             .focus_visible(move |s| {
                 s.shadow(vec![
-                    gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), ring)
+                    gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), focus_ring)
                         .spread_radius(gpui::px(2.0)),
                 ])
             })
@@ -562,16 +667,20 @@ impl RenderOnce for Button {
             .items_center()
             .justify_center()
             .gap(m.px(11.0))
-            .h(m.px(self.height))
-            .when_some(self.width, |el, w| el.w(m.px(w)))
-            .when(self.width.is_none(), |el| el.px(m.px(self.padding_x)))
-            .rounded(m.px(self.radius))
-            .border(m.border(1.0))
-            .border_color(border)
-            .bg(bg)
+            .when(!self.plain, |el| {
+                el.h(m.px(self.height))
+                    .when_some(self.width, |el, w| el.w(m.px(w)))
+                    .when(self.width.is_none(), |el| el.px(m.px(self.padding_x)))
+                    .rounded(m.px(self.radius))
+            })
+            .when(self.plain, |el| el.min_h(m.px(line)))
+            .when_some(border, |el, color| {
+                el.border(m.border(1.0)).border_color(color)
+            })
+            .when_some(bg, |el, bg| el.bg(bg))
             .text_color(fg)
             .text_size(m.px(self.text_size))
-            .line_height(m.px((self.text_size * 1.33).round()))
+            .line_height(m.px(line))
             .font_weight(css_weight(self.weight))
             .whitespace_nowrap()
             .when(self.disabled, |el| el.opacity(0.5))
@@ -584,6 +693,17 @@ impl RenderOnce for Button {
             })
             .when_some(on_click.filter(|_| !self.disabled), |el, handler| {
                 el.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+            // The inset ring sits inside the border, out of the flex flow.
+            .when_some(ring, |el, color| {
+                el.relative().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(m.px((self.radius - 1.0).max(0.0)))
+                        .border(m.border(1.0))
+                        .border_color(color),
+                )
             })
             .when_some(self.icon.clone(), |el, (name, size)| {
                 el.child(

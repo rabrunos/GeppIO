@@ -111,6 +111,26 @@ creation opens through the normal editor only when the refreshed listing identif
 file witnessed at creation. Refresh, open and tab-limit failures leave the new file on disk
 and preserve existing drafts. Explorer never rolls back a native write to repair presentation.
 
+## Native host (GPUI)
+
+The native host ports the grant and session to `geppio-core` (`explorer/`) and supplies only
+the read-only calls (`native/crates/geppio/src/explorer_fs.rs`). Every host call
+(`symlink_metadata`, `canonicalize`, `read_dir` and the identity query in `platform.rs`)
+receives the same verbatim spelling, `\\?\` plus the drive path the core validated. Standard
+library and identity queries therefore name the same object, and Win32 normalization never
+rewrites a component: a trailing dot or space stays part of the name and `COM1 .txt` is
+never a DOS device. Canonical results drop the prefix; UNC and device results are refused.
+
+A project may not be, or contain, a protected folder: the profile in use,
+`%APPDATA%\geppio-native` and the Electron profile `%APPDATA%\geppio`. Each one is compared
+as given and as the canonical spelling of its deepest existing ancestor plus the missing
+tail, case-insensitively, so a profile that does not exist yet behind a junction is still
+covered. Without any protected folder the Explorer refuses every project. Refusals show the
+generic "Não foi possível ler a pasta ou o item…" message, as the reference does.
+
+The time between the final target revalidation and the path-based listing is the same
+residual TOCTOU as the reference; handle-relative listing remains deferred.
+
 ## Limits and remaining risks
 
 Path-based Node IO is not handle-relative Windows traversal. Hostile same-user native processes

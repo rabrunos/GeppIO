@@ -4,10 +4,23 @@
 //!   browser language of the reference's "Idioma do navegador";
 //! - the local wall-clock hour and minute of an instant (`SystemTimeToTzSpecificLocalTime`
 //!   with the current time-zone rules), for the notification times that `Intl` formats in the
-//!   reference.
+//!   reference;
+//! - the identity of a file system object ([`file_identity`]: volume serial number, file
+//!   index, creation time and hard link count), which the Explorer's navigation grant freezes
+//!   and compares like the reference's `lstat` `dev`/`ino`/`birthtimeNs`.
 //!
-//! No handle or user input crosses the boundary; the only buffers are fixed-size structs on
-//! the caller's stack, and the results are plain values.
+//! One piece of user-derived input crosses the boundary: the path given to [`file_identity`],
+//! a folder the user picked or an entry the Explorer listed below it, in the verbatim
+//! `\\?\C:\...` form the host uses for every Explorer call. It becomes a NUL-terminated
+//! UTF-16 buffer (a path with an interior NUL is refused before any call) and is opened
+//! with `CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+//! FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+//! FILE_FLAG_OPEN_REPARSE_POINT, null)`: no read, write or delete right is requested, nothing
+//! is created or truncated, a link or junction is opened as itself rather than followed, and
+//! sharing leaves every right to other processes. The one handle is queried with
+//! `GetFileInformationByHandle` and always closed by its guard (`CloseHandle`), on success
+//! and on failure. Every other buffer is a fixed-size struct on the caller's stack, and the
+//! results are plain values.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows {
@@ -23,6 +36,18 @@ mod windows {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetUserDefaultUILanguage() -> u16;
         fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *mut SystemTime) -> i32;
         fn SystemTimeToTzSpecificLocalTime(
@@ -34,6 +59,7 @@ mod windows {
 
     /// `FILETIME`: 100 ns intervals since 1601-01-01 UTC.
     #[repr(C)]
+    #[derive(Default)]
     struct FileTime {
         low: u32,
         high: u32,
@@ -51,6 +77,78 @@ mod windows {
         minute: u16,
         second: u16,
         milliseconds: u16,
+    }
+
+    /// `BY_HANDLE_FILE_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    /// An open handle, closed when dropped whatever path the query took.
+    struct Handle(*mut c_void);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful `CreateFileW` and is closed exactly
+            // once, here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// `wide` is NUL-terminated without an interior NUL (see `super::wide_path`).
+    pub fn file_identity(wide: &[u16]) -> Option<super::Identity> {
+        if wide.last() != Some(&0) || wide[..wide.len() - 1].contains(&0) {
+            return None;
+        }
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer; the security attributes and
+        // the template are null ("none"); no access right is requested and OPEN_EXISTING
+        // never creates or truncates.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        // `INVALID_HANDLE_VALUE` is -1; a null handle is never valid either.
+        if raw.is_null() || raw as isize == -1 {
+            return None;
+        }
+        let handle = Handle(raw);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: the handle is open; `info` is a live, aligned local of the documented
+        // `#[repr(C)]` layout, which the call fills.
+        let ok = unsafe { GetFileInformationByHandle(handle.0, &mut info) } != 0;
+        drop(handle);
+        ok.then(|| super::Identity {
+            volume_serial: info.volume_serial_number,
+            file_index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+            creation_time: (u64::from(info.creation_time.high) << 32)
+                | u64::from(info.creation_time.low),
+            links: info.number_of_links,
+        })
     }
 
     /// Milliseconds between 1601-01-01 and 1970-01-01.
@@ -104,6 +202,52 @@ mod windows {
     }
 }
 
+/// The native identity of a file system object (`BY_HANDLE_FILE_INFORMATION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub volume_serial: u32,
+    /// `nFileIndexHigh:nFileIndexLow`.
+    pub file_index: u64,
+    /// `ftCreationTime` in 100 ns intervals since 1601-01-01 UTC.
+    pub creation_time: u64,
+    /// `nNumberOfLinks`.
+    pub links: u32,
+}
+
+/// `path` as the NUL-terminated UTF-16 the wide API reads, or `None` when it holds an
+/// interior NUL. The Explorer passes verbatim paths (`\\?\C:\...`), which are used exactly as
+/// given (never prefixed twice). Any other drive path long enough to reach `MAX_PATH` takes
+/// the `\\?\` prefix, as the standard library does.
+fn wide_path(path: &str) -> Option<Vec<u16>> {
+    if path.contains('\0') {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
+    let mut wide: Vec<u16> = Vec::with_capacity(path.len() + 5);
+    if drive && !path.starts_with(r"\\?\") && path.encode_utf16().count() >= 248 {
+        wide.extend(r"\\?\".encode_utf16());
+    }
+    wide.extend(path.encode_utf16());
+    wide.push(0);
+    Some(wide)
+}
+
+/// The identity of the object at `path`, opened as itself (a link or junction is not
+/// followed) and without any access right; `None` when it cannot be queried.
+pub fn file_identity(path: &str) -> Option<Identity> {
+    let wide = wide_path(path)?;
+    #[cfg(windows)]
+    {
+        windows::file_identity(&wide)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wide;
+        None
+    }
+}
+
 /// True when the Windows display language is Portuguese.
 pub fn portuguese_ui() -> bool {
     #[cfg(windows)]
@@ -139,5 +283,41 @@ pub fn reduced_motion() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn wide_paths_end_in_nul_and_refuse_interior_nuls() {
+        assert_eq!(wide_path("C:\\a"), Some("C:\\a\0".encode_utf16().collect()));
+        assert_eq!(wide_path("C:\\a\0b"), None);
+        let long = format!("C:\\{}", "a".repeat(300));
+        let wide = wide_path(&long).unwrap();
+        assert!(wide.starts_with(&r"\\?\C:\".encode_utf16().collect::<Vec<_>>()));
+        assert_eq!(wide.last(), Some(&0));
+        // Verbatim input is kept as it is, long or short.
+        let verbatim = format!(r"\\?\{long}");
+        let wide = wide_path(&verbatim).unwrap();
+        assert_eq!(wide.len(), verbatim.encode_utf16().count() + 1);
+        assert!(!wide.starts_with(&r"\\?\\\?\".encode_utf16().collect::<Vec<_>>()));
+        assert_eq!(
+            wide_path(r"\\?\C:\a"),
+            Some("\\\\?\\C:\\a\0".encode_utf16().collect())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identity_is_stable_and_missing_objects_have_none() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().expect("temp path").trim_end_matches('\\');
+        let a = file_identity(dir).expect("temp identity");
+        assert_eq!(file_identity(dir), Some(a));
+        assert!(a.links >= 1);
+        let missing = format!("{dir}\\geppio-identity-missing-7f3a");
+        assert_eq!(file_identity(&missing), None);
     }
 }

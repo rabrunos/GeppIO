@@ -79,13 +79,16 @@ pub fn glyph(id: &str) -> &'static str {
     }
 }
 
+/// `WidgetIcon` for a category: any other category (`Arquivos & Editor`, `Plugins`...) is
+/// the document glyph; "all" is the grid.
 fn category_glyph(category: &str) -> &'static str {
     match category {
+        "all" => "squares-2x2",
         "Indicadores" => "chart-bar",
         "Organização" => "queue-list",
         "Anotações" => "clipboard-document-list",
         "Desenvolvimento" => "code-bracket",
-        _ => "squares-2x2",
+        _ => "document-text",
     }
 }
 

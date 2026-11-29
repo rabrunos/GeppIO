@@ -18,7 +18,22 @@ pub const DEMO: [(&str, &str); 7] = [
     ("chart", "Ritmo"),
 ];
 
+/// The render key of the host Explorer widget (`host:file-explorer`).
+pub const FILE_EXPLORER: &str = "file-explorer";
+
+/// What this host draws for a widget type: a demo fixture, or the Explorer widget the host
+/// renders itself. Other host and plugin types (no fixture) are not placeable here yet; the
+/// core keeps `fixture: None` for every real widget, so this key lives on the app side.
+pub fn render_key(t: &geppio_core::workbench::WidgetType) -> Option<String> {
+    t.fixture
+        .clone()
+        .or_else(|| (t.id == "host:file-explorer").then(|| FILE_EXPLORER.to_owned()))
+}
+
 pub fn title(id: &str) -> &'static str {
+    if id == FILE_EXPLORER {
+        return "Explorador de arquivos";
+    }
     DEMO.iter()
         .find(|(k, _)| *k == id)
         .map(|(_, t)| *t)
@@ -113,6 +128,8 @@ pub struct FrameLook {
     pub vertical: bool,
     /// A closed free panel keeps 105px for its controls (`padding-right: 105px`).
     pub free_bar: bool,
+    /// The content scrolls itself (`.widget-content:has(> .file-explorer) { overflow: hidden }`).
+    pub fill: bool,
 }
 
 /// The frame of a widget: 1px border, 12px radius, surface background, heading and a
@@ -204,7 +221,7 @@ pub fn frame(
         })
         .when(!look.bar, |el| {
             el.child(
-                if compact {
+                if compact || look.fill {
                     // Bottom content clips instead of scrolling (`[data-owner-region="bottom"] .widget-content`).
                     div().flex_1().min_h_0().overflow_hidden().child(content)
                 } else {
@@ -378,6 +395,8 @@ pub fn content(
             .into_any_element(),
         "properties" => properties(&k, fit, props, on_props, name, locked).into_any_element(),
         "chart" => chart(&k, compact, fit.tight()).into_any_element(),
+        // The live Explorer is drawn by the workbench; copies (drag picture, flight) stay empty.
+        FILE_EXPLORER => div().into_any_element(),
         _ => k.text(13.0, 17.0, 400.0, t.text, "Widget de teste").into_any_element(),
     }
 }

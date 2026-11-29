@@ -110,7 +110,7 @@ pub fn scene(
             let fixture = view
                 .type_of(&p.id)
                 .and_then(|t| registry.get(t))
-                .and_then(|t| t.fixture.clone())?;
+                .and_then(widgets::render_key)?;
             Some(Frame {
                 id: p.id.clone(),
                 fixture,
@@ -383,6 +383,13 @@ impl Workbench {
     }
 
     pub(crate) fn begin_edit(&mut self, cx: &mut Context<Self>) {
+        // Every way into Edit returns to the Workbench first (`begin`).
+        if !self.editing()
+            && self.code_active()
+            && !self.select_experience(geppio_core::apps::WORKBENCH_ID, cx)
+        {
+            return;
+        }
         let now = geppui::now(cx);
         let reduced = geppui::appearance(cx).reduced_motion;
         if self.editing() {
@@ -572,7 +579,7 @@ impl Workbench {
         let Some(ty) = registry.get(type_id) else {
             return;
         };
-        let fixture = ty.fixture.clone().unwrap_or_default();
+        let fixture = widgets::render_key(ty).unwrap_or_default();
         let single = ty.presence == Presence::SingleView;
         let z = self.metrics.zoom;
         let tile = self
@@ -1246,7 +1253,7 @@ impl Workbench {
         registry
             .types()
             .iter()
-            .filter(|t| t.fixture.is_some() && !t.retired && !t.missing)
+            .filter(|t| widgets::render_key(t).is_some() && !t.retired && !t.missing)
             .filter(|t| chosen.as_ref().is_none_or(|s| t.constraint.allows(s.region)))
             .map(|t| {
                 let allowed: Vec<Area> = Region::ALL
@@ -1940,20 +1947,28 @@ impl Workbench {
             let props = self.props_handler(cx);
             let name =
                 (f.fixture == "properties" && !editing).then(|| self.name_field_element(m, t));
-            let content = widgets::content(
-                &f.fixture,
-                widgets::Fit::new(region == Region::Bottom, local.w),
-                m,
-                t,
-                &self.properties,
-                props,
-                name,
-                editing,
-            );
+            let explorer = f.fixture == widgets::FILE_EXPLORER;
+            let content = if explorer {
+                // One live copy: a docked Sidebar painted under the floating peek is static.
+                let live = !(region == Region::Sidebar && self.regions.floating);
+                self.explorer_panel(local.w - 2.0, local.h - 2.0 - 42.0, live, editing, m, t, cx)
+            } else {
+                widgets::content(
+                    &f.fixture,
+                    widgets::Fit::new(region == Region::Bottom, local.w),
+                    m,
+                    t,
+                    &self.properties,
+                    props,
+                    name,
+                    editing,
+                )
+            };
             let look = widgets::FrameLook {
                 selected: editing && self.edit.selected.as_deref() == Some(f.id.as_str()),
                 invalid: editing && self.edit.blocked.as_deref() == Some(f.id.as_str()),
                 locked: editing,
+                fill: explorer,
                 ..Default::default()
             };
             let frame = widgets::frame(
@@ -2235,16 +2250,21 @@ impl Workbench {
         for f in frames.into_iter().filter(|f| f.region == Region::Sidebar) {
             let scroll = self.scroll_handle(&format!("floating-{}", f.id));
             let props = self.props_handler(cx);
-            let content = widgets::content(
-                &f.fixture,
-                widgets::Fit::new(false, f.rect.w),
-                m,
-                t,
-                &self.properties,
-                props,
-                None,
-                false,
-            );
+            let explorer = f.fixture == widgets::FILE_EXPLORER;
+            let content = if explorer {
+                self.explorer_panel(f.rect.w - 2.0, f.rect.h - 2.0 - 42.0, true, false, m, t, cx)
+            } else {
+                widgets::content(
+                    &f.fixture,
+                    widgets::Fit::new(false, f.rect.w),
+                    m,
+                    t,
+                    &self.properties,
+                    props,
+                    None,
+                    false,
+                )
+            };
             let p = m.place(f.rect);
             out.push(
                 div()
@@ -2260,7 +2280,10 @@ impl Workbench {
                         t,
                         content,
                         &scroll,
-                        widgets::FrameLook::default(),
+                        widgets::FrameLook {
+                            fill: explorer,
+                            ..Default::default()
+                        },
                     ))
                     .into_any_element(),
             );
@@ -2798,13 +2821,16 @@ impl Workbench {
             top.push(el.into_any_element());
         }
         // The geometry warning stays while a region is infeasible; a transaction message joins it.
-        let warning = self.geometry_warning().then_some("Espaço insuficiente para os mínimos. Composição preservada; amplie ou reabra a região.");
+        // An App's presentation shows only the transaction messages: the Workbench's geometry,
+        // recovery and panel notices stay with the hidden Workbench (`workbenchVisible &&`).
+        let workbench = !self.code_active();
+        let warning = (workbench && self.geometry_warning()).then_some("Espaço insuficiente para os mínimos. Composição preservada; amplie ou reabra a região.");
         // Toast texts are catalogue keys; they are translated as they are shown.
         // While the warning shows, the transaction's latest message stays with it (the
         // reference renders `[warning, t(tx.message)]` whenever the toast is visible).
         // In recovery the toast stays up with the latest message (`tx.recovery`).
-        let recovery = self.session.recovery() && !self.editing();
-        let notice = self.panel_notice();
+        let recovery = workbench && self.session.recovery() && !self.editing();
+        let notice = self.panel_notice().filter(|_| workbench);
         let latest = if warning.is_some() || recovery || notice.is_some() {
             Some(
                 self.edit
@@ -2842,6 +2868,7 @@ impl Workbench {
             ("trigger:profile", &self.triggers.profile),
             ("trigger:more", &self.triggers.more),
             ("edit-layout", &self.edit_focus),
+            ("trigger:workspace", &self.apps.workspace_trigger),
             ("save-layout", &self.save_focus),
             ("sidebar-scroll", &self.sidebar_scroll_focus),
             ("main-port", &self.main_port_focus),
@@ -2857,6 +2884,12 @@ impl Workbench {
             ("field:plugin-search", &self.panels.plugin_search),
             ("field:rename", &self.panels.rename_field),
             ("field:name", &self.name_field),
+            ("field:code-search", &self.apps.ui.query),
+            ("field:code-search-path", &self.apps.ui.filter_path),
+            (
+                "field:code-search-extensions",
+                &self.apps.ui.filter_extensions,
+            ),
         ];
         fields
             .iter()
@@ -3009,6 +3042,13 @@ impl Workbench {
         state["theme"] = serde_json::json!(format!("{:?}", geppui::theme(cx).name));
         state["catalogTypes"] =
             serde_json::json!(self.tiles().iter().map(|t| t.id).collect::<Vec<_>>());
+        // The App Host: the experience and GeppIO Code's session state (never a path).
+        state["experience"] = serde_json::json!(self.apps.experience.id());
+        state["codeActivity"] = serde_json::json!(self.apps.code.activity.id());
+        state["codeSidebar"] = serde_json::json!(self.code_sidebar_presence().as_str());
+        // The open folder's name and the visible tree (names only, never a path).
+        state["project"] = serde_json::json!(self.explorer.root_name());
+        state["explorer"] = self.trace_explorer();
         if let Some(trace) = self.automation.trace.as_mut() {
             trace.state(now, &state);
         }

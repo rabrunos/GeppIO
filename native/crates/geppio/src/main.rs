@@ -1,14 +1,18 @@
 //! GeppIO native host (Windows first). Composes GeppUI and the pure `geppio-core` model.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod app_host;
 mod automation;
 mod bars;
 mod catalog;
+mod code_view;
 mod compositions_view;
 mod drag_layer;
 mod edit;
 mod edit_chrome;
 mod edit_view;
+mod explorer_fs;
+mod explorer_view;
 mod i18n;
 mod options;
 mod pairs_view;

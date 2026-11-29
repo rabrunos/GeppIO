@@ -2,6 +2,54 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.111] — 2026-11-28
+
+- **Native host: GeppIO Code shell, project folder and read-only Explorer (D1a-1, #75).**
+  - **GeppIO Code as an app on the App Host (#59).** `geppio-core` gains an `apps` module: the registry, experience transitions, Code activities and status labels.
+    - **Experience switch** "Experiência de trabalho":
+      - session-only; disabled in Edit with the reference tooltip;
+      - refused during gestures and open dialogs with "Conclua ou cancele a operação atual antes de trocar de experiência.".
+    - **Code view.** The workbench content is hidden, out of the focus order and out of the accessibility tree.
+      - Activity rail "Atividades do Editor": Explorador, Busca no projeto and Alterações Git, with the reference's pressed state and no selected look.
+      - The Code sidebar is session-only and never written to the layout; the Bottom is saved.
+      - Empty panels for Explorer, Search (with collapsible sections) and Git.
+      - Empty editor and terminal cards.
+    - **Real status bar** "Barra de estado". Its terminal item is a button.
+    - **Navigation.**
+      - "Ver arquivos" opens Code with the Explorer.
+      - "Mostrar Terminal" and the status-bar terminal button open Code with the Bottom expanded and saved.
+      - Entering Edit returns to the Workbench first.
+    - **"Projeto local e recuperação" popover** on the "Projeto / arquivo avulso" button (accessible name "Projeto local").
+    - **Disabled by owner decision** until their engines exist, and shown in place: the controls that need the editor, the terminal, Git or floating windows.
+  - **Project folder and read-only Explorer:**
+    - **Opening a folder.** It goes through the OS folder dialog ("Abrir pasta"). A folder that contains the app profile is refused with the reference's generic message.
+    - **Header and menus with a folder open.**
+      - Breadcrumb and title show the folder name, with the subtitle "Projeto local · arquivos e abas".
+      - The button reads "Projeto · {nome}"; the popover offers "Trocar projeto"/"Fechar projeto".
+      - The project menu uses the layout labels.
+      - "Fechar projeto" shows "Projeto fechado. As abas abertas e o Terminal continuam nesta sessão.".
+    - **`geppio-core` gains an `explorer` module**, held to the TypeScript reference by a new differential fixture (`explorer.json`). It covers:
+      - name and path rules, UTF-16 ordering;
+      - limits (512 entries, depth 32, 4096 nodes, 256 KiB);
+      - the node store, the session, tree rows and the keyboard.
+    - **Explorer as the Code activity and as the `host:file-explorer` widget.** One shared session serves both.
+      - The tree "Arquivos da pasta" is lazy and keyboard-driven (arrows, Home/End, Left/Right, Enter/Space), with blocked links and junctions.
+      - It shows "Pasta vazia", "Carregando…" and errors with "Tentar novamente", plus the Git line for a folder without `.git`.
+      - Write actions are shown disabled; files do not open yet.
+    - **I/O.** All Explorer I/O runs off the UI thread, and results are applied by generation. Nothing is written to disk.
+    - **File identity.** It comes from a read-only `GetFileInformationByHandle` query in `platform.rs` (owner decision; no new dependency).
+  - **Parity fixes from the Board-1 captures:**
+    - the import preview and "Escolher apresentações" dialogs: no bullets, reference spacing, no stale edit message, 13 px select;
+    - the edit-mode message is cleared when they open;
+    - toasts draw under dialogs and popovers;
+    - after a keyboard collapse, focus leaves the hidden Sidebar splitter;
+    - the import name field has its accessible name.
+  - **GeppUI:**
+    - `disclosure` (collapsible section);
+    - `IconButton::pressed`;
+    - `Button::accessible_name`, `expanded`, `plain` and `foreground`;
+    - an opt-in hover probe for the test trace.
+
 ## [0.1.0-alpha.110] — 2026-11-28
 
 - **GeppUI Board, first delivery (Board-1, #76 steps 1–2).** No visible or behavioural change in the native host. The captures and motion traces of every state match the previous build.

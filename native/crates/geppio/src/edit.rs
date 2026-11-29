@@ -337,6 +337,12 @@ impl EditUi {
         }
         self.toast = Some((message.to_owned(), now));
     }
+    /// Clears the transaction message (`tx.setMessage('')`): nothing shows, the session
+    /// message no longer stands in for it, and the next message shows even if it repeats the
+    /// last one.
+    pub fn clear_toast(&mut self, now: f64) {
+        self.toast = Some((String::new(), now));
+    }
     /// Shows `message` again from `now`: a gesture just ended (the toast stays hidden while
     /// one runs and the latest message appears when it ends).
     pub fn rearm(&mut self, message: &str, now: f64) {
@@ -354,7 +360,7 @@ impl EditUi {
         }
         self.toast
             .as_ref()
-            .filter(|(_, at)| now - at < Self::TOAST_MS)
+            .filter(|(m, at)| !m.is_empty() && now - at < Self::TOAST_MS)
             .map(|(m, _)| m.as_str())
     }
     pub fn set_catalog(&mut self, open: bool, now: f64, reduced: bool) {
@@ -414,7 +420,7 @@ impl EditUi {
             || self
                 .toast
                 .as_ref()
-                .is_some_and(|(_, at)| now - at < Self::TOAST_MS)
+                .is_some_and(|(m, at)| !m.is_empty() && now - at < Self::TOAST_MS)
     }
 }
 

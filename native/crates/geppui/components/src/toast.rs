@@ -90,6 +90,8 @@ impl RenderOnce for Toast {
                         .child(self.message),
                 ),
         )
-        .with_priority(3)
+        // Lowest deferred layer: above the regular content (`z-index: 90`) but under dialogs
+        // (2), popovers (1) and select lists, which sit in Chromium's top layer.
+        .with_priority(0)
     }
 }

@@ -686,16 +686,15 @@ impl Workbench {
         rail: geppio_core::Rect,
         cx: &mut Context<Self>,
     ) -> Div {
+        // GeppIO Code's activity rail takes the same frame.
+        if self.code_active() {
+            return self.code_rail(m, t, rail, cx);
+        }
         let tr = crate::i18n::tr(cx);
         let now = geppui::now(cx);
         let snapshot = self.bars_now().clone();
         let active = snapshot.organization.active_bar.clone();
         let home = snapshot.organization.bars.first().cloned();
-        let theme_icon = if t.name == geppui::ThemeName::Dark {
-            "moon"
-        } else {
-            "sun"
-        };
         let can_restore = self.can_restore();
         let too_many = snapshot.organization.bars.len() > limits::SAVED_BARS;
         let limit_text = tr.f(
@@ -854,6 +853,115 @@ impl Workbench {
                 ))
         });
         let home_button = home.as_ref().map(|h| bar_button(self, h, 34.0, 23.0));
+        // Home has the same "Opções da barra" (Editar only) as custom bars.
+        let header = home_button.map(|b| {
+            div()
+                .id("rail-home")
+                .absolute()
+                .left(m.px(7.0))
+                .top(m.px(13.5))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.bars.context = Some((HOME.to_owned(), e.position));
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                    let k = &e.keystroke;
+                    if k.key == "f10" && k.modifiers.shift {
+                        let y = rail_top + 13.5;
+                        let p = point(this.metrics.px(48.0 - 8.0), this.metrics.px(y));
+                        this.bars.context = Some((HOME.to_owned(), p));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(b)
+                .into_any_element()
+        });
+        let footer = vec![
+            div()
+                .relative()
+                .child(anchor_probe(&self.bars.library_anchor))
+                .child(
+                    icon_button("saved-bars", "folder")
+                        .label(tr.t("Barras salvas"))
+                        .color(t.text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bars.library = !this.bars.library;
+                            this.bars.library_menu = None;
+                            if this.bars.library {
+                                this.pending_text_focus = Some(this.bars.library_search.clone());
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            icon_button("new-bar", "plus")
+                .label(if can_restore {
+                    tr.t("Nova barra")
+                } else {
+                    limit_text.clone()
+                })
+                .color(t.text)
+                .disabled(too_many || !can_restore)
+                .on_click(cx.listener(|this, _, _, cx| this.new_bar(cx)))
+                .into_any_element(),
+            self.theme_toggle(t, tr, cx).into_any_element(),
+        ];
+        let zones: Vec<AnyElement> = reorder_zone
+            .into_iter()
+            .chain(restore_zone)
+            .map(IntoElement::into_any_element)
+            .collect();
+        let scroll = self.bars.rail_scroll.clone();
+        self.rail_frame(
+            m,
+            t,
+            rail,
+            header,
+            (custom_buttons, column_h, &scroll),
+            zones,
+            footer,
+            cx,
+        )
+    }
+
+    /// "Alternar tema", the one footer control both rails share.
+    pub(crate) fn theme_toggle(
+        &self,
+        t: geppui::Theme,
+        tr: Tr,
+        cx: &mut Context<Self>,
+    ) -> geppui::IconButton {
+        let theme_icon = if t.name == geppui::ThemeName::Dark {
+            "moon"
+        } else {
+            "sun"
+        };
+        icon_button("toggle-theme", theme_icon)
+            .label(tr.t("Alternar tema"))
+            .color(t.text)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+    }
+
+    /// The rail panel of both experiences (`Sidebar.tsx`): the primary area (the header cell
+    /// and the scrolling tools column; hovering it opens the peek) and the footer. `column`
+    /// holds absolutely placed buttons, the column height and its scroll handle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rail_frame(
+        &self,
+        m: geppui::Metrics,
+        t: geppui::Theme,
+        rail: geppio_core::Rect,
+        header: Option<AnyElement>,
+        column: (Vec<AnyElement>, f32, &gpui::ScrollHandle),
+        zones: Vec<AnyElement>,
+        footer: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (buttons, column_h, scroll) = column;
         crate::workbench::abs(m, rail.into())
             .bg(t.region)
             .child(
@@ -867,35 +975,7 @@ impl Workbench {
                     .on_hover(
                         cx.listener(|this, hovered: &bool, _, cx| this.peek_hover(*hovered, cx)),
                     )
-                    .when_some(home_button, |el, b| {
-                        // Home has the same "Opções da barra" (Editar only) as custom bars.
-                        el.child(
-                            div()
-                                .id("rail-home")
-                                .absolute()
-                                .left(m.px(7.0))
-                                .top(m.px(13.5))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                                        this.bars.context = Some((HOME.to_owned(), e.position));
-                                        cx.notify();
-                                    }),
-                                )
-                                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                                    let k = &e.keystroke;
-                                    if k.key == "f10" && k.modifiers.shift {
-                                        let y = rail_top + 13.5;
-                                        let p =
-                                            point(this.metrics.px(48.0 - 8.0), this.metrics.px(y));
-                                        this.bars.context = Some((HOME.to_owned(), p));
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(b),
-                        )
-                    })
+                    .children(header)
                     .child(
                         div()
                             .id("rail-tools")
@@ -906,19 +986,18 @@ impl Workbench {
                             .h(m.px(((rail.h * 2.0 / 3.0) as f32 - TOOLS_TOP).max(0.0)))
                             // `--scrollbar-size: 5px; --scrollbar-inset: 0`, with the end arrows.
                             .child(
-                                geppui::scroll_area("rail-tools-viewport", &self.bars.rail_scroll)
+                                geppui::scroll_area("rail-tools-viewport", scroll)
                                     .gutter(5.0, 5.0)
                                     .child(
                                         div()
                                             .relative()
                                             .w_full()
                                             .h(m.px(column_h))
-                                            .children(custom_buttons),
+                                            .children(buttons),
                                     ),
                             ),
                     )
-                    .children(reorder_zone)
-                    .children(restore_zone),
+                    .children(zones),
             )
             .child(
                 div()
@@ -928,42 +1007,7 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(m.px(9.0))
-                    .child(
-                        div()
-                            .relative()
-                            .child(anchor_probe(&self.bars.library_anchor))
-                            .child(
-                                icon_button("saved-bars", "folder")
-                                    .label(tr.t("Barras salvas"))
-                                    .color(t.text)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.bars.library = !this.bars.library;
-                                        this.bars.library_menu = None;
-                                        if this.bars.library {
-                                            this.pending_text_focus =
-                                                Some(this.bars.library_search.clone());
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        icon_button("new-bar", "plus")
-                            .label(if can_restore {
-                                tr.t("Nova barra")
-                            } else {
-                                limit_text.clone()
-                            })
-                            .color(t.text)
-                            .disabled(too_many || !can_restore)
-                            .on_click(cx.listener(|this, _, _, cx| this.new_bar(cx))),
-                    )
-                    .child(
-                        icon_button("toggle-theme", theme_icon)
-                            .label(tr.t("Alternar tema"))
-                            .color(t.text)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-                    ),
+                    .children(footer),
             )
     }
 

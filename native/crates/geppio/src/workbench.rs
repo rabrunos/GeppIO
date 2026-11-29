@@ -13,8 +13,8 @@ use geppui::{
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window,
-    WindowControlArea, div, img, prelude::FluentBuilder,
+    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
+    Window, WindowControlArea, div, img, prelude::FluentBuilder,
 };
 
 use geppio_core::layout::Region;
@@ -73,6 +73,10 @@ pub struct Workbench {
     pub(crate) panels: Panels,
     pub(crate) bars: BarsUi,
     pub(crate) compositions: crate::compositions_view::CompositionsUi,
+    /// The selected experience and GeppIO Code's presentation state.
+    pub(crate) apps: crate::app_host::AppHost,
+    /// The read-only Explorer shared by GeppIO Code and the widget.
+    pub(crate) explorer: crate::explorer_view::ExplorerUi,
     /// Header triggers, which regain focus when their panel closes.
     pub(crate) triggers: Triggers,
     /// A text field to focus at the next render.
@@ -244,6 +248,13 @@ impl Workbench {
             }
         })
         .detach();
+        // Closing the window (caption button, Alt+F4) passes the same seam as Ctrl+W.
+        let closing = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            closing
+                .update(cx, |this, _| this.close_requested())
+                .unwrap_or(true)
+        });
         let splitter_focus = [cx.focus_handle(), cx.focus_handle()];
         for (i, handle) in splitter_focus.iter().enumerate() {
             let axis = if i == 0 { Axis::X } else { Axis::Y };
@@ -293,6 +304,11 @@ impl Workbench {
             panels: Panels::new(cx),
             bars: BarsUi::new(cx),
             compositions: crate::compositions_view::CompositionsUi::new(cx),
+            apps: crate::app_host::AppHost::new(&chrome, cx),
+            explorer: crate::explorer_view::ExplorerUi::new(
+                crate::explorer_view::protected_folders(options.profile.as_ref()),
+                cx,
+            ),
             triggers: Triggers {
                 plugins: cx.focus_handle(),
                 bell: cx.focus_handle(),
@@ -334,6 +350,10 @@ impl Workbench {
             base_zoom: options.zoom,
         };
         this.automation.start(&mut this.regions, cx);
+        if this.automation.trace.is_some() {
+            // T5: the theme toggle's 140ms icon scale is traced with the frames.
+            geppui::button::probe_hover("toggle-theme", cx);
+        }
         let local = this.local_json(cx);
         this.session.change_local(local);
         this
@@ -409,8 +429,9 @@ impl Workbench {
     /// ("Preferência salva."), one undoable intention inside it, refused in recovery. Edit
     /// keeps the confirmed visibility; unchanged chrome records nothing.
     pub(crate) fn publish(&mut self, p: Publish, cx: &mut Context<Self>) {
-        let canonical = self.session.draft().organization.chrome;
-        let mut chrome = canonical;
+        let saved = self.session.draft().organization.chrome;
+        let confirmed = self.confirmed_chrome();
+        let mut chrome = confirmed;
         let (limits, region) = match p.axis {
             Axis::X => (shell::SIDEBAR_LIMITS, &mut chrome.sidebar),
             Axis::Y => (shell::BOTTOM_LIMITS, &mut chrome.bottom),
@@ -419,15 +440,29 @@ impl Workbench {
         if !self.regions.forced {
             region.visible = p.visible;
         }
-        if chrome == canonical {
+        if chrome == confirmed {
             return;
         }
+        // GeppIO Code keeps its Sidebar in the session (`chromeForWorkbench`); only a Bottom
+        // change reaches the layout document.
+        let chrome = if self.code_active() {
+            match self.apps.code.chrome_for_workbench(&chrome, &saved) {
+                Some(next) => next,
+                None => {
+                    self.last_chrome = self.confirmed_chrome();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            chrome
+        };
         let mut next = self.session.draft().clone();
         next.organization.chrome = chrome;
         let editing = self.editing();
         match self.session.commit_organization(next, &mut self.store) {
             Ok(()) => {
-                self.last_chrome = chrome;
+                self.last_chrome = self.confirmed_chrome();
                 if !editing {
                     let message = self.session.message().to_owned();
                     self.edit.toast(&message, geppui::now(cx));
@@ -435,8 +470,9 @@ impl Workbench {
             }
             Err(_) => {
                 // The confirmed chrome comes back (`synchronize`).
-                self.regions.sync(&canonical);
-                self.last_chrome = canonical;
+                let confirmed = self.confirmed_chrome();
+                self.regions.sync(&confirmed);
+                self.last_chrome = confirmed;
                 let message = self.session.message().to_owned();
                 self.edit.toast(&message, geppui::now(cx));
             }
@@ -444,10 +480,36 @@ impl Workbench {
         cx.notify();
     }
 
+    /// A successful experience change (`regions.resetPeek()`): the peek closes at once and
+    /// the regions adopt the new experience's chrome.
+    pub(crate) fn enter_experience(&mut self) {
+        self.peek_timer = None;
+        self.regions.reset_peek();
+        self.sync_presentation_chrome();
+    }
+
+    /// The regions follow the confirmed chrome of the current experience now (its Sidebar
+    /// may differ from the other experience's).
+    pub(crate) fn sync_presentation_chrome(&mut self) {
+        let confirmed = self.confirmed_chrome();
+        self.regions.sync(&confirmed);
+        self.last_chrome = confirmed;
+    }
+
+    /// `revealSidebar`: a collapsed Sidebar opens as a peek at once, with no hover delay.
+    pub(crate) fn reveal_sidebar_now(&mut self) {
+        if self.regions.forced || !self.regions.sidebar_hidden() {
+            return;
+        }
+        self.peek_timer = None;
+        self.regions.block_peek = false;
+        self.regions.open_peek();
+    }
+
     /// Follows the confirmed chrome and the Edit forcing rule, and the measured bounds; a
     /// viewport change cancels a splitter drag.
     fn sync_regions(&mut self) {
-        let canonical = self.session.draft().organization.chrome;
+        let canonical = self.confirmed_chrome();
         let forced = self.editing();
         if forced != self.regions.forced {
             self.splitter = None;
@@ -537,7 +599,13 @@ impl Workbench {
         cx.notify();
     }
 
-    fn splitter_key(&mut self, axis: Axis, e: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn splitter_key(
+        &mut self,
+        axis: Axis,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let k = &e.keystroke;
         let (handled, publish) = self.regions.key(axis, k.key.as_str(), k.modifiers.shift);
         if handled {
@@ -547,8 +615,27 @@ impl Workbench {
             if let Some(p) = publish {
                 self.publish(p, cx);
             }
+            // Enter collapsed the Sidebar: its splitter is gone (`display: none`).
+            self.drop_hidden_splitter_focus(window, cx);
             cx.stop_propagation();
             cx.notify();
+        }
+    }
+
+    /// Whether the Sidebar splitter is rendered: only while the Sidebar is docked or an X
+    /// drag runs (`.workbench:not([data-sidebar-mode="docked"]) .sidebar-splitter`). The
+    /// Bottom splitter is always rendered.
+    fn sidebar_splitter_shown(&self) -> bool {
+        self.regions.mode() == SidebarMode::Docked
+            || self.splitter.is_some_and(|d| d.axis == Axis::X)
+    }
+
+    /// A focused element that becomes `display: none` drops focus to the document
+    /// (`<body>`): a hidden Sidebar splitter hands focus to the root. The blur still commits
+    /// a pending keyboard resize (`splitter_blur`).
+    fn drop_hidden_splitter_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_splitter_shown() && self.splitter_focus[0].is_focused(window) {
+            window.focus(&self.focus.clone(), cx);
         }
     }
 
@@ -711,7 +798,9 @@ impl Workbench {
                 return true;
             }
             ("w", true) if !k.modifiers.shift => {
-                window.remove_window();
+                if self.close_requested() {
+                    window.remove_window();
+                }
                 return true;
             }
             _ => return false,
@@ -870,10 +959,12 @@ impl Workbench {
                 .bg(t.border)
                 .flex_none()
         };
+        let view = cx.entity().downgrade();
         let window_button = |id: &'static str,
                              glyph: &'static str,
                              label: SharedString,
                              area: WindowControlArea| {
+            let view = view.clone();
             let b = icon_button(id, glyph)
                 .label(label)
                 .size(32.0, 16.0)
@@ -886,12 +977,19 @@ impl Workbench {
             };
             // The pointer goes through the OS caption buttons (Snap Layouts included);
             // Enter or Space on the focused button runs the same command.
-            let b = b.on_click(move |e, window, _| {
+            let b = b.on_click(move |e, window, cx| {
                 if e.is_keyboard() {
                     match area {
                         WindowControlArea::Min => window.minimize_window(),
                         WindowControlArea::Max => window.zoom_window(),
-                        _ => window.remove_window(),
+                        _ => {
+                            let close = view
+                                .update(cx, |this, _| this.close_requested())
+                                .unwrap_or(true);
+                            if close {
+                                window.remove_window();
+                            }
+                        }
                     }
                 }
             });
@@ -952,7 +1050,7 @@ impl Workbench {
                         div()
                             .id("project-current")
                             .role(gpui::Role::Button)
-                            .aria_label(self.project_name())
+                            .aria_label(self.shown_project_name())
                             .track_focus(&self.triggers.project)
                             .focus_visible(move |s| {
                                 s.shadow(vec![
@@ -973,7 +1071,7 @@ impl Workbench {
                             .child(
                                 div()
                                     .mt(m.half_pixel_nudge(14.5))
-                                    .child(self.project_name()),
+                                    .child(self.shown_project_name()),
                             )
                             .child(icon("chevron-down", m).size(18.0).color(t.text)),
                     )
@@ -989,7 +1087,7 @@ impl Workbench {
                                     .icon("squares-2x2", 16.0)
                                     .height(30.0, 8.0)
                                     .accent()
-                                    .pressed(self.menu == Some(Menu::Plugins))
+                                    .expanded(self.menu == Some(Menu::Plugins))
                                     .padding_x(8.0)
                                     .text(13.0, 650.0)
                                     .focus(&self.triggers.plugins)
@@ -1181,7 +1279,7 @@ impl Workbench {
                     // A row, so the title shrinks horizontally and ends with "…".
                     .child(
                         div().flex().min_w_0().child(
-                            spaced_text(self.project_name(), m)
+                            spaced_text(self.shown_project_name(), m)
                                 .size(18.0, 22.0)
                                 .weight(css_weight(700.0))
                                 .color(t.text)
@@ -1197,83 +1295,65 @@ impl Workbench {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(crate::i18n::t("Nenhuma pasta de projeto aberta")),
+                            .child(if self.explorer.root_name().is_some() {
+                                SharedString::from("Projeto local · arquivos e abas")
+                            } else {
+                                crate::i18n::t("Nenhuma pasta de projeto aberta")
+                            }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(m.px(4.0))
-                    .mx(m.px(14.0))
-                    .child(
-                        button("experience-workbench")
-                            .label(crate::i18n::t("Bancada de Trabalho"))
-                            .pressed(true)
-                            .disabled(editing),
-                    )
-                    .child(
-                        button("experience-code")
-                            .label(crate::i18n::t("GeppIO Code"))
-                            .tooltip(crate::i18n::t("GeppIO Code (fora do escopo desta etapa)"))
-                            .disabled(editing),
-                    ),
-            )
-            .child(
-                // `.workspace-controls { max-width: 230px; min-width: 0 }`.
-                button("project-local")
-                    .label(crate::i18n::t("Projeto / arquivo avulso"))
-                    .max_width(230.0)
-                    .text(12.0, 400.0)
-                    .tooltip(crate::i18n::t("Projeto local")),
-            )
+            .child(self.experience_switch(m, cx))
+            .child(self.workspace_control(m, cx))
             .child(
                 button("terminal")
-                    .label(crate::i18n::t("Mostrar Terminal"))
-                    .disabled(editing),
+                    .label("Mostrar Terminal")
+                    .disabled(editing)
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal_terminal(cx))),
+            )
+            // `.project-actions` is hidden while an App presents (`showLayoutActions`).
+            .when(!self.code_active(), |el| {
+                el.child(self.project_actions(m, explorer, cx))
+            })
+    }
+
+    /// "Ver arquivos", "Editar layout" and "Mais opções do projeto" (Workbench only).
+    fn project_actions(&self, m: Metrics, explorer: geppui::Button, cx: &mut Context<Self>) -> Div {
+        let editing = self.editing();
+        div()
+            .flex()
+            .items_center()
+            .child(explorer.on_click(cx.listener(|this, _, _, cx| this.browse_project(cx))))
+            .child(
+                div().ml(m.px(11.0)).child(
+                    button("edit-layout")
+                        .icon("pencil-square", 24.0)
+                        .width(36.0)
+                        .tooltip(crate::i18n::t("Editar layout"))
+                        .when(editing, |b| b.accent())
+                        .disabled(self.session.recovery() && !editing)
+                        .focus(&self.edit_focus)
+                        .on_click(cx.listener(|this, _, _, cx| this.begin_edit(cx))),
+                ),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .child(explorer)
+                    .relative()
+                    .ml(m.px(6.0))
+                    .child(anchor_probe(&self.panels.project_anchor))
                     .child(
-                        div().ml(m.px(11.0)).child(
-                            button("edit-layout")
-                                .icon("pencil-square", 24.0)
-                                .width(36.0)
-                                .tooltip(crate::i18n::t("Editar layout"))
-                                .when(editing, |b| b.accent())
-                                .disabled(self.session.recovery() && !editing)
-                                .focus(&self.edit_focus)
-                                .on_click(cx.listener(|this, _, _, cx| this.begin_edit(cx))),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .ml(m.px(6.0))
-                            .child(anchor_probe(&self.panels.project_anchor))
-                            .child(
-                                button("project-more")
-                                    .icon("ellipsis-horizontal", 24.0)
-                                    .width(36.0)
-                                    .tooltip(crate::i18n::t("Mais opções do projeto"))
-                                    .focus(&self.triggers.more)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.menu == Some(Menu::Project) {
-                                            this.set_menu(None, None, Some(window), cx)
-                                        } else {
-                                            let trigger = this.triggers.more.clone();
-                                            this.set_menu(
-                                                Some(Menu::Project),
-                                                Some(trigger),
-                                                None,
-                                                cx,
-                                            )
-                                        }
-                                    })),
-                            ),
+                        button("project-more")
+                            .icon("ellipsis-horizontal", 24.0)
+                            .width(36.0)
+                            .tooltip(crate::i18n::t("Mais opções do projeto"))
+                            .focus(&self.triggers.more)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.menu == Some(Menu::Project) {
+                                    this.set_menu(None, None, Some(window), cx)
+                                } else {
+                                    let trigger = this.triggers.more.clone();
+                                    this.set_menu(Some(Menu::Project), Some(trigger), None, cx)
+                                }
+                            })),
                     ),
             )
     }
@@ -1343,10 +1423,15 @@ impl Workbench {
         height: f32,
         frames: Vec<AnyElement>,
         world: f32,
+        code_panel: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> Div {
         let (m, t) = (c.m, c.t);
-        let heading = {
+        let code = self.code_active();
+        let heading = if code {
+            // GeppIO Code titles the Sidebar with the selected activity (`rail.heading`).
+            SharedString::from(self.apps.code.activity.heading())
+        } else {
             let tr = crate::i18n::tr(cx);
             let snapshot = self.session.draft();
             snapshot
@@ -1410,7 +1495,12 @@ impl Workbench {
             .child({
                 let port_h = (height - header_h - 18.0).max(0.0);
                 let area = div().absolute().left(m.px(15.0)).top(m.px(header_h + 9.0));
-                if frames.is_empty() {
+                if code {
+                    // The activity's panel takes the Sidebar port.
+                    area.w(m.px(width - 30.0))
+                        .h(m.px(port_h))
+                        .children(code_panel)
+                } else if frames.is_empty() {
                     area.w(m.px(width - 30.0))
                         .h(m.px(port_h))
                         .child(self.empty_region(
@@ -1507,7 +1597,7 @@ impl Workbench {
         };
         let docked = self.regions.mode() == SidebarMode::Docked;
         let (sidebar_aria, bottom_aria) = (self.regions.aria(Axis::X), self.regions.aria(Axis::Y));
-        if docked || self.splitter.is_some_and(|d| d.axis == Axis::X) {
+        if self.sidebar_splitter_shown() {
             out.push(
                 abs(
                     m,
@@ -1528,9 +1618,9 @@ impl Workbench {
                 .track_focus(&self.splitter_focus[0].clone().tab_stop(docked))
                 .cursor_col_resize()
                 .on_hover(cx.listener(|this, h: &bool, _, cx| this.splitter_hover(0, *h, cx)))
-                .on_key_down(
-                    cx.listener(|this, e: &KeyDownEvent, _, cx| this.splitter_key(Axis::X, e, cx)),
-                )
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    this.splitter_key(Axis::X, e, window, cx)
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, window, cx| {
@@ -1573,9 +1663,9 @@ impl Workbench {
                 .track_focus(&self.splitter_focus[1].clone().tab_stop(true))
                 .cursor_row_resize()
                 .on_hover(cx.listener(|this, h: &bool, _, cx| this.splitter_hover(1, *h, cx)))
-                .on_key_down(
-                    cx.listener(|this, e: &KeyDownEvent, _, cx| this.splitter_key(Axis::Y, e, cx)),
-                )
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    this.splitter_key(Axis::Y, e, window, cx)
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, window, cx| {
@@ -1607,10 +1697,48 @@ impl Workbench {
         out
     }
 
-    fn status_bar(&self, c: &Ctx, s: &ShellLayout) -> Div {
+    /// The status bar (`StatusBar.tsx`, both experiences): the document and terminal
+    /// summaries; the terminal item opens GeppIO Code's terminal like "Mostrar Terminal".
+    fn status_bar(&self, c: &Ctx, s: &ShellLayout, cx: &mut Context<Self>) -> Stateful<Div> {
+        use geppio_core::apps::code;
         let (m, t) = (c.m, c.t);
         let gap = if c.r.narrow { 5.0 } else { 10.0 };
+        let locked = self.editing();
+        let terminal_focus =
+            geppui::button::registered_focus(&SharedString::from("status-terminal"), cx);
+        let fg = t.status_foreground;
+        let document = geppui::titled(
+            div().id("status-document").child(code::NO_DOCUMENT),
+            "status-document",
+            Some(code::document_title(None, code::NO_DOCUMENT).into()),
+        );
+        // `.status-terminal`: a borderless 23px button; its focus outline is 1px inside.
+        let terminal = geppui::titled(
+            div()
+                .id("status-terminal")
+                .role(gpui::Role::Button)
+                .aria_label(code::TERMINAL_NO_SESSION)
+                .when(!locked, |el| el.track_focus(&terminal_focus))
+                .flex()
+                .items_center()
+                .h(m.px(23.0))
+                .mt(m.px(-4.0))
+                .px(m.px(2.0))
+                .border(m.border(1.0))
+                .border_color(Hsla::transparent_black())
+                .focus_visible(move |st| st.border_color(fg))
+                .cursor_pointer()
+                .when(!locked, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| this.reveal_terminal(cx)))
+                })
+                .child(code::TERMINAL_NO_SESSION),
+            "status-terminal",
+            Some(code::terminal_title(code::TERMINAL_NO_SESSION, None).into()),
+        );
         abs(m, s.status.into())
+            .id("status-bar")
+            .role(gpui::Role::ContentInfo)
+            .aria_label("Barra de estado")
             .bg(t.status_surface)
             .border_t(m.border(1.0))
             .border_color(t.border)
@@ -1629,12 +1757,8 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap(m.px(gap))
-                    .child(crate::i18n::t("Nenhum documento"))
-                    .child(
-                        div()
-                            .px(m.px(3.0))
-                            .child(crate::i18n::t("Terminal: sem sessão")),
-                    ),
+                    .child(document)
+                    .child(terminal),
             )
             .when(!c.r.narrow, |el| el.child(div().child(VERSION)))
     }
@@ -1655,6 +1779,8 @@ impl Render for Workbench {
             self.compositions_cancel_drag(cx);
         }
         self.sync_regions();
+        // Any other path that hid the Sidebar (a shortcut, a narrow window, a drag ending).
+        self.drop_hidden_splitter_focus(window, cx);
         if let Some(request) = self.edit.focus.take() {
             self.apply_edit_focus(request, window, cx);
         }
@@ -1666,6 +1792,10 @@ impl Render for Workbench {
         }
         self.edit.search_focused = self.edit.search.read(cx).is_focused(window);
         self.peek_focused = self.peek_focus.contains_focused(window, cx);
+        // The tree viewport is shared by the activity and the widget; the session keeps its
+        // offset (`session.scroll`).
+        let explorer_scroll = -m.css(self.explorer.scroll.offset().y);
+        self.explorer.session.set_scroll(f64::from(explorer_scroll));
         if let Some(field) = self.pending_text_focus.take() {
             let handle = gpui::Focusable::focus_handle(&field, cx);
             window.focus(&handle, cx);
@@ -1720,8 +1850,16 @@ impl Render for Workbench {
             if let Some(f) = self.edit.flight.as_ref() {
                 motion.push(("flight", f.tween.at(now)));
             }
+            // The theme toggle's icon hover (GeppUI's own animation frames): its progress
+            // joins the frame lines, and it alone also writes them.
+            let hover = geppui::button::probed_hover("toggle-theme", now, cx);
+            let hover_animating = hover.is_some_and(|(_, a)| a);
+            let hover: Vec<(&str, f32)> = hover
+                .map(|(p, _)| ("toggle-theme", p))
+                .into_iter()
+                .collect();
             if let Some(trace) = self.automation.trace.as_mut() {
-                trace.frame(now, &frame, animating, &motion);
+                trace.frame(now, &frame, animating || hover_animating, &motion, &hover);
             }
         }
         let (w, h) = self.viewport;
@@ -1746,20 +1884,45 @@ impl Render for Workbench {
             main_port.h as f64,
         );
         let editing = self.editing();
-        let main_frames = self.region_frames(Region::Main, m, t, now, editing, window, cx);
-        let bottom_frames = self.region_frames(Region::Bottom, m, t, now, editing, window, cx);
-        let sidebar_frames = self.region_frames(Region::Sidebar, m, t, now, editing, window, cx);
+        // GeppIO Code: the Workbench content leaves the frame (invisible, out of the focus
+        // order and the accessibility tree); the App's panels take the same ports.
+        let code = self.code_active();
+        let (main_frames, bottom_frames, sidebar_frames) = if code {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                self.region_frames(Region::Main, m, t, now, editing, window, cx),
+                self.region_frames(Region::Bottom, m, t, now, editing, window, cx),
+                self.region_frames(Region::Sidebar, m, t, now, editing, window, cx),
+            )
+        };
         let sidebar_world = self.sidebar_world();
         let (edit_below, edit_top) = self.edit_layers(&s, m, t, now, window, cx);
         let floating_port = (
             (s.floating.w - 2.0 - 30.0) as f32,
             (s.floating.h - 2.0 - 40.0 - 18.0) as f32,
         );
-        let (floating_frames, floating_world) = if self.regions.floating {
+        let (floating_frames, floating_world) = if self.regions.floating && !code {
             self.floating_frames(floating_port.0, floating_port.1, m, t, cx)
         } else {
             (Vec::new(), 0.0)
         };
+        // The Code panel renders once: in the floating Sidebar while it is presented, else
+        // in the docked one.
+        let docked_port = (
+            self.regions.shown_sidebar_width() as f32 - 30.0,
+            (s.sidebar_clip.h - 50.0 - 18.0) as f32,
+        );
+        let (mut docked_code, mut floating_code) = (None, None);
+        if code {
+            if self.regions.floating {
+                floating_code =
+                    self.code_sidebar_panel(floating_port.0, floating_port.1, m, t, window, cx);
+            } else {
+                docked_code =
+                    self.code_sidebar_panel(docked_port.0, docked_port.1, m, t, window, cx);
+            }
+        }
         let c = Ctx {
             m,
             t,
@@ -1781,7 +1944,9 @@ impl Render for Workbench {
                 .into_any_element(),
         );
         // Main region.
-        layers.push(if main_frames.is_empty() {
+        layers.push(if code {
+            self.code_editor(main_port, m, t)
+        } else if main_frames.is_empty() {
             abs(m, main_rect)
                 .child(self.empty_region(&c, "main", cx))
                 .into_any_element()
@@ -1817,8 +1982,10 @@ impl Render for Workbench {
                 )
                 .into_any_element()
         });
-        let panel_layer = self.panel_layer(m, t, editing, cx);
-        layers.extend(panel_layer);
+        if !code {
+            let panel_layer = self.panel_layer(m, t, editing, cx);
+            layers.extend(panel_layer);
+        }
         // A reveal or a committed change starts its motion while the panels are laid out,
         // after this frame's animation check: keep the frames coming.
         if self.edit.panel.motion.values().any(|tw| !tw.done(now))
@@ -1848,7 +2015,9 @@ impl Render for Workbench {
                             .pt(m.px(9.0))
                             .px(m.px(11.0))
                             .pb(m.px(10.0))
-                            .child(if bottom_frames.is_empty() {
+                            .child(if code {
+                                self.code_terminal(m, t)
+                            } else if bottom_frames.is_empty() {
                                 self.empty_region(&c, "bottom", cx).into_any_element()
                             } else {
                                 div()
@@ -1865,11 +2034,13 @@ impl Render for Workbench {
             );
         }
         // Pair dividers sit above their region's frames (Main 16, Bottom 36).
-        let pair_layer = self.pair_layer(&[Region::Main, Region::Bottom], m, t, window, cx);
-        layers.extend(pair_layer);
+        if !code {
+            let pair_layer = self.pair_layer(&[Region::Main, Region::Bottom], m, t, window, cx);
+            layers.extend(pair_layer);
+        }
         let splitters = self.splitters(&c, &s, now, window, cx);
         // "Ampliar Bottom": Bottom cannot fit its widgets' minimums (`bottom-recovery`).
-        let bottom_infeasible = {
+        let bottom_infeasible = !code && {
             let (view, feasible) = self.session.view(&self.ports.surfaces);
             !feasible.bottom && view.placements.iter().any(|p| p.region == Region::Bottom)
         };
@@ -1951,13 +2122,16 @@ impl Render for Workbench {
                         height,
                         sidebar_frames,
                         sidebar_world,
+                        docked_code,
                         cx,
                     ))
                     .into_any_element(),
             );
         }
-        let sidebar_pairs = self.pair_layer(&[Region::Sidebar], m, t, window, cx);
-        layers.extend(sidebar_pairs);
+        if !code {
+            let sidebar_pairs = self.pair_layer(&[Region::Sidebar], m, t, window, cx);
+            layers.extend(sidebar_pairs);
+        }
         // Floating Sidebar.
         if self.regions.floating && (self.regions.peek || frame.peek_opacity > 0.0) {
             let f = s.floating;
@@ -1984,6 +2158,7 @@ impl Render for Workbench {
                         inner_h,
                         floating_frames,
                         floating_world,
+                        floating_code.take(),
                         cx,
                     ))
                     .into_any_element(),
@@ -1993,7 +2168,11 @@ impl Render for Workbench {
             self.rail(m, t, s.rail, cx)
                 .id("rail-nav")
                 .role(gpui::Role::Navigation)
-                .aria_label(crate::i18n::t("Barras do usuário"))
+                .aria_label(if code {
+                    SharedString::from("Atividades do Editor")
+                } else {
+                    crate::i18n::t("Barras do usuário")
+                })
                 .tab_group()
                 .tab_index(-2)
                 .into_any_element(),
@@ -2004,14 +2183,16 @@ impl Render for Workbench {
         layers.extend(edit_below);
         // Splitters stay usable in Edit (resize without collapsing).
         layers.extend(splitters);
-        layers.push(self.status_bar(&c, &s).into_any_element());
+        layers.push(self.status_bar(&c, &s, cx).into_any_element());
         layers.push(self.header(&c, cx).into_any_element());
         layers.extend(self.overlays(m, t, window, cx));
         layers.extend(self.bar_overlays(m, t, window, cx));
         layers.extend(self.composition_overlays(m, t, window, cx));
-        layers.extend(self.pairs_overlays(m, t, cx));
-        if let Some(menu) = self.presentation_menu(m, t, cx) {
-            layers.push(menu);
+        if !code {
+            layers.extend(self.pairs_overlays(m, t, cx));
+            if let Some(menu) = self.presentation_menu(m, t, cx) {
+                layers.push(menu);
+            }
         }
         layers.extend(edit_top);
 

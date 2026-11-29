@@ -3,7 +3,10 @@
  * (native/crates/geppio-core/tests/differential.rs) must reproduce them exactly. Run with
  * `node --experimental-strip-types tools/native-fixtures.ts` to regenerate. */
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import fsPromises from 'node:fs/promises'
+import nodeCrypto from 'node:crypto'
+import { syncBuiltinESMExports } from 'node:module'
+import nodePath, { join, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { alignedGesture } from '@geppio/runtime/layout/alignment'
 import type { AlignmentLocks } from '@geppio/runtime/layout/alignment'
@@ -33,6 +36,12 @@ import { fillReservation } from '../src/geppio/src/shared/workbench/slots.ts'
 import type { SlotIntention } from '../src/geppio/src/shared/workbench/slots.ts'
 import type { ChromePatch } from '../src/geppio/src/shared/workbench/chrome.ts'
 import { COMPOSITIONS } from '../tests/fixtures/grid-compositions.ts'
+import { DirectoryStore, ExplorerFailure, explorerFailure, inspectExplorerPath, orderExplorerNodes } from '../src/geppio/src/main/explorer.ts'
+import { EXPLORER_LIMITS, safeExplorerName, validExplorerBasename } from '../src/geppio/src/shared/explorer.ts'
+import type { ExplorerBridge, ExplorerError, ExplorerNode, ExplorerResult } from '../src/geppio/src/shared/explorer.ts'
+import { ExplorerSession, findExplorerChild } from '../src/geppio/src/renderer/src/files-editor/explorer-session.ts'
+import type { ExplorerState } from '../src/geppio/src/renderer/src/files-editor/explorer-session.ts'
+import type { EditorSession } from '../src/geppio/src/renderer/src/files-editor/session.ts'
 
 export const FIXTURE_DIR = 'native/crates/geppio-core/tests/fixtures'
 type Kind = 'move' | Direction
@@ -1155,10 +1164,498 @@ function presentationFixtures() {
   return document({ cases })
 }
 
+/* ---------------------------------------------------------------------------------------
+ * Explorer (native D1a-1). The grant (main/explorer.ts DirectoryStore, inspectExplorerPath,
+ * orderExplorerNodes), the shared rules (shared/explorer.ts) and the navigation session
+ * (explorer-session.ts ExplorerSession) run unchanged against an in-memory Windows volume:
+ * for the duration of each scenario node:fs/promises lstat/opendir/realpath read FakeFs,
+ * node:crypto randomUUID issues `explorerId(1)`, `explorerId(2)`... and node:path and
+ * process.platform behave as on Windows (syncBuiltinESMExports), then everything is restored.
+ * The rows and keyboard of Explorer.tsx are transcribed (TSX does not load under
+ * --experimental-strip-types). The Rust test replays the same FakeFs operations.
+ * ------------------------------------------------------------------------------------- */
+const explorerId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const idOf = (id: string) => Number(id.slice(24))
+const nodeOut = (node: ExplorerNode) => [idOf(node.id), node.name, node.kind]
+/** JSON-safe text: a string with an unpaired surrogate travels as its UTF-16 code units. */
+const spelled = (text: string): string | number[] => !/[\ud800-\udfff]/u.test(text) ? text : Array.from({ length: text.length }, (_, i) => text.charCodeAt(i))
+/** The value of a grant call that resolved (the reference throws every refusal). */
+function granted(result: ExplorerResult) {
+  if (!result.ok) throw new Error(`fixture: unexpected ${result.code}`)
+  return result
+}
+type FakePath = string | number[]
+const fakeText = (path: FakePath) => typeof path === 'string' ? path : String.fromCharCode(...path)
+type FakeKind = 'directory' | 'file' | 'symlink' | 'other'
+type FsOp =
+  | { op: 'dir' | 'file' | 'symlink' | 'other'; path: FakePath; links?: number }
+  | { op: 'many'; dir: string; prefix: string; suffix?: string; count: number; kind: FakeKind; links?: number }
+  | { op: 'remove' | 'replace' | 'unreadable' | 'readable'; path: string }
+  | { op: 'canonical'; path: string; value: string }
+interface FakeEntry { kind: FakeKind; links: number; ino: number; children: string[] }
+const fakeError = (code: string) => Object.assign(new Error(`fixture filesystem: ${code}`), { code })
+const fakeSplit = (path: string) => { const at = path.lastIndexOf('\\'); return { parent: at === 2 ? path.slice(0, 3) : path.slice(0, at), name: path.slice(at + 1) } }
+const fakeStat = (entry: Pick<FakeEntry, 'kind' | 'links' | 'ino'>) => {
+  const ino = BigInt(entry.ino)
+  return { isSymbolicLink: () => entry.kind === 'symlink', isDirectory: () => entry.kind === 'directory', isFile: () => entry.kind === 'file',
+    nlink: BigInt(entry.links), dev: 7n, ino, birthtimeNs: ino * 1000n }
+}
+/** One volume `C:\` (ino 1); every created entry takes the next ino; a directory enumerates in
+ * creation order; a link may hold children (a junction's target), but is never enumerated. */
+class FakeFs {
+  readonly entries = new Map<string, FakeEntry>([['C:\\', { kind: 'directory', links: 1, ino: 1, children: [] }]])
+  readonly canonical = new Map<string, string>()
+  readonly unreadable = new Set<string>()
+  private ino = 1
+  apply(op: FsOp) {
+    switch (op.op) {
+      case 'dir': case 'file': case 'symlink': case 'other': this.create(fakeText(op.path), op.op === 'dir' ? 'directory' : op.op, op.links ?? 1); break
+      case 'many': for (let i = 0; i < op.count; i++) this.create(`${op.dir}\\${op.prefix}${i}${op.suffix ?? ''}`, op.kind, op.links ?? 1); break
+      case 'remove': { const { parent, name } = fakeSplit(op.path), holder = this.entries.get(parent)!; holder.children = holder.children.filter(child => child !== name); this.drop(op.path, true); break }
+      case 'replace': { const entry = this.entries.get(op.path)!; this.drop(op.path, false); entry.ino = ++this.ino; entry.children = []; break }
+      case 'unreadable': this.unreadable.add(op.path); break
+      case 'readable': this.unreadable.delete(op.path); break
+      case 'canonical': this.canonical.set(op.path, op.value); break
+    }
+  }
+  private create(path: string, kind: FakeKind, links: number) {
+    const { parent, name } = fakeSplit(path), holder = this.entries.get(parent)
+    if (!holder || holder.kind === 'file' || holder.kind === 'other' || this.entries.has(path)) throw new Error(`fixture filesystem cannot create ${path}`)
+    holder.children.push(name)
+    this.entries.set(path, { kind, links, ino: ++this.ino, children: [] })
+  }
+  private drop(path: string, self: boolean) {
+    for (const key of [...this.entries.keys()]) if (key.startsWith(path + '\\') || self && key === path) this.entries.delete(key)
+  }
+  lstat(path: string) { const entry = this.entries.get(path); if (!entry) throw fakeError('ENOENT'); return fakeStat(entry) }
+  opendir(path: string) {
+    const entry = this.entries.get(path)
+    if (!entry || entry.kind !== 'directory' || this.unreadable.has(path)) throw fakeError('EACCES')
+    const names = [...entry.children]
+    return { async *[Symbol.asyncIterator]() { for (const name of names) yield { name } } }
+  }
+  realpath(path: string) { if (!this.entries.has(path)) throw fakeError('ENOENT'); return this.canonical.get(path) ?? path }
+}
+/** Every path exists as a directory (ino 1); records the reference's calls (a path longer
+ * than 256 units by its length). */
+class OpenFs {
+  readonly calls: [string, string | number | number[]][] = []
+  readonly canonical: string | null
+  constructor(canonical: string | null) { this.canonical = canonical }
+  private call(op: string, path: string) { this.calls.push([op, path.length > 256 ? path.length : spelled(path)]) }
+  lstat(path: string) { this.call('lstat', path); return fakeStat({ kind: 'directory', links: 1, ino: 1 }) }
+  opendir(): never { throw fakeError('EACCES') }
+  realpath(path: string) { this.call('realpath', path); return this.canonical ?? path }
+}
+const PATH_KEYS = ['basename', 'dirname', 'isAbsolute', 'join', 'parse', 'relative', 'resolve', 'sep'] as const
+async function onFakeWindows<T>(host: { lstat(path: string): unknown; opendir(path: string): unknown; realpath(path: string): string }, run: () => Promise<T>): Promise<T> {
+  const fs = fsPromises as unknown as Record<string, unknown>, crypto = nodeCrypto as unknown as Record<string, unknown>
+  const path = nodePath as unknown as Record<string, unknown>, windows = win32 as unknown as Record<string, unknown>
+  const saved = { lstat: fs.lstat, opendir: fs.opendir, realpath: fs.realpath, randomUUID: crypto.randomUUID, path: PATH_KEYS.map(key => path[key]) }
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  let issued = 0
+  fs.lstat = async (p: string) => host.lstat(p)
+  fs.opendir = async (p: string) => host.opendir(p)
+  fs.realpath = async (p: string) => host.realpath(p)
+  crypto.randomUUID = () => explorerId(++issued)
+  for (const key of PATH_KEYS) path[key] = windows[key]
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+  syncBuiltinESMExports()
+  try { return await run() } finally {
+    Object.assign(fs, { lstat: saved.lstat, opendir: saved.opendir, realpath: saved.realpath })
+    crypto.randomUUID = saved.randomUUID
+    PATH_KEYS.forEach((key, i) => { path[key] = saved.path[i] })
+    Object.defineProperty(process, 'platform', platform)
+    syncBuiltinESMExports()
+  }
+}
+const failureCode = (error: unknown) => (explorerFailure(error) as { code: ExplorerError }).code
+async function explorerAttempt<T>(run: () => Promise<T>) {
+  try { return { ok: true as const, value: await run() } } catch (error) { return { ok: false as const, code: failureCode(error) } }
+}
+/** Listings up to 48 children are spelled out; larger ones keep a digest of the reference's
+ * JSON.stringify (FNV-1a over UTF-16), the first three and the last child. */
+function listedOut(children: ExplorerNode[]) {
+  const json = JSON.stringify(children), bytes = Buffer.byteLength(json)
+  return children.length <= 48 ? { children: children.map(nodeOut), bytes }
+    : { count: children.length, head: children.slice(0, 3).map(nodeOut), last: nodeOut(children.at(-1)!), digest: fnv1a(json), bytes }
+}
+const retainedNodes = (store: DirectoryStore) => (store as unknown as { nodes: Map<string, unknown> }).nodes.size
+
+function explorerNames(): string[] {
+  const long = (n: number, unit = 'x') => unit.repeat(n)
+  return ['', 'a', 'A', 'readme.md', '.', '..', '...', '..a', '.a', '.git', '.GIT', '.Git', '.gitignore', '.env.example', 'a.', 'a ', ' a', 'a b', 'a..b', 'a.b.',
+    'con', 'CON', 'Con.txt', 'con.', 'con .txt', 'con  .txt', 'cona', 'con-1', 'icon', 'conin', 'conin$', 'CONOUT$', 'conin$.txt', 'conin$ .txt', 'conout$ ', 'conın$', 'prn', 'PRN.log', 'aux', 'Aux.c', 'auxiliary', 'nul', 'nul.tar.gz', 'NUL.txt',
+    'com0', 'com1', 'COM9', 'com1.txt', 'com1 .txt', 'com10', 'com¹', 'COM²', 'com³', 'com⁴', 'com¹.txt', 'lpt1', 'LPT¹', 'lpt10', 'lpt0', 'lpt', 'ＣＯＮ', 'ſon',
+    'FILE~1', 'file~a', '~1', 'a~', '~', 'a~1b', 'a~~1', '~١', 'PROGRA~1.TXT',
+    'a/b', 'a\\b', 'a:b', 'a<b', 'a>b', 'a"b', 'a|b', 'a?b', 'a*b', '\u0000', 'a\n', 'a\t', '\u001f', '\u007f', 'a\u007fb', '\u0080', '\u009f', '\u00a0', '\u2028', '\ufeff', '\u200b',
+    long(255), long(256), long(254) + '.', '😀'.repeat(127), '😀'.repeat(128), 'a' + '😀'.repeat(127), 'é'.repeat(255), 'é'.repeat(256), '中'.repeat(255),
+    '\ud800', '\udc00', 'a\ud800b', '\udc00\ud800', '😀\ud800', 'a\ud83d',
+    'café 😀.ts', 'Ünïcødé', '中文', 'ﬁle', 'İstanbul', 'ΣΑΣ', 'straße', 'Ǆ', 'x.GIT', 'git', '.git ', '.git.', '.git~1', '.g\u0130t', '\u212a', '\u212b', 'i\u0307', '\u017fon.txt']
+}
+
+function explorerPaths(): { path: string; canonical?: string }[] {
+  const exact = (length: number) => { let path = 'C:\\'; while (path.length < length) path += (path.endsWith('\\') ? '' : '\\') + 'x'.repeat(Math.min(200, length - path.length - (path.endsWith('\\') ? 0 : 1))); return path }
+  const paths = ['C:\\', 'c:\\', 'Z:\\', 'C:\\a', 'C:\\a\\b', 'c:\\Users\\Café\\😀 proj', 'C:\\a\\', 'C:\\\\', 'C:/a', 'C:\\a/b', 'C:/', 'C:a', 'C:', 'C', '', 'a\\b', '\\a', '/a',
+    '\\\\server\\share\\a', '\\\\?\\C:\\a', '\\\\.\\C:\\a', '\\\\.\\pipe\\x', '1:\\a', 'é:\\a', 'C:\\a\\.\\b', 'C:\\a\\..\\b', 'C:\\a\\.', 'C:\\a\\..', 'C:\\.', 'C:\\..', 'C:\\a\\\\b',
+    'C:\\a.', 'C:\\a ', 'C:\\ a', 'C:\\con', 'C:\\CON\\x', 'C:\\x\\nul.txt', 'C:\\a:b', 'C:\\a:b\\c', 'C:\\a\\FILE~1', 'C:\\.git', 'C:\\x\\.GIT\\y', 'C:\\...', 'C:\\..a', 'C:\\a\\b.', ' C:\\a',
+    'C:\\a\\\u0001', 'C:\\a<b', 'C:\\a"b', 'C:\\a|b', 'C:\\a\ud800', 'C:\\\udc00\\x',
+    'C:\\' + 'x'.repeat(255), 'C:\\' + 'x'.repeat(256), 'C:\\a\\' + 'é'.repeat(256), exact(8192), exact(8193), exact(8191) + '\\']
+  return [...paths.map(path => ({ path })),
+    { path: 'C:\\Proj', canonical: 'c:\\proj' }, { path: 'C:\\proj', canonical: 'C:\\PROJ' }, { path: 'C:\\a', canonical: 'C:\\b' }, { path: 'C:\\a', canonical: 'C:\\a\\' },
+    { path: 'C:\\\u0130', canonical: 'C:\\i\u0307' }, { path: 'C:\\ΣΑΣ', canonical: 'C:\\σας' }, { path: 'C:\\straße', canonical: 'C:\\STRASSE' }, { path: 'C:\\\u212a', canonical: 'C:\\k' },
+    { path: 'C:\\a', canonical: '\\\\?\\C:\\a' }]
+}
+
+function explorerSorts() {
+  const lists: [string, ExplorerNode['kind']][][] = [
+    [['z-folder', 'directory'], ['a-folder', 'directory'], ['b.txt', 'file'], ['A.ts', 'file']],
+    [['b', 'file'], ['B', 'file'], ['a', 'file'], ['A', 'file'], ['á', 'file'], ['Á', 'file'], ['ä', 'directory'], ['z', 'blocked'], ['Z', 'directory']],
+    [['😀', 'file'], ['\uff5a', 'file'], ['\ue000', 'file'], ['中', 'file'], ['ÿ', 'file'], ['Ÿ', 'file'], ['~', 'file'], ['_', 'file'], ['-', 'file'], ['.', 'file'], [' ', 'file']],
+    [['1', 'file'], ['10', 'file'], ['2', 'file'], ['a10', 'file'], ['a2', 'file'], ['A1', 'file'], ['a1', 'blocked']],
+    [['ΑΣ', 'file'], ['ας', 'file'], ['ασ', 'file'], ['ΑΣ.txt', 'file'], ['ας.txt', 'file'], ['ασ.txt', 'file'], ['Σ', 'file'], ['σ', 'file']],
+    [['\u0130', 'file'], ['i', 'file'], ['I', 'file'], ['\u0131', 'file'], ['i\u0307', 'file'], ['\u00df', 'file'], ['ss', 'file'], ['SS', 'file'], ['\u1e9e', 'file']],
+    [['\u01c4', 'file'], ['\u01c5', 'file'], ['\u01c6', 'file'], ['\u212a', 'file'], ['k', 'file'], ['K', 'file'], ['\u212b', 'file'], ['\u00e5', 'file'], ['\u00c5', 'file']],
+    [['same', 'file'], ['same', 'blocked'], ['same', 'directory'], ['Same', 'file'], ['SAME', 'directory']]
+  ]
+  const alphabet = ['a', 'A', 'b', 'B', 'á', 'Á', 'z', 'Z', '_', '-', '.', '~', '1', '2', '10', 'é', 'E', 'ß', 'SS', 'İ', 'i', 'ı', 'Σ', 'σ', 'ς', '😀', 'ｚ', '中', 'ÿ', 'Ÿ', ' ', 'ǅ']
+  const kinds: ExplorerNode['kind'][] = ['directory', 'file', 'blocked', 'file']
+  let seed = 0x2f6b
+  const next = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n }
+  for (let list = 0; list < 40; list++) {
+    const size = 2 + next(24), items: [string, ExplorerNode['kind']][] = []
+    for (let i = 0; i < size; i++) {
+      let name = ''
+      for (let parts = 1 + next(3); parts > 0; parts--) name += alphabet[next(alphabet.length)]
+      items.push([name, kinds[next(kinds.length)]!])
+    }
+    lists.push(items)
+  }
+  return lists.map(nodes => {
+    const indexed = nodes.map(([name, kind], index) => ({ id: explorerId(index), name, kind, index }))
+    return { nodes, order: [...indexed].sort(orderExplorerNodes).map(node => node.index) }
+  })
+}
+
+function explorerChildren() {
+  const nodes = (...names: string[]) => names.map((name, i): ExplorerNode => ({ id: explorerId(i + 1), name, kind: 'file' }))
+  const cases: [ExplorerNode[], string, boolean][] = [
+    [nodes('file.ts'), 'FILE.TS', false], [nodes('file.ts'), 'FILE.TS', true], [nodes('file.ts', 'FILE.TS'), 'FILE.TS', true], [nodes('file.ts', 'FILE.TS'), 'File.ts', true],
+    [nodes('a', 'b'), 'b', false], [nodes('a', 'b'), 'c', true], [nodes(), 'a', true], [nodes('ΑΣ'), 'ας', true], [nodes('\u0130'), 'i\u0307', true], [nodes('\u212a'), 'k', true], [nodes('straße'), 'STRASSE', true],
+    [nodes('a', 'A', 'b'), 'B', true], [nodes('x', 'X'), 'x', true]]
+  return cases.map(([list, name, caseInsensitive]) => {
+    const found = findExplorerChild(list, name, caseInsensitive)
+    return { nodes: list.map(node => node.name), name, caseInsensitive, found: found ? list.indexOf(found) : null }
+  })
+}
+
+/** A folder whose listing serializes to exactly `target` bytes: 400 long single-link files
+ * and the filler names that complete the count (an added name of b bytes adds 70 + b). */
+function bytesTo(target: number): FsOp[] {
+  const suffix = '中'.repeat(193), names = Array.from({ length: 400 }, (_, i) => `b${i}${suffix}`), fillers: string[] = []
+  const size = () => Buffer.byteLength(JSON.stringify([...names, ...fillers].map(name => ({ id: explorerId(1), name, kind: 'file' }))))
+  for (let missing = target - size(); missing > 0; missing = target - size()) {
+    const prefix = `z${fillers.length}`, bytes = missing - 70 <= 740 ? missing - 70 : Math.min(740, missing - 70 - 72)
+    const wide = Math.floor((bytes - prefix.length) / 3)
+    fillers.push(prefix + '中'.repeat(wide) + 'x'.repeat(bytes - prefix.length - wide * 3))
+  }
+  if (size() !== target) throw new Error(`byte fixture: ${size()} != ${target}`)
+  return [{ op: 'many', dir: 'C:\\l', prefix: 'b', suffix, count: names.length, kind: 'file' }, ...fillers.map((name): FsOp => ({ op: 'file', path: `C:\\l\\${name}` }))]
+}
+
+async function explorerListings() {
+  const files = (names: string[]): FsOp[] => names.map(name => ({ op: 'file', path: `C:\\l\\${name}` }))
+  const cases: { name: string; ops: FsOp[] }[] = [
+    { name: 'empty', ops: [] },
+    { name: 'kinds-and-order', ops: [{ op: 'dir', path: 'C:\\l\\z-folder' }, { op: 'dir', path: 'C:\\l\\a-folder' }, { op: 'file', path: 'C:\\l\\b.txt' }, { op: 'file', path: 'C:\\l\\A.ts' },
+      { op: 'dir', path: 'C:\\l\\.GiT' }, { op: 'file', path: 'C:\\l\\.gitignore' }, { op: 'file', path: 'C:\\l\\.env.example' }, { op: 'symlink', path: 'C:\\l\\redirect' },
+      { op: 'file', path: 'C:\\l\\linked.txt', links: 2 }, { op: 'other', path: 'C:\\l\\device' }, { op: 'dir', path: 'C:\\l\\Empty' }, { op: 'file', path: 'C:\\l\\.git' }] },
+    { name: 'entries-512', ops: [{ op: 'many', dir: 'C:\\l', prefix: 'f', suffix: '.txt', count: 512, kind: 'file' }] },
+    { name: 'entries-513', ops: [{ op: 'many', dir: 'C:\\l', prefix: 'f', suffix: '.txt', count: 513, kind: 'file' }] },
+    { name: 'git-and-512', ops: [{ op: 'dir', path: 'C:\\l\\.git' }, { op: 'many', dir: 'C:\\l', prefix: 'f', suffix: '.txt', count: 511, kind: 'file' }, { op: 'file', path: 'C:\\l\\.GIT' }, { op: 'dir', path: 'C:\\l\\last' }] },
+    { name: 'blocked-count', ops: [{ op: 'many', dir: 'C:\\l', prefix: 'b', count: 300, kind: 'symlink' }, { op: 'many', dir: 'C:\\l', prefix: 'h', count: 213, kind: 'file', links: 3 }] },
+    { name: 'refused-name', ops: files(['a.txt', 'CON', 'b.txt']) },
+    { name: 'refused-tilde', ops: files(['PROGRA~1']) },
+    { name: 'refused-trailing-dot', ops: files(['ok', 'a.']) },
+    { name: 'refused-unpaired-surrogate', ops: [{ op: 'file', path: [...'C:\\l\\a'].map(c => c.charCodeAt(0)).concat(0xd800) }] },
+    { name: 'refused-at-512', ops: [{ op: 'many', dir: 'C:\\l', prefix: 'f', count: 511, kind: 'file' }, { op: 'file', path: 'C:\\l\\nul' }] },
+    { name: 'refused-after-512', ops: [{ op: 'many', dir: 'C:\\l', prefix: 'f', count: 512, kind: 'file' }, { op: 'file', path: 'C:\\l\\nul' }] },
+    { name: 'mixed-order', ops: files(['b', 'B', 'a', 'A', 'á', 'Á', 'ä', '😀', '\uff5a', '中', '10', '2', '_x', '-x', 'ΑΣ', 'ας.txt', 'İ', 'i']).concat([{ op: 'dir', path: 'C:\\l\\Z' }, { op: 'dir', path: 'C:\\l\\y' }]) },
+    { name: 'bytes-at-limit', ops: bytesTo(EXPLORER_LIMITS.bytes) },
+    { name: 'bytes-over-limit', ops: bytesTo(EXPLORER_LIMITS.bytes + 1) }
+  ]
+  const out: unknown[] = []
+  for (const { name, ops } of cases) {
+    const fs = new FakeFs(), store = new DirectoryStore()
+    fs.apply({ op: 'dir', path: 'C:\\l' }); ops.forEach(op => fs.apply(op))
+    const result = await onFakeWindows(fs, async () => {
+      const root = await store.select('C:\\l', () => true)
+      const id = granted(root).root!.id
+      return explorerAttempt(async () => granted(await store.list(id, id, () => true)).children!)
+    })
+    out.push({ name, ops, expected: result.ok ? { ok: true, ...listedOut(result.value) } : { ok: false, code: result.code } })
+  }
+  return out
+}
+
+interface ExplorerStoreDriver {
+  fs(...ops: FsOp[]): void
+  select(path: string): Promise<ExplorerNode | null>
+  list(root: string, node: string): Promise<ExplorerNode[] | null>
+  file(root: string, node: string): Promise<string | null>
+  release(root: string): Promise<unknown>
+}
+async function storeScenario(name: string, script: (s: ExplorerStoreDriver) => Promise<void>) {
+  const fs = new FakeFs(), store = new DirectoryStore(), steps: unknown[] = [], current = () => true
+  async function record<T>(step: Record<string, unknown>, run: () => Promise<T>, out: (value: T) => Record<string, unknown>) {
+    const result = await explorerAttempt(run)
+    steps.push({ ...step, expected: result.ok ? { ok: true, ...out(result.value) } : { ok: false, code: result.code }, nodes: retainedNodes(store) })
+    return result.ok ? result.value : null
+  }
+  const driver: ExplorerStoreDriver = {
+    fs: (...ops) => { for (const op of ops) { fs.apply(op); steps.push({ op: 'fs', change: op }) } },
+    select: path => record({ op: 'select', path: spelled(path) }, async () => granted(await store.select(path, current)).root!, root => ({ root: nodeOut(root) })),
+    list: (root, node) => record({ op: 'list', root: idOf(root), node: idOf(node) }, async () => granted(await store.list(root, node, current)).children!, listedOut),
+    file: (root, node) => record({ op: 'file', root: idOf(root), node: idOf(node) }, () => store.file(root, node, current), path => ({ path })),
+    release: root => record({ op: 'release', root: idOf(root) }, async () => store.release(root), () => ({}))
+  }
+  await onFakeWindows(fs, () => script(driver))
+  return { name, steps }
+}
+const named = (nodes: ExplorerNode[] | null, name: string) => nodes?.find(node => node.name === name)?.id ?? explorerId(999999)
+
+async function explorerStores() {
+  const tree: FsOp[] = [{ op: 'dir', path: 'C:\\proj' }, { op: 'dir', path: 'C:\\proj\\src' }, { op: 'file', path: 'C:\\proj\\src\\a.ts' }, { op: 'dir', path: 'C:\\proj\\src\\lib' },
+    { op: 'file', path: 'C:\\proj\\src\\lib\\x.ts' }, { op: 'dir', path: 'C:\\proj\\docs' }, { op: 'file', path: 'C:\\proj\\README.md' }, { op: 'symlink', path: 'C:\\proj\\link' },
+    { op: 'file', path: 'C:\\proj\\hard.txt', links: 2 }, { op: 'dir', path: 'C:\\other' }, { op: 'file', path: 'C:\\other\\o.txt' }]
+  const forged = explorerId(999999)
+  return [
+    await storeScenario('identity-replacement-and-revocation', async s => {
+      s.fs(...tree)
+      const root = (await s.select('C:\\proj'))!.id
+      const top = await s.list(root, root), src = named(top, 'src')
+      const inner = await s.list(root, src), lib = named(inner, 'lib')
+      const deep = await s.list(root, lib), x = named(deep, 'x.ts')
+      await s.file(root, x); await s.file(root, src); await s.file(root, named(top, 'link')); await s.file(root, named(top, 'hard.txt')); await s.list(root, named(top, 'README.md'))
+      await s.list(root, named(top, 'link')); await s.list(root, root)
+      await s.list(forged, root); await s.list(root, forged); await s.file(root, root)
+      s.fs({ op: 'file', path: 'C:\\proj\\new.txt' }); await s.list(root, root)
+      s.fs({ op: 'replace', path: 'C:\\proj\\src\\lib' }, { op: 'file', path: 'C:\\proj\\src\\lib\\x.ts' })
+      await s.file(root, x); await s.list(root, lib); await s.list(root, root); await s.list(root, src); await s.list(root, lib)
+      s.fs({ op: 'replace', path: 'C:\\proj\\src' })
+      await s.list(root, src); await s.list(root, root)
+      s.fs({ op: 'remove', path: 'C:\\proj\\docs' }); await s.list(root, named(top, 'docs'))
+      s.fs({ op: 'unreadable', path: 'C:\\other' })
+      const other = (await s.select('C:\\other'))!.id
+      await s.list(root, root); await s.list(other, other)
+      s.fs({ op: 'readable', path: 'C:\\other' }); await s.list(other, other)
+      await s.select('C:\\missing'); await s.list(other, other)
+      await s.release(root); await s.release(other); await s.release(other); await s.list(other, other)
+    }),
+    await storeScenario('selection-rules', async s => {
+      s.fs(...tree, { op: 'dir', path: 'C:\\x' }, { op: 'dir', path: 'C:\\x\\bad~1' }, { op: 'dir', path: 'C:\\x\\bad~1\\proj' }, { op: 'dir', path: 'C:\\proj\\link\\inside' },
+        { op: 'dir', path: 'C:\\Case' }, { op: 'canonical', path: 'C:\\Case', value: 'c:\\CASE' }, { op: 'dir', path: 'C:\\moved' }, { op: 'canonical', path: 'C:\\moved', value: 'D:\\moved' })
+      await s.select('C:\\proj\\README.md'); await s.select('C:\\proj\\link'); await s.select('C:\\proj\\link\\inside'); await s.select('C:\\proj\\hard.txt')
+      await s.select('C:\\x\\bad~1\\proj'); await s.select('C:\\proj\\'); await s.select('C:/proj'); await s.select('\\\\?\\C:\\proj'); await s.select('C:\\moved')
+      const cased = (await s.select('C:\\Case'))!.id
+      await s.list(cased, cased)
+      const volume = (await s.select('C:\\'))!.id
+      const top = await s.list(volume, volume), proj = named(top, 'proj')
+      await s.list(volume, proj); await s.list(volume, named(top, 'moved'))
+      s.fs({ op: 'canonical', path: 'C:\\proj', value: 'C:\\elsewhere' }); await s.list(volume, proj)
+    }),
+    await storeScenario('depth', async s => {
+      s.fs({ op: 'dir', path: 'C:\\deep' })
+      let path = 'C:\\deep'
+      for (let i = 0; i <= EXPLORER_LIMITS.depth; i++) { path += `\\d${i}`; s.fs({ op: 'dir', path }) }
+      const root = (await s.select('C:\\deep'))!.id
+      let node = root
+      for (let i = 0; i <= EXPLORER_LIMITS.depth; i++) node = (await s.list(root, node))?.[0]?.id ?? node
+    }),
+    await storeScenario('node-budget', async s => {
+      s.fs({ op: 'dir', path: 'C:\\budget' })
+      for (let i = 0; i < 8; i++) s.fs({ op: 'dir', path: `C:\\budget\\d${i}` }, { op: 'many', dir: `C:\\budget\\d${i}`, prefix: 'b', count: 512, kind: 'file', links: 2 })
+      const root = (await s.select('C:\\budget'))!.id, dirs = (await s.list(root, root))!
+      for (const dir of dirs.slice(0, 7)) await s.list(root, dir.id)
+      await s.list(root, dirs[7]!.id)
+      s.fs({ op: 'remove', path: 'C:\\budget\\d0' }); await s.list(root, root)
+      await s.list(root, dirs[7]!.id); await s.list(root, dirs[7]!.id); await s.list(root, dirs[6]!.id)
+      s.fs({ op: 'file', path: 'C:\\budget\\d6\\extra' }); await s.list(root, dirs[6]!.id)
+      s.fs({ op: 'many', dir: 'C:\\budget', prefix: 'n', count: 4, kind: 'file' }); await s.list(root, root)
+      s.fs({ op: 'remove', path: 'C:\\budget\\n3' }); await s.list(root, root)
+    })
+  ]
+}
+
+type TreeRow = { node: ExplorerNode; path: string; level: number; parent: string | null; position: number; count: number }
+/** Explorer.tsx `rows`/`append`, transcribed. */
+function explorerRows(state: ExplorerState) {
+  const rows: TreeRow[] = []
+  function append(nodes: ExplorerNode[], level: number, parent: string | null, prefix = '') {
+    nodes.forEach((node, i) => {
+      const path = level === 1 ? '' : prefix ? prefix + '/' + node.name : node.name
+      rows.push({ node, path, level, parent, position: i + 1, count: nodes.length })
+      if (state.expanded.has(node.id)) append(state.children.get(node.id) ?? [], level + 1, node.id, path)
+    })
+  }
+  if (state.root) append([state.root], 1, null)
+  return rows
+}
+type TreeEffect = { kind: 'none' } | { kind: 'focus' | 'toggle' | 'open'; id: string }
+/** Explorer.tsx `key` (and the row click as `activate`), transcribed. A blocked entry's
+ * Enter/Space/click reaches `session.open`, which ignores non-files: recorded as none. */
+function explorerKey(state: ExplorerState, rows: TreeRow[], index: number, key: string): TreeEffect {
+  const row = rows[index]!, node = row.node
+  const focus = (id: string | undefined): TreeEffect => id ? { kind: 'focus', id } : { kind: 'none' }
+  if (key === 'ArrowDown') return focus(rows[Math.min(index + 1, rows.length - 1)]?.node.id)
+  if (key === 'ArrowUp') return focus(rows[Math.max(0, index - 1)]?.node.id)
+  if (key === 'Home') return focus(rows[0]?.node.id)
+  if (key === 'End') return focus(rows.at(-1)?.node.id)
+  if (key === 'ArrowLeft') return node.kind === 'directory' && state.expanded.has(node.id) ? { kind: 'toggle', id: node.id } : focus(row.parent ?? undefined)
+  if (key === 'ArrowRight') return node.kind !== 'directory' ? { kind: 'none' } : !state.expanded.has(node.id) ? { kind: 'toggle', id: node.id } : focus(state.children.get(node.id)?.[0]?.id)
+  if (key === 'Enter' || key === ' ') return explorerActivate(node)
+  throw new Error(`session fixture: unhandled key ${key}`)
+}
+const explorerActivate = (node: ExplorerNode): TreeEffect => node.kind === 'directory' ? { kind: 'toggle', id: node.id } : node.kind === 'file' ? { kind: 'open', id: node.id } : { kind: 'none' }
+
+interface ExplorerSessionDriver {
+  fs(...ops: FsOp[]): void
+  select(path: string | null): Promise<void>
+  key(...keys: string[]): Promise<void>
+  click(name: string): Promise<void>
+  toggle(name: string): Promise<void>
+  open(name: string): Promise<void>
+  refresh(): Promise<void>
+  release(): Promise<void>
+}
+async function sessionScenario(name: string, script: (s: ExplorerSessionDriver) => Promise<void>) {
+  const fs = new FakeFs(), store = new DirectoryStore(), current = () => true, steps: unknown[] = []
+  let pick: string | null = null, editorError: string | null = null
+  const settle = async (run: () => Promise<ExplorerResult>): Promise<ExplorerResult> => { try { return await run() } catch (error) { return explorerFailure(error) } }
+  const unexpected = () => { throw new Error('unexpected Explorer mutation') }
+  const bridge = {
+    createFile: unexpected, createDirectory: unexpected, renameFile: unexpected,
+    select: () => settle(async () => pick === null ? { ok: true, root: store.snapshot, canceled: true } : store.select(pick, current)),
+    list: (root: string, node: string) => settle(() => store.list(root, node, current)),
+    release: (root: string) => settle(async () => store.release(root)),
+    open: async (root: string, node: string) => {
+      try { await store.file(root, node, current); return { ok: true, document: null } } catch (error) { return { ok: false, code: 'unavailable', error: (explorerFailure(error) as { error: string }).error } }
+    }
+  } as unknown as ExplorerBridge
+  const editor = {
+    snapshot: () => ({ busy: false, document: null, error: editorError, tabs: [] }), subscribe: () => () => {}, setNavigationBusy: () => {}, setProjectRoot: () => {}, activate: async () => {},
+    openAuthorized: async (run: (draft: null) => Promise<{ ok: boolean; error?: string }>) => { const result = await run(null); editorError = result.ok ? null : result.error ?? null; return result.ok }
+  } as unknown as EditorSession
+  const session = new ExplorerSession(bridge, editor)
+  const rows = () => explorerRows(session.snapshot())
+  const focusedIndex = (list: TreeRow[]) => { const id = list.some(row => row.node.id === session.focus) ? session.focus : list[0]?.node.id; return list.findIndex(row => row.node.id === id) }
+  const byName = (target: string) => { const row = rows().find(row => (row.path || row.node.name) === target); if (!row) throw new Error(`session fixture: no row ${target}`); return row.node }
+  const observe = (step: Record<string, unknown>) => {
+    const state = session.snapshot(), list = rows(), index = focusedIndex(list), sorted = <T extends [number, ...unknown[]]>(items: T[]) => items.sort((a, b) => a[0] - b[0])
+    steps.push({ ...step, state: { root: state.root && nodeOut(state.root), children: sorted([...state.children].map(([id, nodes]) => [idOf(id), nodes.map(nodeOut)] as [number, unknown])),
+      expanded: [...state.expanded].map(idOf).sort((a, b) => a - b), errors: sorted([...state.errors].map(([id, message]) => [idOf(id), message] as [number, string])),
+      error: state.error, active: state.active && idOf(state.active), diskVersion: state.diskVersion, focus: session.focus && idOf(session.focus), nodes: retainedNodes(store),
+      rows: list.map(row => [idOf(row.node.id), row.path, row.level, row.parent && idOf(row.parent), row.position, row.count]), focused: index < 0 ? null : idOf(list[index]!.node.id) } })
+  }
+  const apply = async (effect: TreeEffect) => {
+    if (effect.kind === 'focus') session.focus = effect.id
+    const node = effect.kind === 'none' ? null : rows().find(row => row.node.id === effect.id)!.node
+    if (effect.kind === 'toggle') await session.toggle(node!)
+    if (effect.kind === 'open') await session.open(node!)
+  }
+  const effectOut = (effect: TreeEffect) => effect.kind === 'none' ? { kind: 'none' } : { kind: effect.kind, id: idOf(effect.id) }
+  const driver: ExplorerSessionDriver = {
+    fs: (...ops) => { for (const op of ops) { fs.apply(op); steps.push({ op: 'fs', change: op }) } },
+    select: async path => { pick = path; await session.select(); observe({ op: 'select', path }) },
+    key: async (...keys) => {
+      for (const key of keys) {
+        const list = rows(), index = focusedIndex(list), effect = explorerKey(session.snapshot(), list, index, key)
+        await apply(effect); observe({ op: 'key', key, effect: effectOut(effect) })
+      }
+    },
+    click: async target => { const node = byName(target), effect = explorerActivate(node); session.focus = node.id; await apply(effect); observe({ op: 'click', id: idOf(node.id), effect: effectOut(effect) }) },
+    toggle: async target => { const node = byName(target); await session.toggle(node); observe({ op: 'toggle', id: idOf(node.id), kind: node.kind }) },
+    open: async target => { const node = byName(target); await session.open(node); observe({ op: 'open', id: idOf(node.id), kind: node.kind }) },
+    refresh: async () => { await session.refresh(); observe({ op: 'refresh' }) },
+    release: async () => { await session.release(); observe({ op: 'release' }) }
+  }
+  await onFakeWindows(fs, () => script(driver))
+  return { name, steps }
+}
+
+async function explorerSessions() {
+  const project: FsOp[] = [{ op: 'dir', path: 'C:\\proj' }, { op: 'dir', path: 'C:\\proj\\src' }, { op: 'file', path: 'C:\\proj\\src\\util.ts' }, { op: 'file', path: 'C:\\proj\\src\\main.ts' },
+    { op: 'dir', path: 'C:\\proj\\src\\lib' }, { op: 'file', path: 'C:\\proj\\src\\lib\\x.ts' }, { op: 'dir', path: 'C:\\proj\\docs' }, { op: 'dir', path: 'C:\\proj\\Assets' },
+    { op: 'file', path: 'C:\\proj\\Assets\\logo.png' }, { op: 'file', path: 'C:\\proj\\README.md' }, { op: 'file', path: 'C:\\proj\\b.txt' }, { op: 'dir', path: 'C:\\proj\\.git' },
+    { op: 'file', path: 'C:\\proj\\.git\\HEAD' }, { op: 'symlink', path: 'C:\\proj\\link' }, { op: 'file', path: 'C:\\proj\\hard.txt', links: 2 }]
+  return [
+    await sessionScenario('keyboard-and-refresh', async s => {
+      s.fs(...project)
+      await s.select('C:\\proj')
+      await s.key('ArrowDown', 'ArrowRight', 'ArrowRight', 'Enter', 'ArrowLeft', 'ArrowLeft', 'ArrowDown', ' ', 'ArrowRight', 'ArrowDown', 'Enter', 'End', 'ArrowUp', 'Home', 'ArrowUp', 'ArrowLeft', 'ArrowLeft', 'ArrowRight', 'ArrowRight', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowRight', 'ArrowRight', 'Enter', 'ArrowLeft', 'ArrowLeft', 'ArrowLeft')
+      await s.click('link'); await s.click('hard.txt'); await s.click('b.txt'); await s.key('Enter', ' ', 'ArrowRight', 'End', 'ArrowDown')
+      await s.refresh()
+      await s.click('src/lib'); await s.click('src/lib/x.ts')
+      s.fs({ op: 'file', path: 'C:\\proj\\src\\new.ts' }, { op: 'remove', path: 'C:\\proj\\b.txt' })
+      await s.refresh()
+      await s.open('src/lib/x.ts'); await s.key('ArrowUp')
+      s.fs({ op: 'replace', path: 'C:\\proj\\src' }, { op: 'file', path: 'C:\\proj\\src\\main.ts' })
+      await s.refresh()
+      await s.key('ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowRight', 'ArrowRight', 'End')
+      await s.release(); await s.release()
+    }),
+    await sessionScenario('refusals-and-recovery', async s => {
+      s.fs(...project, { op: 'dir', path: 'C:\\proj\\big' }, { op: 'many', dir: 'C:\\proj\\big', prefix: 'f', count: 513, kind: 'file' }, { op: 'dir', path: 'C:\\second' })
+      await s.select('C:\\missing'); await s.select('C:\\proj\\link'); await s.select(null); await s.select('C:\\proj'); await s.select(null)
+      s.fs({ op: 'unreadable', path: 'C:\\proj\\docs' })
+      await s.click('docs')
+      s.fs({ op: 'readable', path: 'C:\\proj\\docs' })
+      await s.toggle('docs'); await s.toggle('docs'); await s.click('big'); await s.key('ArrowRight', 'ArrowDown')
+      await s.click('src'); await s.click('src/lib')
+      s.fs({ op: 'unreadable', path: 'C:\\proj\\src\\lib' })
+      await s.refresh()
+      s.fs({ op: 'readable', path: 'C:\\proj\\src\\lib' })
+      await s.toggle('src'); await s.refresh(); await s.toggle('src'); await s.toggle('src/lib'); await s.toggle('src/lib')
+      s.fs({ op: 'unreadable', path: 'C:\\proj\\src' })
+      await s.refresh(); await s.toggle('src')
+      s.fs({ op: 'readable', path: 'C:\\proj\\src' }, { op: 'replace', path: 'C:\\proj\\src\\lib' })
+      await s.toggle('src'); await s.refresh()
+      await s.click('README.md')
+      s.fs({ op: 'remove', path: 'C:\\proj\\README.md' })
+      await s.click('README.md'); await s.open('src'); await s.open('link')
+      await s.select('C:\\second'); await s.select('C:\\proj\\README.md')
+      await s.release(); await s.select('C:\\proj')
+    })
+  ]
+}
+
+async function explorerFixtures() {
+  const paths: unknown[] = []
+  for (const { path, canonical } of explorerPaths()) {
+    const host = new OpenFs(canonical ?? null), result = await onFakeWindows(host, () => explorerAttempt(() => inspectExplorerPath(path, 'directory')))
+    paths.push({ path: spelled(path), canonical: canonical ?? null, calls: host.calls, expected: result.ok ? { ok: true, chain: result.value.chain } : { ok: false, code: result.code } })
+  }
+  const codes: ExplorerError[] = ['invalid', 'stale', 'busy', 'unsupported', 'limit', 'unavailable']
+  return document({
+    limits: { ...EXPLORER_LIMITS, path: 8192, idLength: explorerId(1).length,
+      messages: Object.fromEntries(codes.map(code => [code, (explorerFailure(new ExplorerFailure(code)) as { error: string }).error])) },
+    names: explorerNames().map(name => ({ name: spelled(name), safe: safeExplorerName(name), basename: validExplorerBasename(name) })),
+    paths,
+    sorts: explorerSorts(),
+    findChild: explorerChildren(),
+    listings: await explorerListings(),
+    stores: await explorerStores(),
+    sessions: await explorerSessions()
+  })
+}
+
+/** The Explorer reference is asynchronous; it runs once while this module loads. */
+const EXPLORER_FIXTURE = await explorerFixtures()
+
 export function buildFixtures(): Record<string, string> {
   return { 'layout.json': layoutFixtures(), 'projection.json': projectionFixtures(), 'registry.json': registryFixtures(), 'codec.json': codecFixtures(),
     'commands.json': commandFixtures(), 'history.json': historyFixtures(), 'session.json': sessionFixtures(), 'compositions.json': compositionFixtures(),
-    'presentations.json': presentationFixtures() }
+    'presentations.json': presentationFixtures(), 'explorer.json': EXPLORER_FIXTURE }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

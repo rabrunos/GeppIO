@@ -2625,3 +2625,795 @@ fn demo_flag_round_trip_never_loses_data() {
     // never holds live demos next to an archive.
     assert!(on.committed().retired_demos.is_none());
 }
+
+/// Explorer (native D1a-1): `fixtures/explorer.json` was produced by running the reference
+/// grant (`main/explorer.ts`), rules (`shared/explorer.ts`) and session
+/// (`explorer-session.ts`) against the in-memory Windows volume that [`FakeFs`] mirrors here,
+/// with ids issued in order (`NodeId(n)` is the n-th reference UUID).
+mod explorer {
+    use std::collections::{HashMap, HashSet};
+
+    use geppio_core::explorer::limits::{self, ExplorerError};
+    use geppio_core::explorer::listing::{self, Stat, StatKind};
+    use geppio_core::explorer::names::{self, RawName};
+    use geppio_core::explorer::session::{self, ExplorerBridge, ExplorerSession};
+    use geppio_core::explorer::store::{self, DirectoryStore, Expect, ExplorerFs};
+    use geppio_core::explorer::tree::{self, Key, KeyEffect};
+    use geppio_core::explorer::{ExplorerNode, NodeId, NodeKind, paths, sort};
+    use geppio_core::json::{self, Json};
+
+    use super::{array, fixture, get, num, text};
+
+    const SEPARATOR: u16 = b'\\' as u16;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+    /// A fixture spelling: a string, or the UTF-16 units of one with an unpaired surrogate.
+    fn spelled(v: &Json) -> Vec<u16> {
+        match v {
+            Json::String(text) => units(text),
+            Json::Array(items) => items
+                .iter()
+                .map(|unit| unit.as_f64().expect("code unit") as u16)
+                .collect(),
+            other => panic!("not a spelling: {}", other.stringify()),
+        }
+    }
+    fn id(v: &Json) -> NodeId {
+        NodeId(v.as_f64().expect("node id") as u64)
+    }
+    fn optional_id(v: &Json) -> Option<NodeId> {
+        (*v != Json::Null).then(|| id(v))
+    }
+    fn kind(v: &Json) -> NodeKind {
+        NodeKind::parse(v.as_str().expect("kind")).expect("known kind")
+    }
+    fn code(v: &Json) -> ExplorerError {
+        ExplorerError::parse(v.as_str().expect("code")).expect("known code")
+    }
+    fn flag(v: &Json, key: &str) -> bool {
+        get(v, key).as_bool().expect("boolean")
+    }
+    fn uuid(id: NodeId) -> String {
+        format!("00000000-0000-4000-8000-{:012}", id.0)
+    }
+    /// The generator's FNV-1a (32-bit) over UTF-16 code units.
+    fn fnv1a(text: &str) -> String {
+        let mut hash: u32 = 0x811c_9dc5;
+        for unit in text.encode_utf16() {
+            hash ^= u32::from(unit);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        format!("{hash:08x}")
+    }
+    fn same_node(context: &str, actual: &ExplorerNode, expected: &Json) {
+        let e = expected.as_array().expect("[id, name, kind]");
+        assert_eq!(
+            (actual.id, actual.name.as_str(), actual.kind),
+            (id(&e[0]), e[1].as_str().expect("name"), kind(&e[2])),
+            "{context}: node"
+        );
+    }
+    /// `JSON.stringify(children)` with the reference's UUID spelling of each id.
+    fn children_json(children: &[ExplorerNode]) -> String {
+        let items: Vec<String> = children
+            .iter()
+            .map(|child| {
+                format!(
+                    r#"{{"id":"{}","name":{},"kind":"{}"}}"#,
+                    uuid(child.id),
+                    json::quote(&child.name),
+                    child.kind.as_str()
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+    /// `listedOut`: the children spelled out, or their count, first three, last and digest;
+    /// the serialized byte count either way.
+    fn same_listing(context: &str, actual: &[ExplorerNode], expected: &Json) {
+        let serialized = children_json(actual);
+        assert_eq!(
+            serialized.len(),
+            num(expected, "bytes") as usize,
+            "{context}: bytes"
+        );
+        let accounted = limits::serialized_bytes(actual.iter().map(|c| (c.name.as_str(), c.kind)));
+        assert_eq!(accounted, serialized.len(), "{context}: byte accounting");
+        if let Some(children) = expected.get("children").and_then(Json::as_array) {
+            assert_eq!(actual.len(), children.len(), "{context}: count");
+            for (a, e) in actual.iter().zip(children) {
+                same_node(context, a, e);
+            }
+        } else {
+            assert_eq!(
+                actual.len(),
+                num(expected, "count") as usize,
+                "{context}: count"
+            );
+            for (a, e) in actual.iter().zip(array(expected, "head")) {
+                same_node(context, a, e);
+            }
+            same_node(
+                context,
+                actual.last().expect("children"),
+                get(expected, "last"),
+            );
+            assert_eq!(
+                fnv1a(&serialized),
+                text(expected, "digest"),
+                "{context}: digest"
+            );
+        }
+    }
+    /// The accepted value, or `None` after checking the expected refusal.
+    fn outcome<T>(context: &str, actual: Result<T, ExplorerError>, expected: &Json) -> Option<T> {
+        match (actual, flag(expected, "ok")) {
+            (Ok(value), true) => Some(value),
+            (Err(error), false) => {
+                assert_eq!(error, code(get(expected, "code")), "{context}: refusal");
+                None
+            }
+            (Ok(_), false) => panic!("{context}: accepted, expected {}", expected.stringify()),
+            (Err(error), true) => panic!("{context}: refused ({})", error.code()),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FakeKind {
+        Directory,
+        File,
+        Link,
+        Other,
+    }
+    struct FakeEntry {
+        kind: FakeKind,
+        links: u64,
+        ino: u64,
+        children: Vec<Vec<u16>>,
+    }
+    /// The generator's `FakeFs`: one volume `C:\` (ino 1); each created entry takes the next
+    /// ino; a folder enumerates in creation order; a link may hold children (a junction's
+    /// target) but is never enumerated. Identities are `7:{ino}:{ino * 1000}`.
+    struct FakeFs {
+        entries: HashMap<Vec<u16>, FakeEntry>,
+        canonical: HashMap<String, String>,
+        unreadable: HashSet<Vec<u16>>,
+        ino: u64,
+    }
+    fn split(path: &[u16]) -> (Vec<u16>, Vec<u16>) {
+        let at = path
+            .iter()
+            .rposition(|&u| u == SEPARATOR)
+            .expect("separator");
+        let parent = if at == 2 { &path[..3] } else { &path[..at] };
+        (parent.to_vec(), path[at + 1..].to_vec())
+    }
+    fn fake_kind(name: &str) -> FakeKind {
+        match name {
+            "dir" | "directory" => FakeKind::Directory,
+            "file" => FakeKind::File,
+            "symlink" => FakeKind::Link,
+            "other" => FakeKind::Other,
+            other => panic!("unknown fixture kind {other}"),
+        }
+    }
+    impl FakeFs {
+        fn new() -> Self {
+            let root = FakeEntry {
+                kind: FakeKind::Directory,
+                links: 1,
+                ino: 1,
+                children: Vec::new(),
+            };
+            Self {
+                entries: HashMap::from([(units("C:\\"), root)]),
+                canonical: HashMap::new(),
+                unreadable: HashSet::new(),
+                ino: 1,
+            }
+        }
+        fn create(&mut self, path: Vec<u16>, kind: FakeKind, links: u64) {
+            let (parent, name) = split(&path);
+            let holder = self.entries.get_mut(&parent).expect("fixture parent");
+            assert!(
+                matches!(holder.kind, FakeKind::Directory | FakeKind::Link),
+                "fixture parent kind"
+            );
+            assert!(!self.entries.contains_key(&path), "fixture duplicate");
+            self.entries.get_mut(&parent).unwrap().children.push(name);
+            self.ino += 1;
+            let entry = FakeEntry {
+                kind,
+                links,
+                ino: self.ino,
+                children: Vec::new(),
+            };
+            self.entries.insert(path, entry);
+        }
+        fn drop_tree(&mut self, path: &[u16], itself: bool) {
+            let mut prefix = path.to_vec();
+            prefix.push(SEPARATOR);
+            self.entries
+                .retain(|key, _| !(key.starts_with(&prefix) || itself && key == path));
+        }
+        fn apply(&mut self, op: &Json) {
+            let links = op
+                .get("links")
+                .and_then(Json::as_f64)
+                .map_or(1, |n| n as u64);
+            match text(op, "op") {
+                name @ ("dir" | "file" | "symlink" | "other") => {
+                    self.create(spelled(get(op, "path")), fake_kind(name), links);
+                }
+                "many" => {
+                    let (dir, prefix) = (text(op, "dir"), text(op, "prefix"));
+                    let suffix = op.get("suffix").and_then(Json::as_str).unwrap_or("");
+                    let kind = fake_kind(text(op, "kind"));
+                    for i in 0..num(op, "count") as usize {
+                        self.create(units(&format!("{dir}\\{prefix}{i}{suffix}")), kind, links);
+                    }
+                }
+                "remove" => {
+                    let path = units(text(op, "path"));
+                    let (parent, name) = split(&path);
+                    let holder = self.entries.get_mut(&parent).expect("fixture parent");
+                    holder.children.retain(|child| *child != name);
+                    self.drop_tree(&path, true);
+                }
+                "replace" => {
+                    let path = units(text(op, "path"));
+                    self.drop_tree(&path, false);
+                    self.ino += 1;
+                    let entry = self.entries.get_mut(&path).expect("fixture entry");
+                    entry.ino = self.ino;
+                    entry.children.clear();
+                }
+                "unreadable" => {
+                    self.unreadable.insert(units(text(op, "path")));
+                }
+                "readable" => {
+                    self.unreadable.remove(&units(text(op, "path")));
+                }
+                "canonical" => {
+                    let (path, value) = (text(op, "path"), text(op, "value"));
+                    self.canonical.insert(path.to_owned(), value.to_owned());
+                }
+                other => panic!("unknown fixture operation {other}"),
+            }
+        }
+    }
+    impl ExplorerFs for FakeFs {
+        type Dir = std::vec::IntoIter<Vec<u16>>;
+        fn lstat(&mut self, path: &str) -> Result<Stat, ExplorerError> {
+            let entry = self
+                .entries
+                .get(&units(path))
+                .ok_or(ExplorerError::Unavailable)?;
+            let kind = match entry.kind {
+                FakeKind::Directory => StatKind::Directory,
+                FakeKind::File => StatKind::File,
+                FakeKind::Link => StatKind::Link,
+                FakeKind::Other => StatKind::Other,
+            };
+            Ok(Stat {
+                kind,
+                links: entry.links,
+                identity: format!("7:{}:{}", entry.ino, entry.ino * 1000),
+            })
+        }
+        fn realpath(&mut self, path: &str) -> Result<String, ExplorerError> {
+            if !self.entries.contains_key(&units(path)) {
+                return Err(ExplorerError::Unavailable);
+            }
+            Ok(self
+                .canonical
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_owned()))
+        }
+        fn open_dir(&mut self, path: &str) -> Result<Self::Dir, ExplorerError> {
+            let key = units(path);
+            match self.entries.get(&key) {
+                Some(entry)
+                    if entry.kind == FakeKind::Directory && !self.unreadable.contains(&key) =>
+                {
+                    Ok(entry.children.clone().into_iter())
+                }
+                _ => Err(ExplorerError::Unavailable),
+            }
+        }
+        fn next_entry(&mut self, dir: &mut Self::Dir) -> Option<Result<RawName, ExplorerError>> {
+            dir.next().map(|name| Ok(RawName::from_utf16(&name)))
+        }
+    }
+
+    /// The generator's `OpenFs`: every path is a directory (ino 1); calls are recorded.
+    struct OpenFs {
+        calls: Vec<(&'static str, String)>,
+        canonical: Option<String>,
+    }
+    impl ExplorerFs for OpenFs {
+        type Dir = ();
+        fn lstat(&mut self, path: &str) -> Result<Stat, ExplorerError> {
+            self.calls.push(("lstat", path.to_owned()));
+            Ok(Stat {
+                kind: StatKind::Directory,
+                links: 1,
+                identity: "7:1:1000".to_owned(),
+            })
+        }
+        fn realpath(&mut self, path: &str) -> Result<String, ExplorerError> {
+            self.calls.push(("realpath", path.to_owned()));
+            Ok(self.canonical.clone().unwrap_or_else(|| path.to_owned()))
+        }
+        fn open_dir(&mut self, _: &str) -> Result<(), ExplorerError> {
+            Err(ExplorerError::Unavailable)
+        }
+        fn next_entry(&mut self, _: &mut ()) -> Option<Result<RawName, ExplorerError>> {
+            None
+        }
+    }
+
+    #[test]
+    fn explorer_limits_and_messages() {
+        let f = fixture("explorer.json");
+        let l = get(&f, "limits");
+        let expected = [
+            ("entries", limits::ENTRIES),
+            ("depth", limits::DEPTH),
+            ("nodes", limits::NODES),
+            ("name", limits::NAME),
+            ("bytes", limits::BYTES),
+            ("path", limits::PATH),
+            ("idLength", limits::ID_LENGTH),
+        ];
+        for (key, value) in expected {
+            assert_eq!(num(l, key) as usize, value, "{key}");
+        }
+        let messages = get(l, "messages");
+        assert_eq!(
+            messages.as_object().unwrap().len(),
+            ExplorerError::ALL.len()
+        );
+        for error in ExplorerError::ALL {
+            assert_eq!(
+                error.message(),
+                text(messages, error.code()),
+                "{}",
+                error.code()
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_names_match_the_reference() {
+        let f = fixture("explorer.json");
+        let cases = array(&f, "names");
+        for case in cases {
+            let spelling = spelled(get(case, "name"));
+            let (safe, basename) = (flag(case, "safe"), flag(case, "basename"));
+            assert_eq!(names::safe_name_utf16(&spelling), safe, "{spelling:?}");
+            match String::from_utf16(&spelling) {
+                Ok(name) => {
+                    assert_eq!(names::safe_name(&name), safe, "safe {name:?}");
+                    assert_eq!(names::valid_basename(&name), basename, "basename {name:?}");
+                }
+                Err(_) => assert!(!safe && !basename),
+            }
+        }
+        assert!(cases.len() >= 120);
+    }
+
+    #[test]
+    fn explorer_paths_match_the_reference() {
+        let f = fixture("explorer.json");
+        for case in array(&f, "paths") {
+            let expected = get(case, "expected");
+            let Ok(path) = String::from_utf16(&spelled(get(case, "path"))) else {
+                // Not representable as `str`: the host refuses such a path before any call
+                // (the reference may first `lstat` a valid descendant of the bad component).
+                assert_eq!(code(get(expected, "code")), ExplorerError::Unsupported);
+                continue;
+            };
+            let context: String = path.chars().take(40).collect();
+            let canonical = get(case, "canonical").as_str().map(str::to_owned);
+            let mut fs = OpenFs {
+                calls: Vec::new(),
+                canonical,
+            };
+            let inspected = store::inspect(&path, Expect::Directory, &mut fs);
+            if let Some(evidence) = outcome(&context, inspected, expected) {
+                assert_eq!(evidence.chain, text(expected, "chain"), "{context}: chain");
+                assert_eq!(evidence.path, path);
+            }
+            let calls = array(case, "calls");
+            assert_eq!(fs.calls.len(), calls.len(), "{context}: calls");
+            for ((op, called), e) in fs.calls.iter().zip(calls) {
+                let e = e.as_array().expect("[op, path]");
+                assert_eq!(*op, e[0].as_str().unwrap(), "{context}: call");
+                match &e[1] {
+                    Json::Number(length) => {
+                        assert_eq!(names::utf16_len(called), *length as usize, "{context}")
+                    }
+                    spelling => {
+                        assert_eq!(units(called), spelled(spelling), "{context}: call path")
+                    }
+                }
+            }
+            // Nothing is inspected for a non-lexical path or a refused last component.
+            let target = paths::lexical(&path).then(|| paths::basename(&path));
+            let refused_target =
+                target.is_some_and(|name| !name.is_empty() && !names::safe_name(name));
+            assert_eq!(
+                calls.is_empty(),
+                !paths::lexical(&path) || refused_target,
+                "{context}: lexical"
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_sort_matches_the_reference() {
+        let f = fixture("explorer.json");
+        for case in array(&f, "sorts") {
+            let nodes: Vec<(String, NodeKind, usize)> = array(case, "nodes")
+                .iter()
+                .enumerate()
+                .map(|(i, node)| {
+                    let node = node.as_array().unwrap();
+                    (node[0].as_str().unwrap().to_owned(), kind(&node[1]), i)
+                })
+                .collect();
+            let order: Vec<usize> = array(case, "order")
+                .iter()
+                .map(|i| i.as_f64().unwrap() as usize)
+                .collect();
+            let mut cached = nodes.clone();
+            sort::sort_by_name(&mut cached, |(name, kind, _)| (name.as_str(), *kind));
+            assert_eq!(
+                cached.iter().map(|n| n.2).collect::<Vec<_>>(),
+                order,
+                "{nodes:?}"
+            );
+            let mut compared = nodes.clone();
+            compared.sort_by(|a, b| sort::compare((&a.0, a.1), (&b.0, b.1)));
+            assert_eq!(
+                compared.iter().map(|n| n.2).collect::<Vec<_>>(),
+                order,
+                "{nodes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_find_child_matches_the_reference() {
+        let f = fixture("explorer.json");
+        for case in array(&f, "findChild") {
+            let nodes: Vec<ExplorerNode> = array(case, "nodes")
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ExplorerNode {
+                    id: NodeId(i as u64 + 1),
+                    name: name.as_str().unwrap().to_owned(),
+                    kind: NodeKind::File,
+                })
+                .collect();
+            let found =
+                session::find_child(&nodes, text(case, "name"), flag(case, "caseInsensitive"))
+                    .map(|node| node.id.0 as usize - 1);
+            let expected = get(case, "found").as_f64().map(|i| i as usize);
+            assert_eq!(found, expected, "{}", case.stringify());
+        }
+    }
+
+    #[test]
+    fn explorer_listings_match_the_reference() {
+        let f = fixture("explorer.json");
+        for case in array(&f, "listings") {
+            let name = text(case, "name");
+            let expected = get(case, "expected");
+            let mut fs = FakeFs::new();
+            fs.create(units("C:\\l"), FakeKind::Directory, 1);
+            for op in array(case, "ops") {
+                fs.apply(op);
+            }
+            // The listing rules alone, over the enumerated and classified folder.
+            let enumerated = fs.entries[&units("C:\\l")].children.clone();
+            let raw: Vec<(RawName, NodeKind)> = enumerated
+                .iter()
+                .map(|spelling| {
+                    let raw = RawName::from_utf16(spelling);
+                    let kind = raw.as_str().map_or(NodeKind::Blocked, |text| {
+                        let stat = fs.lstat(&paths::join("C:\\l", text)).unwrap();
+                        listing::classify(stat.kind, stat.links)
+                    });
+                    (raw, kind)
+                })
+                .collect();
+            if let Some(entries) = outcome(name, listing::accept(raw), expected) {
+                let named: Vec<(&str, NodeKind)> =
+                    entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
+                assert_eq!(
+                    limits::serialized_bytes(named.iter().copied()),
+                    num(expected, "bytes") as usize,
+                    "{name}: bytes"
+                );
+                let spelled_out = expected.get("children").and_then(Json::as_array);
+                let shown = spelled_out.map_or_else(|| array(expected, "head"), Vec::as_slice);
+                for (&(entry, kind), e) in named.iter().zip(shown) {
+                    let e = e.as_array().unwrap();
+                    assert_eq!(
+                        (entry, kind),
+                        (e[1].as_str().unwrap(), self::kind(&e[2])),
+                        "{name}"
+                    );
+                }
+            }
+            // Through the grant, with its ids.
+            let mut store = DirectoryStore::new();
+            let root = store.select("C:\\l", &mut fs).expect("listing root");
+            if let Some(children) = outcome(name, store.list(root.id, root.id, &mut fs), expected) {
+                same_listing(name, &children, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn explorer_store_scenarios_match_the_reference() {
+        let f = fixture("explorer.json");
+        for scenario in array(&f, "stores") {
+            let name = text(scenario, "name");
+            let (mut fs, mut store) = (FakeFs::new(), DirectoryStore::new());
+            for (index, step) in array(scenario, "steps").iter().enumerate() {
+                let op = text(step, "op");
+                let context = format!("{name}#{index} {op}");
+                if op == "fs" {
+                    fs.apply(get(step, "change"));
+                    continue;
+                }
+                let expected = get(step, "expected");
+                match op {
+                    "select" => {
+                        let path = String::from_utf16(&spelled(get(step, "path"))).unwrap();
+                        if let Some(root) =
+                            outcome(&context, store.select(&path, &mut fs), expected)
+                        {
+                            same_node(&context, &root, get(expected, "root"));
+                        }
+                    }
+                    "list" => {
+                        let listed =
+                            store.list(id(get(step, "root")), id(get(step, "node")), &mut fs);
+                        if let Some(children) = outcome(&context, listed, expected) {
+                            same_listing(&context, &children, expected);
+                        }
+                    }
+                    "file" => {
+                        let path =
+                            store.file(id(get(step, "root")), id(get(step, "node")), &mut fs);
+                        if let Some(path) = outcome(&context, path, expected) {
+                            assert_eq!(path, text(expected, "path"), "{context}");
+                        }
+                    }
+                    "release" => {
+                        outcome(&context, store.release(id(get(step, "root"))), expected);
+                    }
+                    other => panic!("unknown store step {other}"),
+                }
+                assert_eq!(
+                    store.retained(),
+                    num(step, "nodes") as usize,
+                    "{context}: retained"
+                );
+            }
+        }
+    }
+
+    /// The fixture bridge: the grant over the fixture volume, the picker answering `pick`.
+    struct Bridge {
+        store: DirectoryStore,
+        fs: FakeFs,
+        pick: Option<String>,
+    }
+    impl ExplorerBridge for Bridge {
+        fn select(&mut self) -> Result<Option<ExplorerNode>, ExplorerError> {
+            match &self.pick {
+                None => Ok(None),
+                Some(path) => self.store.select(path, &mut self.fs).map(Some),
+            }
+        }
+        fn list(&mut self, root: NodeId, id: NodeId) -> Result<Vec<ExplorerNode>, ExplorerError> {
+            self.store.list(root, id, &mut self.fs)
+        }
+        fn release(&mut self, root: NodeId) -> Result<(), ExplorerError> {
+            self.store.release(root)
+        }
+    }
+    /// The document owner's open: the grant's revalidated file, or its message.
+    fn open_file(
+        bridge: &mut Bridge,
+    ) -> impl FnOnce(NodeId, NodeId) -> Result<(), Option<String>> + '_ {
+        move |root, id| {
+            bridge
+                .store
+                .file(root, id, &mut bridge.fs)
+                .map(drop)
+                .map_err(|error| Some(error.message().to_owned()))
+        }
+    }
+    fn apply(session: &mut ExplorerSession, bridge: &mut Bridge, effect: KeyEffect) {
+        match effect {
+            KeyEffect::None => {}
+            KeyEffect::Focus(id) => session.set_focus(Some(id)),
+            KeyEffect::Toggle(id) => session.toggle(id, NodeKind::Directory, bridge),
+            KeyEffect::Open(id) => session.open(id, NodeKind::File, open_file(bridge)),
+        }
+    }
+    fn same_effect(context: &str, actual: KeyEffect, expected: &Json) {
+        let wanted = match text(expected, "kind") {
+            "none" => KeyEffect::None,
+            "focus" => KeyEffect::Focus(id(get(expected, "id"))),
+            "toggle" => KeyEffect::Toggle(id(get(expected, "id"))),
+            "open" => KeyEffect::Open(id(get(expected, "id"))),
+            other => panic!("unknown effect {other}"),
+        };
+        assert_eq!(actual, wanted, "{context}: effect");
+    }
+    fn same_session(context: &str, session: &ExplorerSession, bridge: &Bridge, expected: &Json) {
+        match (session.root(), get(expected, "root")) {
+            (None, Json::Null) => {}
+            (Some(root), e) if *e != Json::Null => same_node(context, root, e),
+            (root, e) => panic!("{context}: root {root:?}, expected {}", e.stringify()),
+        }
+        let listings: Vec<_> = session.listings().collect();
+        let children = array(expected, "children");
+        assert_eq!(listings.len(), children.len(), "{context}: listings");
+        for ((parent, nodes), e) in listings.iter().zip(children) {
+            let e = e.as_array().unwrap();
+            assert_eq!(*parent, id(&e[0]), "{context}: listed folder");
+            let listed = e[1].as_array().unwrap();
+            assert_eq!(nodes.len(), listed.len(), "{context}: listing size");
+            for (a, b) in nodes.iter().zip(listed) {
+                same_node(context, a, b);
+            }
+        }
+        let expanded: Vec<NodeId> = array(expected, "expanded").iter().map(id).collect();
+        assert_eq!(
+            session.expanded().collect::<Vec<_>>(),
+            expanded,
+            "{context}: expanded"
+        );
+        let errors: Vec<(NodeId, &str)> = array(expected, "errors")
+            .iter()
+            .map(|e| {
+                let e = e.as_array().unwrap();
+                (id(&e[0]), e[1].as_str().unwrap())
+            })
+            .collect();
+        let actual: Vec<_> = session
+            .errors()
+            .map(|(id, error)| (id, error.message()))
+            .collect();
+        assert_eq!(actual, errors, "{context}: folder errors");
+        assert_eq!(
+            session.error(),
+            get(expected, "error").as_str(),
+            "{context}: error"
+        );
+        assert_eq!(
+            session.active(),
+            optional_id(get(expected, "active")),
+            "{context}: active"
+        );
+        assert_eq!(
+            session.disk_version() as f64,
+            num(expected, "diskVersion"),
+            "{context}: disk version"
+        );
+        assert_eq!(
+            session.focus(),
+            optional_id(get(expected, "focus")),
+            "{context}: focus"
+        );
+        assert_eq!(
+            bridge.store.retained(),
+            num(expected, "nodes") as usize,
+            "{context}: retained"
+        );
+        let rows = tree::rows(session);
+        let wanted = array(expected, "rows");
+        assert_eq!(rows.len(), wanted.len(), "{context}: rows");
+        for (row, e) in rows.iter().zip(wanted) {
+            let e = e.as_array().unwrap();
+            let actual = (
+                row.node.id,
+                row.path.as_str(),
+                row.level,
+                row.parent,
+                row.position,
+                row.count,
+            );
+            let reference = (
+                id(&e[0]),
+                e[1].as_str().unwrap(),
+                e[2].as_f64().unwrap() as usize,
+                optional_id(&e[3]),
+                e[4].as_f64().unwrap() as usize,
+                e[5].as_f64().unwrap() as usize,
+            );
+            assert_eq!(actual, reference, "{context}: row");
+        }
+        assert_eq!(
+            tree::focused(&rows, session.focus()),
+            optional_id(get(expected, "focused")),
+            "{context}: focused"
+        );
+    }
+
+    #[test]
+    fn explorer_sessions_match_the_reference() {
+        let f = fixture("explorer.json");
+        for scenario in array(&f, "sessions") {
+            let name = text(scenario, "name");
+            let mut session = ExplorerSession::new();
+            let mut bridge = Bridge {
+                store: DirectoryStore::new(),
+                fs: FakeFs::new(),
+                pick: None,
+            };
+            for (index, step) in array(scenario, "steps").iter().enumerate() {
+                let op = text(step, "op");
+                let context = format!("{name}#{index} {op}");
+                match op {
+                    "fs" => {
+                        bridge.fs.apply(get(step, "change"));
+                        continue;
+                    }
+                    "select" => {
+                        bridge.pick = get(step, "path").as_str().map(str::to_owned);
+                        session.select(&mut bridge);
+                    }
+                    "key" => {
+                        let key = Key::parse(text(step, "key")).expect("tree key");
+                        let effect = {
+                            let rows = tree::rows(&session);
+                            let index =
+                                tree::focused_index(&rows, session.focus()).expect("a focused row");
+                            tree::key(&session, &rows, index, key)
+                        };
+                        same_effect(&context, effect, get(step, "effect"));
+                        apply(&mut session, &mut bridge, effect);
+                    }
+                    "click" => {
+                        let target = id(get(step, "id"));
+                        let effect = {
+                            let rows = tree::rows(&session);
+                            let row = rows
+                                .iter()
+                                .find(|row| row.node.id == target)
+                                .expect("clicked row");
+                            tree::activate(row.node)
+                        };
+                        same_effect(&context, effect, get(step, "effect"));
+                        session.set_focus(Some(target));
+                        apply(&mut session, &mut bridge, effect);
+                    }
+                    "toggle" => {
+                        session.toggle(id(get(step, "id")), kind(get(step, "kind")), &mut bridge)
+                    }
+                    "open" => session.open(
+                        id(get(step, "id")),
+                        kind(get(step, "kind")),
+                        open_file(&mut bridge),
+                    ),
+                    "refresh" => session.refresh(&mut bridge),
+                    "release" => session.release(&mut bridge),
+                    other => panic!("unknown session step {other}"),
+                }
+                same_session(&context, &session, &bridge, get(step, "state"));
+            }
+        }
+    }
+}

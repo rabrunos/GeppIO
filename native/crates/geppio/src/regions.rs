@@ -671,6 +671,18 @@ impl Regions {
         self.backdrop.request(1.0, back, motion::EASE);
     }
 
+    /// `resetPeek` (an experience change): the floating panel goes at once and the Sidebar is
+    /// no longer presented as floating; the next hover may peek again.
+    pub fn reset_peek(&mut self) {
+        self.block_peek = false;
+        self.peek = false;
+        self.floating = false;
+        self.peek_x.jump(-4.0);
+        self.peek_opacity.jump(0.0);
+        let d = self.d(duration::BACKDROP);
+        self.backdrop.request(0.0, d, motion::EASE);
+    }
+
     pub fn close_peek(&mut self) {
         if !self.peek {
             return;
@@ -726,6 +738,20 @@ mod tests {
         assert!(r.floating);
         r.close_peek();
         assert!(r.floating, "floating stays after the peek closes");
+    }
+
+    #[test]
+    fn reset_peek_drops_the_floating_panel_at_once() {
+        let mut r = Regions::new(283.0, 167.0, true, false);
+        r.sample(0.0);
+        r.open_peek();
+        r.sample(400.0);
+        r.block_peek = true;
+        r.reset_peek();
+        assert_eq!(r.mode(), SidebarMode::Hidden);
+        assert!(!r.floating && !r.peek && r.can_peek());
+        let frame = r.sample(400.0);
+        assert_eq!((frame.peek_x, frame.peek_opacity), (-4.0, 0.0));
     }
 
     #[test]

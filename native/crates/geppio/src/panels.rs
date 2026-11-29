@@ -36,6 +36,8 @@ pub enum Menu {
     Rename,
     Info,
     Plugins,
+    /// "Projeto local e recuperação" (the project and loose-file popover).
+    Workspace,
 }
 
 /// Header panel state that is not the open panel itself.
@@ -357,6 +359,7 @@ impl Workbench {
             Menu::Rename => self.rename_dialog(m, t, tr, window, cx),
             Menu::Info => self.info_dialog(m, t, tr, cx),
             Menu::Plugins => self.plugins_popover(m, t, tr, window, cx),
+            Menu::Workspace => self.workspace_popover(m, window, cx),
         }]
     }
 
@@ -1142,6 +1145,7 @@ impl Workbench {
         tr: Tr,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let layout_only = self.explorer.root_name().is_some();
         let demo = |this: &mut Self, text: &str, cx: &mut Context<Self>| {
             this.menu = None;
             this.panels.return_focus = true;
@@ -1187,16 +1191,28 @@ impl Workbench {
                         div()
                             .text_size(m.px(11.0))
                             .text_color(t.text_muted)
-                            .child(tr.t("Projeto atual")),
+                            // `layoutOnly` while a folder is open: the name is the layout's.
+                            .child(if layout_only {
+                                SharedString::from("Layout de widgets")
+                            } else {
+                                tr.t("Projeto atual")
+                            }),
                     ),
             )
             .child(
-                menu_item("project-rename", tr.t("Renomear projeto…"))
-                    .icon("pencil-square")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let trigger = this.panels.trigger.clone();
-                        this.set_menu(Some(Menu::Rename), trigger, None, cx)
-                    })),
+                menu_item(
+                    "project-rename",
+                    if layout_only {
+                        SharedString::from("Renomear layout…")
+                    } else {
+                        tr.t("Renomear projeto…")
+                    },
+                )
+                .icon("pencil-square")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let trigger = this.panels.trigger.clone();
+                    this.set_menu(Some(Menu::Rename), trigger, None, cx)
+                })),
             )
             .child(
                 menu_item("project-copy-path", tr.t("Copiar caminho"))
@@ -1208,12 +1224,19 @@ impl Workbench {
                     })),
             )
             .child(
-                menu_item("project-info", tr.t("Informações do projeto"))
-                    .icon("information-circle")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let trigger = this.panels.trigger.clone();
-                        this.set_menu(Some(Menu::Info), trigger, None, cx)
-                    })),
+                menu_item(
+                    "project-info",
+                    if layout_only {
+                        SharedString::from("Informações do layout")
+                    } else {
+                        tr.t("Informações do projeto")
+                    },
+                )
+                .icon("information-circle")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let trigger = this.panels.trigger.clone();
+                    this.set_menu(Some(Menu::Info), trigger, None, cx)
+                })),
             )
             .child(
                 menu_item("project-export", tr.t("Exportar configuração…"))
@@ -1236,7 +1259,12 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focused = self.panels.rename_field.read(cx).is_focused(window);
-        dialog("rename", tr.t("Renomear projeto"))
+        let title = if self.explorer.root_name().is_some() {
+            SharedString::from("Renomear layout")
+        } else {
+            tr.t("Renomear projeto")
+        };
+        dialog("rename", title)
             .close_label(tr.t("Fechar"))
             .on_dismiss(self.close_handler(cx))
             .child(
@@ -1339,7 +1367,12 @@ impl Workbench {
                 tr.f("{0} widgets", &[&widgets.to_string()]),
             ),
         ];
-        dialog("info", tr.t("Informações do projeto"))
+        let title = if self.explorer.root_name().is_some() {
+            SharedString::from("Informações do layout")
+        } else {
+            tr.t("Informações do projeto")
+        };
+        dialog("info", title)
             .close_label(tr.t("Fechar"))
             .on_dismiss(self.close_handler(cx))
             .child(

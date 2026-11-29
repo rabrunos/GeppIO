@@ -150,7 +150,12 @@ impl CompositionsUi {
     pub fn new(cx: &mut Context<Workbench>) -> Self {
         let search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0).max_length(1024));
         let name_field = cx.new(|cx| TextField::new(cx).max_length(40).font(13.0, 18.0));
-        let import_name = cx.new(|cx| TextField::new(cx).max_length(100).font(13.0, 18.0));
+        let import_name = cx.new(|cx| {
+            TextField::new(cx)
+                .max_length(100)
+                .font(13.0, 18.0)
+                .label("Nome da composição")
+        });
         cx.subscribe(&search, |_, _, _, cx| cx.notify()).detach();
         cx.subscribe(&name_field, |this, _, event, cx| match event {
             geppui::TextFieldEvent::Submitted => this.submit_save(cx),
@@ -343,33 +348,11 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}{}", crate::bars::uuid())
 }
 
-/// The reference's `safeExplorerName` for one path component.
+/// The reference's `safeExplorerName` for one path component: the Explorer's own rule,
+/// whose ASCII-only device-stem comparison accepts and refuses the same names as the
+/// lowercase stem this file used before.
 pub fn safe_file_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    let stem = lower.split('.').next().unwrap_or("");
-    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
-        || ((stem.starts_with("com") || stem.starts_with("lpt"))
-            && stem.chars().count() == 4
-            && stem
-                .chars()
-                .last()
-                .is_some_and(|c| matches!(c, '1'..='9' | '¹' | '²' | '³')));
-    !name.is_empty()
-        && name.encode_utf16().count() <= 255
-        && !name.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
-        && !name
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-        && !name.ends_with('.')
-        && !name.ends_with(' ')
-        // `^(\.|\.\.)(?:\.|$)`: ".", ".." and anything starting with "..".
-        && name != "."
-        && !name.starts_with("..")
-        && !reserved
-        && !name
-            .as_bytes()
-            .windows(2)
-            .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+    geppio_core::explorer::names::safe_name(name)
 }
 
 /// A picked `.geppio-layout.json` path the reference accepts (`selectedPath`): valid UTF-16
@@ -830,6 +813,8 @@ impl Workbench {
         let stamp = self.portable_stamp(&item);
         let deps = portable_dependencies(self.session.draft(), self.session.registry(), &item, &[]);
         if deps.iter().any(|d| d.candidates.len() > 1) {
+            // `tx.setMessage('')` before the mapping opens.
+            self.edit.clear_toast(geppui::now(cx));
             self.compositions.mapping = Some(Mapping {
                 item,
                 stamp,
@@ -957,12 +942,15 @@ impl Workbench {
             Ok(record) => {
                 let stamp = self.portable_stamp(&record);
                 let name = record.name.clone();
+                let now = geppui::now(cx);
                 self.compositions.import = Some(ImportPreview {
                     recipe,
                     record,
                     stamp,
-                    opened_at: geppui::now(cx),
+                    opened_at: now,
                 });
+                // `tx.setMessage('')` as the preview opens.
+                self.edit.clear_toast(now);
                 self.compositions
                     .import_name
                     .update(cx, |f, cx| f.set_text(&name, cx));
@@ -2796,20 +2784,21 @@ impl Workbench {
                             .flex()
                             .flex_col()
                             .gap(m.px(9.0))
-                            .child(div().font_weight(css_weight(600.0)).child("Nome da composição"))
+                            // `label.custom-bar-field`: weight 500.
+                            .child(div().font_weight(css_weight(500.0)).child("Nome da composição"))
                             .child(text_input(&self.compositions.import_name, focused, m, t)),
                     )
+                    // A bare `<ul>` under the base reset: no markers, indent or gap.
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(m.px(4.0))
                             .children(record.scopes.iter().map(|r| {
                                 let size = record.reference.get(*r);
-                                div().child(format!("• {} · {} × {} px", region_name(*r), js(size.width), js(size.height)))
+                                div().child(format!("{} · {} × {} px", region_name(*r), js(size.width), js(size.height)))
                             }))
                             .when_some(record.chrome.and_then(|c| c.sidebar).and_then(|e| e.size), |el, size| {
-                                el.child(div().child(format!("• Largura da barra lateral · {} px", js(size))))
+                                el.child(div().child(format!("Largura da barra lateral · {} px", js(size))))
                             }),
                     )
                     .child(div().child(format!("Espaços: {}. Grupos: {}.", record.format.len(), preview.recipe.groups.len())))
@@ -2818,15 +2807,14 @@ impl Workbench {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(m.px(4.0))
                                 .child(div().font_weight(css_weight(700.0)).child("Widgets necessários"))
                                 .children(deps.iter().map(|d| {
                                     let reason = d.reason.map_or_else(|| format!("{} apresentação(ões) local(is)", d.candidates.len()), str::to_owned);
-                                    div().child(format!("• {} — {}", d.label, reason))
+                                    div().child(format!("{} — {}", d.label, reason))
                                 })),
                         )
                     })
-                    .child(div().text_size(m.px(12.0)).text_color(t.text_muted).child("A importação adiciona uma cópia à biblioteca. Use Formato ou Widgets para aplicá-la depois."))
+                    .child(div().text_size(m.px(12.0)).line_height(m.px(18.0)).text_color(t.text_muted).child("A importação adiciona uma cópia à biblioteca. Use Formato ou Widgets para aplicá-la depois."))
                     .when(stale, |el| {
                         el.child(geppui::button("composition-import-refresh").label("Atualizar prévia").on_click(cx.listener(|this, _, _, cx| {
                             let stamp = this.compositions.import.as_ref().map(|p| this.portable_stamp(&p.record));
@@ -2836,7 +2824,10 @@ impl Workbench {
                             cx.notify();
                         })))
                     })
-                    .child(div().child(status))
+                    // `<p role="status">`: an empty one has no height but keeps its flex gap.
+                    .child(div().when(!status.is_empty(), |el| el.child(status)))
+                    // `.custom-bar-actions`: Cancelar is a 36px `.tool-button`, the submit a
+                    // `.plugins-button` (min-height 32, 13px/650, its own 11px margin-left).
                     .child(
                         div()
                             .flex()
@@ -2846,16 +2837,20 @@ impl Workbench {
                             .pt(m.px(9.0))
                             .border_t(m.border(1.0))
                             .border_color(t.border)
-                            .child(geppui::button("composition-import-cancel").label(tr.t("Cancelar")).disabled(working).on_click(cx.listener(|this, _, _, cx| {
+                            .child(geppui::button("composition-import-cancel").label(tr.t("Cancelar")).height(36.0, 7.0).disabled(working).on_click(cx.listener(|this, _, _, cx| {
                                 this.compositions.import = None;
                                 cx.notify();
                             })))
                             .child(
-                                geppui::button("composition-import-submit")
-                                    .label("Importar como nova composição")
-                                    .accent()
-                                    .disabled(working || stale || full || name_empty)
-                                    .on_click(cx.listener(|this, _, _, cx| this.import_preview_submit(false, cx))),
+                                div().flex().flex_none().ml(m.px(11.0)).child(
+                                    geppui::button("composition-import-submit")
+                                        .label("Importar como nova composição")
+                                        .accent()
+                                        .height(32.0, 7.0)
+                                        .text(13.0, 650.0)
+                                        .disabled(working || stale || full || name_empty)
+                                        .on_click(cx.listener(|this, _, _, cx| this.import_preview_submit(false, cx))),
+                                ),
                             ),
                     ),
             )
@@ -2887,6 +2882,11 @@ impl Workbench {
                 .iter()
                 .any(|(k, v)| *k == d.key && !v.is_empty())
         });
+        let status = if stale {
+            SharedString::from("As apresentações mudaram. Cancele e confira os widgets novamente.")
+        } else {
+            tr.t(&self.latest_message())
+        };
         dialog("composition-mapping", "Escolher apresentações")
             .close_label(tr.t("Fechar"))
             .on_dismiss({
@@ -2898,7 +2898,9 @@ impl Workbench {
                     });
                 }
             })
-            .child(div().mt(m.px(9.0)).child(format!(
+            // The reference's children sit directly in the dialog: a margin-less `<p>`, one
+            // `label.custom-bar-field` per widget, the status and the actions.
+            .child(div().child(format!(
                 "Escolha a apresentação local de cada widget em “{}”.",
                 mapping.item.name
             )))
@@ -2919,17 +2921,20 @@ impl Workbench {
                     .find(|(k, _)| *k == key)
                     .map_or(SharedString::from(""), |(_, v)| v.clone().into());
                 div()
-                    .mt(m.px(11.0))
                     .flex()
                     .flex_col()
-                    .gap(m.px(6.0))
-                    .child(div().font_weight(css_weight(600.0)).child(d.label.clone()))
+                    .gap(m.px(9.0))
+                    .font_weight(css_weight(500.0))
+                    .child(d.label.clone())
                     .child(
                         geppui::select(
                             SharedString::from(format!("composition-map-{key}")),
                             options,
                             value,
                         )
+                        // `.custom-bar-field .ui-input`: 36px, 13px text.
+                        .metrics(36.0, 13.0, 17.0)
+                        .label(d.label.clone())
                         .on_change(cx.listener(
                             move |this, value: &SharedString, _, cx| {
                                 if let Some(mapping) = this.compositions.mapping.as_mut() {
@@ -2941,13 +2946,9 @@ impl Workbench {
                         )),
                     )
             }))
-            .child(div().mt(m.px(11.0)).child(if stale {
-                SharedString::from(
-                    "As apresentações mudaram. Cancele e confira os widgets novamente.",
-                )
-            } else {
-                tr.t(&self.latest_message())
-            }))
+            // `<p role="status">`: empty (the message is cleared as the dialog opens) it has no
+            // height.
+            .child(div().when(!status.is_empty(), |el| el.child(status)))
             .child(
                 div()
                     .mt(m.px(22.0))
