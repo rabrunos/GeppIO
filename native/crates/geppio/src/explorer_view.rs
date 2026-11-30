@@ -406,6 +406,7 @@ impl Workbench {
             self.git_sync(None, cx);
             self.search_sync(false, cx);
             self.quick_open_sync(false, cx);
+            self.tools_sync(cx);
             cx.notify();
             return;
         }
@@ -473,6 +474,8 @@ impl Workbench {
         // A new root or a write revokes the search results and closes Quick Open.
         self.search_sync(mutated, cx);
         self.quick_open_sync(mutated, cx);
+        // A new or restored root reads its reports once; a read that waited goes ahead.
+        self.tools_sync(cx);
         cx.notify();
     }
 

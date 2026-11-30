@@ -41,6 +41,7 @@ use geppio_core::document::{
     InvalidChange, SESSION_COUNT, TextChange, codec, dialogs, registry,
 };
 use geppio_core::explorer::NodeId;
+use geppio_core::search::replace;
 use geppui::editor::{
     ChangeKind, CodeEditor, CodeEditorEvent, Editing, EditorChange, EditorColors, EditorStyle,
 };
@@ -171,6 +172,11 @@ impl DocumentUi {
             .collect()
     }
 
+    /// The folders a document may not be written in (the app profiles).
+    pub fn protected_folders(&self) -> Vec<PathBuf> {
+        self.protected.clone()
+    }
+
     /// The view the status bar and the trace read: the session's document in the focused
     /// group.
     pub fn active_editor(&self) -> Option<&Entity<CodeEditor>> {
@@ -198,6 +204,8 @@ enum SaveEnd {
 /// What a save needs from the UI thread.
 struct SaveJob {
     untitled: bool,
+    /// The document's last outcome could not be confirmed: saving is refused.
+    uncertain: bool,
     text: String,
     bytes: Result<Vec<u8>, DocumentError>,
     evidence: Option<Evidence>,
@@ -260,6 +268,15 @@ async fn save_document(
     let Ok(Some(job)) = this.update(cx, |this, _| this.document_save_job(id)) else {
         return SaveEnd::Failed;
     };
+    // An uncertain outcome (an unconfirmed save, rename or replacement) is resolved by a
+    // confirmed reload or by closing the tab; until then nothing is saved (`save` throws
+    // `unconfirmed` in the reference).
+    if job.uncertain {
+        let _ = this.update(cx, |this, cx| {
+            this.document_failed(id, DocumentError::Unconfirmed, cx)
+        });
+        return SaveEnd::Failed;
+    }
     let bytes = match job.bytes {
         Ok(bytes) => bytes,
         Err(code) => {
@@ -1566,6 +1583,7 @@ impl Workbench {
             .unwrap_or_default();
         Some(SaveJob {
             untitled: document.untitled,
+            uncertain: self.documents.registry.may_save(id).is_err(),
             text: document.draft.clone(),
             bytes: codec::encode(&document.draft, document.bom),
             evidence: self.documents.evidence.get(&id).cloned(),
@@ -1783,6 +1801,23 @@ impl Workbench {
         decoded: codec::Decoded,
         cx: &mut Context<Self>,
     ) {
+        self.document_take_disk(id, evidence, decoded.text, decoded.bom, cx);
+        self.documents.notice = Some(registry::RELOADED.to_owned());
+    }
+
+    /// A new confirmed disk state replaces document `id`'s draft (a reload, or a replacement
+    /// written over its clean file): a new revision, the evidence, and, when the displayed
+    /// text changes, the model's text with its undo history reset (each view keeps its
+    /// selection and scroll where they still fit).
+    fn document_take_disk(
+        &mut self,
+        id: DocumentId,
+        evidence: Evidence,
+        text: String,
+        bom: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let decoded = codec::Decoded { text, bom };
         let changed = self
             .documents
             .registry
@@ -1825,7 +1860,102 @@ impl Workbench {
             }
             ledger.record(version, &decoded.text);
         }
-        self.documents.notice = Some(registry::RELOADED.to_owned());
+    }
+
+    // ---- the filtered replacement's tabs ---------------------------------------------------
+
+    /// `searchBinding(path, witness)`: while any document has an uncertain outcome (an
+    /// unconfirmed save, rename or replacement, whose file may now lie at another path) every
+    /// file is left out; an open tab on the file must be clean (no pending draft) and its saved
+    /// evidence must be the scanned file, and binds the preview to its id and revision. The
+    /// app profile's exclusion is checked off the UI thread ([`crate::replace_fs`]). `Err`
+    /// leaves the file out.
+    #[allow(clippy::result_unit_err)]
+    pub(crate) fn document_replace_binding(
+        &self,
+        path: &str,
+        witness: &crate::search_fs::Witness,
+    ) -> Result<Option<replace::Binding>, ()> {
+        if self.documents.registry.any_uncertain() {
+            return Err(());
+        }
+        let lower = path.to_lowercase();
+        let Some((id, evidence)) = self
+            .documents
+            .evidence
+            .iter()
+            .find(|(_, e)| e.path.to_lowercase() == lower)
+        else {
+            return Ok(None);
+        };
+        let document = self.documents.registry.get(*id).ok_or(())?;
+        replace_binding(document, evidence, witness).map(Some)
+    }
+
+    /// The bound tab is still open, at its revision, clean and without an uncertain outcome
+    /// (`replacementMarks().clean`).
+    pub(crate) fn document_replace_clean(&self, binding: replace::Binding) -> bool {
+        self.documents
+            .registry
+            .get(DocumentId(binding.document))
+            .is_some_and(|d| replace_clean(d, binding))
+    }
+
+    /// An open document holds the file at `path` (`hasFileAt`).
+    pub(crate) fn document_holds(&self, path: &str) -> bool {
+        let lower = path.to_lowercase();
+        self.documents
+            .evidence
+            .values()
+            .any(|e| e.path.to_lowercase() == lower)
+    }
+
+    /// The bound clean tab adopts a confirmed replacement (`applyReplacement`): the new
+    /// evidence and revision, and its text with the undo history reset when it changed.
+    /// `false` when the tab moved meanwhile (the outcome is then uncertain).
+    pub(crate) fn document_replace_adopt(
+        &mut self,
+        binding: replace::Binding,
+        path: &str,
+        applied: crate::replace_fs::Applied,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = DocumentId(binding.document);
+        let held = self
+            .documents
+            .evidence
+            .get(&id)
+            .is_some_and(|e| e.path.to_lowercase() == path.to_lowercase());
+        if !held || !self.document_replace_clean(binding) {
+            return false;
+        }
+        if applied.wrote {
+            self.document_take_disk(id, applied.evidence, applied.text, applied.bom, cx);
+            self.document_sync_editing(cx);
+            self.documents_changed(cx);
+        }
+        true
+    }
+
+    /// An uncertain replacement of a bound tab's file (`lost()`): the tab keeps its text and
+    /// shows the error; a later preview leaves it out until it is reloaded.
+    pub(crate) fn document_replace_lost(
+        &mut self,
+        binding: Option<replace::Binding>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(binding) = binding {
+            let id = DocumentId(binding.document);
+            if self.documents.registry.get(id).is_some() {
+                self.documents.registry.set_error(
+                    id,
+                    DocumentError::Unconfirmed,
+                    replace::texts::LOST,
+                );
+            }
+        }
+        self.documents.disk_version += 1;
+        cx.notify();
     }
 
     /// Removes a document without asking (it is clean or its draft was resolved). Returns
@@ -2943,6 +3073,12 @@ impl Workbench {
                 "ratio": g.ratio,
             },
             "find": editor.as_ref().map(|e| if e.is_find_open() { "open" } else { "closed" }),
+            // Whether the active view can undo (a replacement or reload resets the history).
+            "undo": editor.as_ref().map(|e| e.can_undo()),
+            "redo": editor.as_ref().map(|e| e.can_redo()),
+            // The active draft's length in UTF-16 units (never its text).
+            "textLength": active.map(|d| d.draft.encode_utf16().count()),
+            "errors": registry.documents().iter().filter_map(|d| d.error.as_ref().map(|e| format!("{} — {e}", d.name))).collect::<Vec<_>>(),
             // The primary selection as UTF-16 offsets in the model (anchor, head).
             "selection": editor.as_ref().map(|e| {
                 let (anchor, head) = e.selection_utf16();
@@ -2957,6 +3093,33 @@ impl Workbench {
             },
         })
     }
+}
+
+/// `searchBinding`'s decision for the open tab `document` whose saved evidence is `held`:
+/// it binds by id and revision only while clean (no pending draft, no uncertain outcome) and
+/// while its saved evidence is the scanned file (`witness`).
+#[allow(clippy::result_unit_err)]
+pub(crate) fn replace_binding(
+    document: &registry::Document,
+    held: &Evidence,
+    witness: &crate::search_fs::Witness,
+) -> Result<replace::Binding, ()> {
+    let binding = replace::Binding {
+        document: document.id.0,
+        revision: document.revision,
+    };
+    if !replace_clean(document, binding) || !crate::replace_fs::matches_witness(held, witness) {
+        return Err(());
+    }
+    Ok(binding)
+}
+
+/// A bound tab is still at its revision, clean and without an uncertain outcome.
+fn replace_clean(document: &registry::Document, binding: replace::Binding) -> bool {
+    document.id.0 == binding.document
+        && document.revision == binding.revision
+        && !document.dirty()
+        && !document.uncertain
 }
 
 /// Whether an open tab at an opened file's path may take that file (`select`'s reuse): never
@@ -3092,6 +3255,67 @@ mod tests {
             reuse_tab(&held, &other, None),
             Err(DocumentError::Stale.message().to_owned())
         );
+    }
+
+    /// The filtered replacement's tab rules: a clean tab whose saved file is the scanned one
+    /// binds by id and revision; a pending draft, an uncertain outcome or another saved file
+    /// leaves the file out; once the tab adopted a write (a new revision), the old binding is
+    /// stale; and replacing the model's text resets its undo history.
+    #[test]
+    fn replacement_binds_clean_tabs_excludes_drafts_and_resets_undo() {
+        use crate::search_fs::Witness;
+        let held = evidence(7, 1, b"import { valor }\n");
+        let witness = Witness {
+            stamp: held.stamp,
+            size: held.size,
+            digest: geppio_core::digest::sha256(&held.bytes),
+        };
+        let mut registry = Registry::new();
+        let id = registry.open(
+            "main.ts".into(),
+            "src/main.ts".into(),
+            None,
+            "import { valor }\n".into(),
+            false,
+        );
+        let binding = replace_binding(registry.get(id).unwrap(), &held, &witness).unwrap();
+        assert_eq!(binding.document, id.0);
+        assert!(replace_clean(registry.get(id).unwrap(), binding));
+        // A pending draft is excluded ("Excluído. …"), and so is a tab whose saved file is
+        // not the scanned one.
+        assert!(registry.propose(id, "import { valor }x\n"));
+        assert!(replace_binding(registry.get(id).unwrap(), &held, &witness).is_err());
+        assert!(!replace_clean(registry.get(id).unwrap(), binding));
+        assert!(registry.propose(id, "import { valor }\n"));
+        assert!(replace_binding(registry.get(id).unwrap(), &held, &witness).is_ok());
+        let other = evidence(7, 2, b"import { valor }\n");
+        assert!(replace_binding(registry.get(id).unwrap(), &other, &witness).is_err());
+        // An uncertain outcome keeps the tab out until a confirmed reload resolves it: a later
+        // error (a conflict, a failed reload) or a cleared error does not.
+        registry.set_error(id, DocumentError::Unconfirmed, replace::texts::LOST);
+        assert!(replace_binding(registry.get(id).unwrap(), &held, &witness).is_err());
+        registry.set_error(id, DocumentError::Conflict, "conflito");
+        registry.set_error(id, DocumentError::Unavailable, "indisponível");
+        registry.clear_error(id);
+        assert!(replace_binding(registry.get(id).unwrap(), &held, &witness).is_err());
+        assert!(registry.any_uncertain());
+        registry.reloaded(id, "import { valor }\n".into(), false);
+        assert!(!registry.any_uncertain());
+        let binding = replace_binding(registry.get(id).unwrap(), &held, &witness).unwrap();
+        // The adopted write: a new revision, the new text as draft and disk. The preview's
+        // binding is now stale.
+        registry.reloaded(id, "import { quantia }\n".into(), false);
+        let document = registry.get(id).unwrap();
+        assert!(!document.dirty());
+        assert_eq!(document.draft, "import { quantia }\n");
+        assert!(!replace_clean(document, binding));
+        // The host replaces the model's text (`set_text`): the undo history resets.
+        let mut model = geppui::editor::EditorState::new("import { valor }\n");
+        model.set_selection(9, 14);
+        model.type_text("x");
+        assert!(model.can_undo());
+        model.set_text("import { quantia }\n");
+        assert!(!model.can_undo() && !model.can_redo());
     }
 
     #[test]

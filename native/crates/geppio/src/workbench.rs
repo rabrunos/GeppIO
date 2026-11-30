@@ -87,7 +87,9 @@ pub struct Workbench {
     pub(crate) search: crate::search_view::SearchUi,
     /// Quick Open ("Abrir arquivo do projeto").
     pub(crate) quick_open: crate::quick_open_view::QuickOpenUi,
-    /// The shared floating windows (Git, Search).
+    /// "Relatórios do projeto": the reports session of the open root.
+    pub(crate) tools: crate::tools_view::ToolsUi,
+    /// The shared floating windows (Git, Search, Tools).
     pub(crate) floating: crate::floating::Floating,
     /// The maximized Main surface (presentation only).
     pub(crate) maximize: crate::maximize_view::MaximizeUi,
@@ -346,6 +348,7 @@ impl Workbench {
             git: crate::git_view::GitUi::new(),
             search: crate::search_view::SearchUi::new(cx),
             quick_open: crate::quick_open_view::QuickOpenUi::new(cx),
+            tools: crate::tools_view::ToolsUi::new(),
             floating: Default::default(),
             maximize: Default::default(),
             triggers: Triggers {

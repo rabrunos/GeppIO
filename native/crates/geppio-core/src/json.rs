@@ -321,10 +321,25 @@ impl std::error::Error for JsonSyntaxError {}
 /// `JSON.parse(text)`. Strings containing escaped unpaired surrogates are rejected because
 /// Rust strings cannot represent them (the only accepted-input difference from ECMAScript).
 pub fn parse(text: &str) -> Result<Json, JsonSyntaxError> {
+    read(text, false)
+}
+
+/// [`parse`] that also refuses a key repeated within one object, like the reference's
+/// `JSON.parse` followed by `assertUniqueJsonKeys` (`shared/json-keys.ts`): the decoded keys
+/// are compared, so `"a"` and `"\u0061"` are the same key and `"1"` and `"01"` are not.
+/// An escaped unpaired surrogate, which `JSON.parse` keeps, becomes U+FFFD (one UTF-16 unit,
+/// so length limits count it the same); two keys differing only in such surrogates then
+/// compare equal.
+pub fn parse_unique(text: &str) -> Result<Json, JsonSyntaxError> {
+    read(text, true)
+}
+
+fn read(text: &str, unique: bool) -> Result<Json, JsonSyntaxError> {
     let mut reader = Reader {
         bytes: text.as_bytes(),
         at: 0,
         text,
+        unique,
     };
     reader.space();
     let value = reader.value(0)?;
@@ -339,6 +354,8 @@ struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     text: &'a str,
+    /// A repeated key in one object is an error ([`parse_unique`]).
+    unique: bool,
 }
 
 /// Nesting bound: far above any valid GeppIO document (about ten levels) and, with parse,
@@ -381,7 +398,11 @@ impl Reader<'_> {
                     if self.bytes.get(self.at) != Some(&b'"') {
                         return Err(self.error());
                     }
+                    let start = self.at;
                     let key = self.string()?;
+                    if self.unique && object.has(&key) {
+                        return Err(JsonSyntaxError { offset: start });
+                    }
                     self.space();
                     if self.bytes.get(self.at) != Some(&b':') {
                         return Err(self.error());
@@ -513,15 +534,27 @@ impl Reader<'_> {
                         b'u' => {
                             let unit = self.hex4()?;
                             let code = if (0xD800..0xDC00).contains(&unit) {
-                                if self.bytes.get(self.at..self.at + 2) != Some(b"\\u") {
-                                    return Err(self.error());
+                                let next = self.at;
+                                let low = if self.bytes.get(self.at..self.at + 2) == Some(b"\\u") {
+                                    self.at += 2;
+                                    Some(self.hex4()?)
+                                } else {
+                                    None
+                                };
+                                match low {
+                                    Some(low) if (0xDC00..0xE000).contains(&low) => {
+                                        0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                                    }
+                                    // An unpaired high surrogate ([`parse_unique`]); a
+                                    // following escape is read again on its own.
+                                    _ if self.unique => {
+                                        self.at = next;
+                                        0xFFFD
+                                    }
+                                    _ => return Err(self.error()),
                                 }
-                                self.at += 2;
-                                let low = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&low) {
-                                    return Err(self.error());
-                                }
-                                0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                            } else if (0xDC00..0xE000).contains(&unit) && self.unique {
+                                0xFFFD
                             } else {
                                 unit
                             };
@@ -672,6 +705,35 @@ mod tests {
         let keys: Vec<&str> = object.keys().take(2).collect();
         assert_eq!(keys, ["0", "1"]);
         assert_eq!(object.keys().nth(n), Some(format!("k{}", n - 1).as_str()));
+    }
+
+    #[test]
+    fn unique_keys_refuse_a_repeated_key_in_any_object() {
+        assert!(parse(r#"{"a":1,"a":2}"#).is_ok());
+        assert!(parse_unique(r#"{"a":1,"a":2}"#).is_err());
+        // Decoded keys are compared; distinct spellings of an index are distinct keys.
+        assert!(parse_unique(r#"{"a":1,"\u0061":2}"#).is_err());
+        assert!(parse_unique(r#"{"1":1,"01":2}"#).is_ok());
+        assert!(parse_unique(r#"{"1":1,"1":2}"#).is_err());
+        // Nested objects each have their own keys.
+        assert!(parse_unique(r#"{"a":{"a":1},"b":[{"a":1},{"a":2}]}"#).is_ok());
+        assert!(parse_unique(r#"{"b":[{"a":1,"a":2}]}"#).is_err());
+        assert_eq!(
+            parse_unique(r#"{"b":1,"a":2}"#).unwrap(),
+            parse(r#"{"b":1,"a":2}"#).unwrap()
+        );
+        // Unpaired surrogates, kept by `JSON.parse`, become U+FFFD; pairs still decode.
+        let lone = |text: &str| parse_unique(text).unwrap().as_str().unwrap().to_owned();
+        assert_eq!(lone(r#""\ud800""#), "\u{FFFD}");
+        assert_eq!(lone(r#""a\udc00b""#), "a\u{FFFD}b");
+        assert_eq!(lone(r#""\ud800\u0041""#), "\u{FFFD}A");
+        assert_eq!(lone(r#""\ud800\ud83d\ude00""#), "\u{FFFD}😀");
+        assert_eq!(lone(r#""\ud83d\ude00""#), "😀");
+        assert!(parse_unique(r#""\ud800\u12""#).is_err());
+        assert!(
+            parse(r#""\udc00""#).is_err(),
+            "the other formats keep refusing them"
+        );
     }
 
     #[test]

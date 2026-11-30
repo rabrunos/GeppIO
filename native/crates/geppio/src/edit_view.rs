@@ -2935,6 +2935,14 @@ impl Workbench {
                 "field:window-search-extensions",
                 &self.search.fields(Surface::Window).extensions,
             ),
+            (
+                "field:code-search-replacement",
+                &self.search.fields(Surface::Panel).replacement,
+            ),
+            (
+                "field:window-search-replacement",
+                &self.search.fields(Surface::Window).replacement,
+            ),
             ("field:quick-open", &self.quick_open.field),
         ];
         if let Some(name) = fields
@@ -3127,6 +3135,8 @@ impl Workbench {
         state["projectSearch"] = self.trace_search();
         state["quickOpen"] = self.trace_quick_open(window, cx);
         state["windows"] = self.trace_windows();
+        // The project reports (titles and status; never a path).
+        state["tools"] = self.trace_tools();
         state["maximizePhase"] = serde_json::json!(
             self.maximized_surface()
                 .and(self.maximize.state.state())

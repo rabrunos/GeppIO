@@ -43,6 +43,9 @@ pub mod shell;
 pub mod terminal;
 pub mod workbench;
 pub mod workspace;
+/// The project reports (`.geppio/tools.json`): the strict parser, its limits, the session
+/// and the window's texts.
+pub mod workspace_tools;
 
 pub use geometry::Rect;
 /// ECMAScript numeric and string semantics of the ported algorithms (from the GeppUI Board).

@@ -149,10 +149,10 @@ reference's labels, reasons and notices.
 - **Quick Open.** The rail's **Abrir arquivo do projeto...** and Ctrl+P in the Code shell open it,
   with the reference's blockers: a repeated key, Shift, Alt or Meta, an open menu, popover or
   dialog, and focus in the terminal, the editor, a text field, a checkbox or a floating window.
-- **Floating windows.** `floating.rs` is one manager for the shared views: one window per kind (Git
-  and Search; the reports window is defined for the next batch), a raise-on-focus stack, start
-  offsets −70·k, +54·k from the first placement, the title drag, **Mover janela**, Escape and the
-  focus return to the opener. The Workbench project menu opens the search window.
+- **Floating windows.** `floating.rs` is one manager for the shared views: one window per kind (Git,
+  Search and, since alpha.118, the [project reports](workspace-tools.md)), a raise-on-focus stack,
+  start offsets −70·k, +54·k from the first placement, the title drag, **Mover janela**, Escape and
+  the focus return to the opener. The Workbench project menu opens all three.
 - **Trace.** The test trace carries (as `projectSearch`, beside the catalog's `search` filter) the search status, counts, result count, feedback and whether
   the window is open; Quick Open's visibility, status line, names and focus; and the window stack.
   Names only, never paths.
@@ -161,6 +161,73 @@ Known differences: page reads do not revalidate the root on disk (scans and open
 reference, a folder is listed by path between two chain checks (a link swapped in and out between
 them can only change the counts, never the names or content read) and the canonical-spelling check
 reads the path, not the handle; the scan skips (and counts) cloud placeholders and offline files
-instead of recalling them, where the reference reads them; a few wrap positions differ
-where GPUI and Chromium break lines differently; and **Substituir ocorrências** and **Abrir
-relatórios do projeto** stay unavailable until the next batch.
+instead of recalling them, where the reference reads them; and a few wrap positions differ
+where GPUI and Chromium break lines differently.
+
+## Native host — alpha.118
+
+The filtered replacement (#75, D2c-2) keeps the reference's review and write model.
+`geppio-core::search::replace` holds the pure parts: the limits (100 files, 1,000 matches, 1,024
+replacement UTF-16 units, 1 MiB per output including its BOM, 128 KiB of preview metadata), the
+replacement rule, `replacePositions` (UTF-16 columns, CR, LF and CRLF as line ends, linear in the
+text, a span that splits a character, crosses its line's end or comes before or overlaps the
+previous one refused), the grouping of the selected matches by
+the file object each was scanned in (sorted in UTF-16 order), the preview and its serialized
+budget, the receipts, `previewUnavailable` and the review state (a review edit drops the preview
+and its plan; nothing changes while a batch writes), with the reference's texts.
+
+- **Preview.** "Gerar prévia" groups the selection on the UI thread and binds each file's open
+  tab there: a tab on the file must be clean (no pending draft) and its saved evidence must be the
+  scanned witness, and the preview binds its id and revision. While any document is uncertain (an
+  unconfirmed save, rename or replacement, whose file may now hold other bytes or lie at another
+  path; the mark is sticky until a confirmed reload or the tab's close, see
+  [Documents](documents.md)) every file is excluded, as the reference refuses unresolved
+  bindings. Off the UI thread, `replace_fs::review` leaves out a file in the app profile, a file
+  outside the root and an EFS-encrypted file (the new file would not be encrypted), revalidates
+  the root through the grant, compares the file's
+  chain with the scanned one, reads it through `document_fs::read_frozen` (local only, opened as
+  itself, the handle the chain's leaf before a byte is read), compares stamp, size and SHA-256
+  with the witness and checks the new content against 1 MiB. Nothing is written on scan, filter
+  changes or preview.
+- **Apply.** One file at a time in preview order, until the first refusal; "Interromper após este
+  arquivo" stops after the current file and earlier confirmations survive. Each file first passes
+  the editor's checks (no document operation, the bound tab still clean at its revision) and the
+  bridge's (no Explorer or index write), then holds the document transaction (`documents.busy`:
+  every editor read-only, the Explorer disabled) until its tab adopted the result. While an
+  Explorer operation holds the grant (the remembered project's write travels with it) the file
+  waits, up to 10 seconds; Edit or the window close during the test hold or a wait stops the
+  file before its write ("Interromper após este arquivo" lets a file in flight finish, as in the
+  reference), and otherwise the preview, the search job,
+  the root and the tab binding are checked again. Off the UI thread, `replace_fs::apply` repeats the root, chain, bound read and
+  witness checks, computes the new text from the saved text (line ends outside the spans keep their
+  bytes) and encodes it with the file's mark, then writes through `document_fs::save_frozen`: the
+  document writer's pinned folder, exclusive sibling temporary, flush and read-back, with every
+  comparison of the target bound to the frozen chain and the batch's authority (cleared when the
+  search, the root or the window goes) checked with each comparison and after the rename. A
+  refusal before the rename deletes the temporary through its handle and leaves the file as it
+  was (a temporary that cannot be deleted makes the outcome uncertain); any doubt after it is
+  uncertain. A bound clean tab adopts the new text, a new revision and
+  evidence; when its text changed its model is replaced and its undo history resets.
+- **Receipts.** "Não executado", "Confirmado", "Recusado. …" and "Incerto. …". An uncertain file
+  marks its bound tab uncertain with the reference's error, which keeps every file out of later
+  previews and refuses saving that tab until it is reloaded or closed; after a
+  batch the plan is released, the receipts stay, "Confirmar substituição" stays hidden and another
+  batch needs a fresh preview, which reads the disk again. A write revokes Quick Open, refreshes
+  the Git status and, after the batch, the Explorer tree.
+- **Trace.** `projectSearch.replace` carries the disclosure state per presentation, the selection
+  count, the replacement, the unavailable reason, `previewFiles`, `openTabs`, `excluded`,
+  `outcomes` and the row texts (relative names only). Test profiles may set
+  `GEPPIO_NATIVE_TEST_REPLACE_HOLD` (milliseconds, at most 5,000) so each file holds its
+  transaction before its checks; normal use reads no such hook.
+
+The Windows tests rewrite CRLF, BOM and mixed-break files, refuse a file swapped for a junction,
+given a second hard link or changed (also by an identical copy) between preview and apply, a
+read-only file (no temporary is created), an oversized output, a lost root and a caller that went
+during the write, and report an injected failure after the rename as uncertain; a core test runs
+1,000 spans on one 1 MiB line. Like the document save, a replaced file is a new object: its custom ACL, alternate
+streams (including a Mark-of-the-Web) and special attributes are not preserved, and the rename's
+destination is the pinned folder's path, which Windows keeps from being renamed while it is held
+(a test asserts this). Known differences: the field and the checkboxes look disabled while a batch
+writes (GPUI text fields have no disabled state, so a cover takes their input); encrypted files and,
+during an uncertain outcome, every file are excluded where the reference would review them; and
+the status line still wraps where GPUI breaks lines differently.

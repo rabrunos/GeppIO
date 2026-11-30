@@ -84,6 +84,12 @@ pub struct Document {
     /// The document's last error and its code.
     pub error: Option<String>,
     pub code: Option<DocumentError>,
+    /// An outcome could not be confirmed (an unconfirmed save, rename or replacement): the
+    /// file may now hold other bytes or lie at another path. Sticky: set by every
+    /// `Unconfirmed` error, kept by later errors and confirmed saves or renames, cleared only
+    /// by a confirmed reload or by closing the tab. While it is set the document's file may
+    /// not be saved over and no project replacement binds any file.
+    pub uncertain: bool,
 }
 
 impl Document {
@@ -238,6 +244,7 @@ impl Registry {
             language: None,
             error: None,
             code: None,
+            uncertain: false,
         });
         self.active = Some(id);
         id
@@ -294,6 +301,7 @@ impl Registry {
             language: None,
             error: None,
             code: None,
+            uncertain: false,
         });
         self.active = Some(id);
         id
@@ -351,8 +359,11 @@ impl Registry {
         };
         let text = super::session::restore_disk_text(value, &document.disk).to_owned();
         if !accepts_draft(&text, document.bom, others) {
-            document.error = Some(DRAFT_REFUSED.to_owned());
-            document.code = Some(DocumentError::Oversized);
+            // An uncertain outcome keeps its own error.
+            if !document.uncertain {
+                document.error = Some(DRAFT_REFUSED.to_owned());
+                document.code = Some(DocumentError::Oversized);
+            }
             return false;
         }
         document.draft = text;
@@ -371,8 +382,10 @@ impl Registry {
             document.disk = text;
             document.revision = revision;
             document.untitled = false;
-            document.error = None;
-            document.code = None;
+            if !document.uncertain {
+                document.error = None;
+                document.code = None;
+            }
             if let Some((name, label, location)) = destination {
                 document.name = name;
                 document.label = label;
@@ -396,8 +409,10 @@ impl Registry {
             document.label = label;
             document.location = location;
             document.revision = revision;
-            document.error = None;
-            document.code = None;
+            if !document.uncertain {
+                document.error = None;
+                document.code = None;
+            }
         }
     }
 
@@ -411,18 +426,46 @@ impl Registry {
             document.bom = bom;
             document.error = None;
             document.code = None;
+            // A confirmed reload resolves an uncertain outcome.
+            document.uncertain = false;
         }
     }
 
+    /// Records an error. An `Unconfirmed` one makes the document uncertain; while it is
+    /// uncertain, later errors keep the uncertain error and code.
     pub fn set_error(&mut self, id: DocumentId, code: DocumentError, message: impl Into<String>) {
         if let Some(document) = self.get_mut(id) {
+            if document.uncertain && code != DocumentError::Unconfirmed {
+                return;
+            }
             document.error = Some(message.into());
             document.code = Some(code);
+            if code == DocumentError::Unconfirmed {
+                document.uncertain = true;
+            }
         }
     }
 
+    /// Whether `id` may be saved: an uncertain document refuses with `unconfirmed` (the
+    /// reference's `save` and `saveAs` throw it while an outcome is unresolved).
+    pub fn may_save(&self, id: DocumentId) -> Result<(), DocumentError> {
+        match self.get(id) {
+            Some(document) if document.uncertain => Err(DocumentError::Unconfirmed),
+            Some(_) => Ok(()),
+            None => Err(DocumentError::Stale),
+        }
+    }
+
+    /// Whether any open document is uncertain.
+    pub fn any_uncertain(&self) -> bool {
+        self.documents.iter().any(|d| d.uncertain)
+    }
+
+    /// Clears the error, unless the document is uncertain.
     pub fn clear_error(&mut self, id: DocumentId) {
-        if let Some(document) = self.get_mut(id) {
+        if let Some(document) = self.get_mut(id)
+            && !document.uncertain
+        {
             document.error = None;
             document.code = None;
         }
@@ -550,5 +593,47 @@ mod tests {
             ]),
             "a — salvo · b — sem alterações"
         );
+    }
+
+    #[test]
+    fn an_uncertain_outcome_is_sticky_until_a_confirmed_reload() {
+        let mut r = Registry::new();
+        let a = opened(&mut r, "a.md", "x");
+        let b = opened(&mut r, "b.md", "y");
+        assert!(!r.any_uncertain());
+        assert_eq!(r.may_save(a), Ok(()));
+        r.set_error(a, DocumentError::Unconfirmed, "incerto");
+        assert!(r.get(a).unwrap().uncertain && r.any_uncertain());
+        assert_eq!(
+            r.may_save(a),
+            Err(DocumentError::Unconfirmed),
+            "save refused"
+        );
+        // A later error, a refused draft, a confirmed save or rename and a cleared error keep
+        // the uncertain error and code.
+        r.set_error(a, DocumentError::Conflict, "conflito");
+        r.set_error(a, DocumentError::Unavailable, "indisponível");
+        assert_eq!(r.get(a).unwrap().code, Some(DocumentError::Unconfirmed));
+        assert_eq!(r.get(a).unwrap().error.as_deref(), Some("incerto"));
+        assert!(!r.propose(a, &"z".repeat(super::super::DOCUMENT_LIMIT + 1)));
+        assert_eq!(r.get(a).unwrap().code, Some(DocumentError::Unconfirmed));
+        r.saved(a, "x".into(), None);
+        r.relocate(a, "c.md".into(), "c.md".into(), None);
+        r.clear_error(a);
+        let doc = r.get(a).unwrap();
+        assert!(doc.uncertain && doc.code == Some(DocumentError::Unconfirmed));
+        assert_eq!(r.may_save(a), Err(DocumentError::Unconfirmed));
+        // Another document is unaffected.
+        r.set_error(b, DocumentError::Conflict, "conflito");
+        r.clear_error(b);
+        assert!(!r.get(b).unwrap().uncertain && r.get(b).unwrap().code.is_none());
+        // A confirmed reload resolves it; closing the tab does too.
+        r.reloaded(a, "novo".into(), false);
+        assert!(!r.get(a).unwrap().uncertain && r.get(a).unwrap().code.is_none());
+        assert_eq!(r.may_save(a), Ok(()));
+        r.set_error(b, DocumentError::Unconfirmed, "incerto");
+        assert!(r.any_uncertain());
+        r.close(b);
+        assert!(!r.any_uncertain());
     }
 }

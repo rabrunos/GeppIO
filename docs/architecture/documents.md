@@ -280,7 +280,12 @@ chain check. A read bound to a grant's frozen chain (the Explorer's open, projec
 Open) requires that chain, and another leaf object makes it stale. A search result's read also
 opens the object at the path as itself and refuses a file that is not local (a reparse point,
 offline or recall-on-access content), as the scan that matched it did; an explicit open of a
-listed file (the Explorer, Quick Open) opens such a file, as the reference does. Refusal texts are
+listed file (the Explorer, Quick Open) opens such a file, as the reference does. Since alpha.118
+every other read first opens the object at the path as itself (`platform::open_read_granted`): a
+name surrogate swapped in at the leaf (a symbolic link or a junction, which could lead to a network
+share or outside the grant) is refused (stale, or a conflict for a read that inspected its own
+chain) before anything behind it is opened; any other reparse point (cloud files) is opened again
+through its filter; then the handle's identity is checked as before. Refusal texts are
 unchanged.
 
 A model change may carry several edits (multiple cursors, Replace All, their undo and redo). They
@@ -340,6 +345,12 @@ Disk work runs off the UI thread, one operation at a time, in `document_fs.rs`:
   is replaced like a save after the native confirmation; the document's own file must still match
   its evidence (a deleted or changed file is a conflict).
 - **Reload.** Two complete reads must agree, in the folder the document was opened from.
+- **Replacement write** (alpha.118, [filtered replacement](search.md)). `save_frozen` is the same
+  save with every comparison of the target bound to the scan's frozen chain (local only, opened as
+  itself, the handle the chain's leaf before a byte is read), the temporary's and the result's
+  read-backs bound to the temporary's own identity, and the caller's authority checked with each
+  comparison (stale before the rename) and after it (unconfirmed). Both saves report a temporary
+  that could not be deleted through its handle as `unconfirmed`.
 
 Dialogs are task dialogs (`platform::choose`) on a thread of their own, with the reference's texts,
 buttons and default button. While an operation, a dialog or the window close runs, every control
@@ -351,8 +362,16 @@ confirmed rename the file is read again at the new name and, when it is the same
 same bytes, the document takes the new name, label, location and evidence and keeps its draft;
 otherwise it stays on the old evidence with "Renomeação não confirmada…" and saving refuses.
 
-Not ported yet: the unconfirmed-save and uncertain-destination states and their reconcile dialog,
-per-pane read-only views, and remembering the documents and their arrangement across launches.
+**Uncertain outcomes** (alpha.118). Every `unconfirmed` outcome (a save, a rename binding or a
+project replacement that could not be confirmed) marks the document uncertain in the registry.
+The mark is sticky: later errors keep its error and code, and confirmed saves or renames do not
+clear it; only a confirmed **Recarregar do disco** or closing the tab does. While it is set, Save,
+Save As and the close's Save refuse with the reference's `unconfirmed` text (its `save` throws it),
+and no project replacement binds any file. A temporary the writer created but could not delete
+again is reported as `unconfirmed` too.
+
+Not ported yet: the uncertain-destination state and the reconcile dialog, per-pane read-only
+views, and remembering the documents and their arrangement across launches.
 
 ## Deferred
 

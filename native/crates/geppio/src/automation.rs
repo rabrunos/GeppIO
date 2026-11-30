@@ -63,6 +63,9 @@ impl Trace {
 
 pub struct Automation {
     pub reduced_override: Option<bool>,
+    /// How long each replaced file holds its transaction before its checks (test profiles
+    /// only).
+    pub replace_hold: Option<std::time::Duration>,
     pub trace: Option<Trace>,
     freeze: Option<(Freeze, f64)>,
     script: Option<Script>,
@@ -72,6 +75,7 @@ impl Automation {
     pub fn new(options: &Options) -> Self {
         Self {
             reduced_override: options.reduced_motion,
+            replace_hold: options.replace_hold.map(std::time::Duration::from_millis),
             trace: options
                 .trace
                 .as_ref()

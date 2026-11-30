@@ -16,14 +16,29 @@
 //!   selected only while the tab's saved snapshot and displayed text both equal the scanned
 //!   file, otherwise the reference's notice says the tab was kept. The editor takes the
 //!   focus.
-//! - "Substituir ocorrências" (filtered replacement) is drawn and unavailable until the next
-//!   batch.
+//! - **Filtered replacement** ("Substituir ocorrências", [`geppio_core::search::replace`]):
+//!   the selected matches, grouped per scanned file, are reviewed by "Gerar prévia": each
+//!   file's open tab must be clean (its id and revision are bound), the app profile is
+//!   ineligible, and the disk must still be the scanned file ([`replace_fs::review`]). Nothing
+//!   is written on scan, filter changes or preview. "Confirmar substituição" writes one file
+//!   at a time through the document writer ([`replace_fs::apply`]), each inside the document
+//!   transaction until its tab adopted the new text (a changed clean tab resets its undo
+//!   history); the first refusal stops the batch, "Interromper após este arquivo" stops after
+//!   the current one, and confirmed files survive. A file whose grant is held by an Explorer
+//!   operation in flight waits, then the preview, the root and the disk evidence are checked
+//!   again before it is written.
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use geppio_core::document::DocumentError;
 use geppio_core::document::registry::Location;
+use geppio_core::explorer::DirectoryStore;
 use geppio_core::explorer::NodeId;
+use geppio_core::search::replace::{
+    self, Binding, Exclusion, Outcome, Preview, PreviewFile, Review, SearchState, Span,
+};
 use geppio_core::search::scan::{Job, Page, SearchData, SearchMatch, Slot, SystemClock};
 use geppio_core::search::text::utf16_to_byte;
 use geppio_core::search::{
@@ -37,6 +52,7 @@ use gpui::{
 };
 
 use crate::floating::Kind;
+use crate::replace_fs::{self, Applied, ApplyFailure, ReviewFailure};
 use crate::search_fs::{self, OpenFailure, Target, Witness};
 use crate::workbench::Workbench;
 
@@ -63,12 +79,13 @@ impl Surface {
     const ALL: [Surface; 2] = [Surface::Panel, Surface::Window];
 }
 
-/// One of the three text fields.
+/// One of the four text fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Query,
     Path,
     Extensions,
+    Replacement,
 }
 
 /// One presentation's own state.
@@ -76,8 +93,12 @@ pub struct SurfaceUi {
     pub query: Entity<TextField>,
     pub path: Entity<TextField>,
     pub extensions: Entity<TextField>,
+    /// "Substituir por".
+    pub replacement: Entity<TextField>,
     filters_open: bool,
     excluded_open: bool,
+    /// "Substituir ocorrências" is open (the results then show their checkboxes).
+    pub replace_open: bool,
     scroll: ScrollHandle,
 }
 
@@ -87,9 +108,51 @@ impl SurfaceUi {
             Field::Query => &self.query,
             Field::Path => &self.path,
             Field::Extensions => &self.extensions,
+            Field::Replacement => &self.replacement,
         }
     }
 }
+
+/// One reviewed file of the current preview: the file the scan froze, the selected spans and
+/// the open tab it is bound to. Never shown.
+#[derive(Clone)]
+struct PlanFile {
+    id: u64,
+    target: Target,
+    spans: Vec<Span>,
+    open: Option<Binding>,
+}
+
+/// The reviewed plan of the current preview (`job.plan`): the job and root it belongs to,
+/// the replacement and the files still to write, in preview order.
+struct Plan {
+    id: u64,
+    job: u64,
+    root: NodeId,
+    replacement: String,
+    pending: VecDeque<PlanFile>,
+}
+
+/// How a batch's file step goes on.
+enum Step {
+    /// Interrupted, superseded or locked: the batch ends without a receipt for this file.
+    Stop,
+    /// Refused before any write: the receipt, and the batch ends.
+    Refuse(&'static str),
+}
+
+/// A file's write once its grant is at hand: the grant's copy, the root, the reviewed file
+/// and the replacement.
+struct Write {
+    store: DirectoryStore,
+    root: NodeId,
+    file: PlanFile,
+    replacement: String,
+}
+
+/// How long a file in flight waits for the Explorer's grant (an operation, such as the
+/// remembered project's write, holds it) before it is refused.
+const GRANT_WAIT: Duration = Duration::from_secs(10);
 
 /// The window's search session (`SearchSession`).
 pub struct SearchUi {
@@ -107,6 +170,17 @@ pub struct SearchUi {
     pub feedback: Option<String>,
     /// The window's one scanner: the current job, and whether a scan task still runs.
     scanner: Slot<SearchData<Witness>>,
+    /// The search's submitted case option and filters (`submittedCase`, `submittedFilters`).
+    submitted_case: bool,
+    submitted_filters: Filters,
+    /// The filtered replacement's review: selection, text, preview and receipts.
+    pub review: Review,
+    /// The current preview's reviewed files (`job.plan`).
+    plan: Option<Plan>,
+    next_preview: u64,
+    /// The running batch's authority: cleared when the search, the root or the window goes,
+    /// so a write in flight stops before its rename.
+    apply_live: Option<Arc<AtomicBool>>,
     /// The root the current job scans (opens refuse another grant's root).
     job_root: Option<NodeId>,
     next_job: u64,
@@ -149,6 +223,14 @@ impl SearchUi {
                 entity
             };
             SurfaceUi {
+                replacement: field(
+                    cx,
+                    Field::Replacement,
+                    replace::limits::REPLACEMENT,
+                    replace::texts::FIELD,
+                    None,
+                ),
+                replace_open: false,
                 query: field(cx, Field::Query, SEARCH_LIMITS.query, texts::QUERY, None),
                 path: field(
                     cx,
@@ -181,6 +263,12 @@ impl SearchUi {
             matches: Vec::new(),
             feedback: None,
             scanner: Slot::default(),
+            submitted_case: false,
+            submitted_filters: Filters::default(),
+            review: Review::default(),
+            plan: None,
+            next_preview: 0,
+            apply_live: None,
             job_root: None,
             next_job: 0,
             generation: 0,
@@ -213,16 +301,34 @@ impl SearchUi {
         self.waiting = false;
         self.scanner.revoke();
         self.job_root = None;
+        if let Some(live) = self.apply_live.take() {
+            live.store(false, Ordering::SeqCst);
+        }
         self.generation
     }
 
-    /// `idle`: no search, page or feedback.
+    /// `idle`: no search, page or feedback; no selection, preview or receipts (the
+    /// replacement text stays).
     fn idle(&mut self) {
         self.status = Status::Idle;
         self.submitted.clear();
         self.page = None;
         self.matches.clear();
         self.feedback = None;
+        self.review = Review {
+            replacement: std::mem::take(&mut self.review.replacement),
+            version: self.review.version + 1,
+            ..Review::default()
+        };
+        self.plan = None;
+    }
+
+    /// A review edit took effect (`Some`): a preview's plan goes with it.
+    fn reviewed(&mut self, change: Option<bool>) -> bool {
+        if change.is_some() && self.review.preview.is_none() {
+            self.plan = None;
+        }
+        change.is_some()
     }
 }
 
@@ -299,10 +405,34 @@ impl Workbench {
             .read(cx)
             .text()
             .to_owned();
+        let s = &mut self.search;
+        let current = match which {
+            Field::Query => s.query.clone(),
+            Field::Path => s.filters.path.clone(),
+            Field::Extensions => s.filters.extensions.clone(),
+            Field::Replacement => s.review.replacement.clone(),
+        };
+        if text == current {
+            return;
+        }
+        // Every field is a review edit (`changeReview`); while a batch writes it is refused
+        // and the field takes the session's text back.
+        let change = if which == Field::Replacement {
+            s.review.set_replacement(&text)
+        } else {
+            s.review.change()
+        };
+        if !s.reviewed(change) {
+            let field = s.surfaces[surface.index()].field(which).clone();
+            field.update(cx, |f, cx| f.set_text(&current, cx));
+            cx.notify();
+            return;
+        }
         match which {
-            Field::Query => self.search.query = text.clone(),
-            Field::Path => self.search.filters.path = text.clone(),
-            Field::Extensions => self.search.filters.extensions = text.clone(),
+            Field::Query => s.query = text.clone(),
+            Field::Path => s.filters.path = text.clone(),
+            Field::Extensions => s.filters.extensions = text.clone(),
+            Field::Replacement => {}
         }
         for other in Surface::ALL.into_iter().filter(|s| *s != surface) {
             let twin = self.search.surfaces[other.index()].field(which).clone();
@@ -313,14 +443,26 @@ impl Workbench {
         cx.notify();
     }
 
-    /// "Buscar" is available: a root, a valid query and filters, outside Edit.
+    /// "Buscar" is available: a root, a valid query and filters, outside Edit and while no
+    /// replacement batch writes.
     fn search_startable(&self) -> bool {
         let s = &self.search;
         s.root.is_some()
             && !self.editing()
             && !self.window_closing()
+            && !s.review.applying
             && valid_query(&s.query)
             && s.filters.valid()
+    }
+
+    /// The case option (`setMatchCase`): a review edit, refused while a batch writes.
+    fn search_set_case(&mut self, checked: bool, cx: &mut Context<Self>) {
+        let s = &mut self.search;
+        let change = s.review.change();
+        if s.reviewed(change) {
+            s.match_case = checked;
+        }
+        cx.notify();
     }
 
     /// `start()`: a new search replaces the previous one.
@@ -333,6 +475,8 @@ impl Workbench {
         s.idle();
         s.status = Status::Starting;
         s.submitted = s.query.clone();
+        s.submitted_case = s.match_case;
+        s.submitted_filters = s.filters.clone();
         self.search_launch(cx);
         cx.notify();
     }
@@ -617,6 +761,795 @@ impl Workbench {
         self.floating_open(Kind::Search, Some(opener), cx);
     }
 
+    // ---- filtered replacement --------------------------------------------------------------
+
+    /// `previewUnavailable`: why "Gerar prévia" (and "Confirmar substituição") is unavailable.
+    pub(crate) fn replace_unavailable(&self) -> Option<&'static str> {
+        let locked = self.editing() || self.window_closing();
+        let s = &self.search;
+        s.review.unavailable(&SearchState {
+            locked,
+            status: s.status,
+            found: s.page.as_ref().map(|p| p.found),
+            shown: s.matches.len(),
+            query: &s.query,
+            submitted: &s.submitted,
+            match_case: s.match_case,
+            submitted_case: s.submitted_case,
+            filters: &s.filters,
+            submitted_filters: &s.submitted_filters,
+        })
+    }
+
+    /// A result's "Incluir na substituição" (`selectMatch`).
+    fn replace_select(&mut self, id: u64, checked: bool, cx: &mut Context<Self>) {
+        let s = &mut self.search;
+        let change = s.review.select(id, checked);
+        s.reviewed(change);
+        cx.notify();
+    }
+
+    /// "Selecionar todas as ocorrências" (`selectAll`).
+    fn replace_select_all(&mut self, checked: bool, cx: &mut Context<Self>) {
+        let s = &mut self.search;
+        let ids: Vec<u64> = s.matches.iter().map(|m| m.id).collect();
+        let change = s.review.select_all(ids.into_iter(), checked);
+        s.reviewed(change);
+        cx.notify();
+    }
+
+    /// The Explorer's grant while no operation holds it, for the root the session, the job
+    /// and (when given) the plan belong to.
+    fn replace_grant(&self, plan_root: Option<NodeId>) -> Result<(NodeId, DirectoryStore), bool> {
+        let Some(grant) = self.explorer.terminal_grant() else {
+            // An operation holds it: wait.
+            return Err(true);
+        };
+        let s = &self.search;
+        match grant {
+            Some((root, _, store))
+                if Some(root) == s.root
+                    && Some(root) == s.job_root
+                    && plan_root.is_none_or(|r| r == root) =>
+            {
+                Ok((root, store))
+            }
+            _ => Err(false),
+        }
+    }
+
+    /// "Gerar prévia" (`prepare`): the selection grouped per scanned file, each file's open
+    /// tab bound (clean, by id and revision) or the file excluded, then the disk checked off
+    /// the UI thread. Nothing is written.
+    pub(crate) fn replace_prepare(&mut self, cx: &mut Context<Self>) {
+        if self.replace_unavailable().is_some() {
+            return;
+        }
+        let generation = self.search.generation;
+        let version = self.search.review.begin_prepare();
+        self.search.plan = None;
+        self.search.feedback = None;
+        cx.notify();
+        let refuse = |this: &mut Self, message: &str| {
+            if this.search.review.finish_prepare(version, None) {
+                this.search.feedback = Some(message.to_owned());
+            }
+        };
+        if self.documents.busy || self.explorer_writing_now() || self.git.index_writing() {
+            refuse(self, replace::texts::BUSY);
+            return;
+        }
+        let Some(job) = self.search.scanner.current() else {
+            refuse(self, replace::texts::EXPIRED);
+            return;
+        };
+        // A running or failed job cannot be reviewed (`busy`).
+        if matches!(job.progress().status, Status::Running | Status::Failed) {
+            refuse(self, replace::texts::EXPIRED);
+            return;
+        }
+        let (root, store) = match self.replace_grant(None) {
+            Ok(grant) => grant,
+            Err(true) => {
+                refuse(self, replace::texts::BUSY);
+                return;
+            }
+            Err(false) => {
+                refuse(self, replace::texts::EXPIRED);
+                return;
+            }
+        };
+        let groups = {
+            let state = job.lock();
+            replace::group(&state.1.hits, &self.search.review.selected)
+        };
+        let groups = match groups {
+            Ok(groups) => groups,
+            Err(failure) => {
+                refuse(self, failure.message());
+                return;
+            }
+        };
+        // The open tabs live on the UI thread: each file is bound here, or left out.
+        let mut files: Vec<(PlanFile, String, Option<Exclusion>)> = Vec::new();
+        for group in groups {
+            self.search.next_preview += 1;
+            let id = self.search.next_preview;
+            let binding = self.document_replace_binding(&group.target.0, &group.target.2);
+            let excluded = binding.is_err().then_some(Exclusion::Other);
+            files.push((
+                PlanFile {
+                    id,
+                    target: group.target,
+                    spans: group.spans,
+                    open: binding.ok().flatten(),
+                },
+                group.file,
+                excluded,
+            ));
+        }
+        let replacement = self.search.review.replacement.clone();
+        let protected = self.documents.protected_folders();
+        let checks: Vec<(Target, Vec<Span>)> = files
+            .iter()
+            .filter(|(_, _, excluded)| excluded.is_none())
+            .map(|(file, _, _)| (file.target.clone(), file.spans.clone()))
+            .collect();
+        let text = replacement.clone();
+        let task = cx.background_executor().spawn(async move {
+            checks
+                .iter()
+                .map(|(target, spans)| {
+                    replace_fs::review(&store, root, target, spans, &text, &protected)
+                })
+                .collect::<Vec<_>>()
+        });
+        let job_id = job.id;
+        let partial = job.progress().status != Status::Complete;
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.replace_previewed(
+                    (generation, version, job_id, root),
+                    replacement,
+                    files,
+                    results,
+                    partial,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// The preview's disk checks returned: the preview, or its refusal, for the review and
+    /// search it was asked for.
+    fn replace_previewed(
+        &mut self,
+        (generation, version, job, root): (u64, u64, u64, NodeId),
+        replacement: String,
+        mut files: Vec<(PlanFile, String, Option<Exclusion>)>,
+        results: Vec<Result<(), ReviewFailure>>,
+        partial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.search.generation {
+            return;
+        }
+        let mut results = results.into_iter();
+        for (_, _, excluded) in files.iter_mut().filter(|(_, _, e)| e.is_none()) {
+            match results.next() {
+                Some(Ok(())) => {}
+                Some(Err(ReviewFailure::Excluded(reason))) => *excluded = Some(reason),
+                Some(Err(ReviewFailure::Expired)) | None => {
+                    if self.search.review.finish_prepare(version, None) {
+                        self.search.feedback = Some(replace::texts::EXPIRED.to_owned());
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.search.next_preview += 1;
+        let preview = Preview {
+            id: self.search.next_preview,
+            files: files
+                .iter()
+                .map(|(file, name, excluded)| PreviewFile {
+                    id: file.id,
+                    file: name.clone(),
+                    matches: file.spans.len(),
+                    open: file.open,
+                    excluded: *excluded,
+                })
+                .collect(),
+            partial,
+        };
+        if replace::preview_bytes(&preview) > replace::limits::METADATA {
+            if self.search.review.finish_prepare(version, None) {
+                self.search.feedback = Some(replace::texts::LIMIT.to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let id = preview.id;
+        if !self.search.review.finish_prepare(version, Some(preview)) {
+            return;
+        }
+        self.search.plan = Some(Plan {
+            id,
+            job,
+            root,
+            replacement,
+            pending: files
+                .into_iter()
+                .filter(|(_, _, excluded)| excluded.is_none())
+                .map(|(file, _, _)| file)
+                .collect(),
+        });
+        cx.notify();
+    }
+
+    /// An Explorer write runs (its form is submitting).
+    fn explorer_writing_now(&self) -> bool {
+        self.explorer.form.as_ref().is_some_and(|f| f.submitting)
+    }
+
+    /// "Cancelar prévia", or "Interromper após este arquivo" while a batch writes
+    /// (`cancelReplacement`).
+    pub(crate) fn replace_cancel(&mut self, cx: &mut Context<Self>) {
+        let s = &mut self.search;
+        if s.review.applying {
+            s.review.stop_requested = true;
+            s.feedback = Some(replace::texts::INTERRUPTING.to_owned());
+        } else {
+            let change = s.review.cancel();
+            if s.reviewed(change) {
+                s.feedback = Some(replace::texts::CANCELED.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// "Confirmar substituição" (`apply`): the reviewed files one at a time, in preview
+    /// order, until the first refusal or an interruption.
+    pub(crate) fn replace_apply(&mut self, cx: &mut Context<Self>) {
+        if self.replace_unavailable().is_some()
+            || self
+                .search
+                .review
+                .preview
+                .as_ref()
+                .is_none_or(|p| self.search.plan.as_ref().is_none_or(|plan| plan.id != p.id))
+        {
+            return;
+        }
+        let Some(pending) = self.search.review.begin_apply() else {
+            return;
+        };
+        let generation = self.search.generation;
+        let live = Arc::new(AtomicBool::new(true));
+        self.search.apply_live = Some(live.clone());
+        self.search.feedback = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut wrote = false;
+            for file in pending {
+                let outcome = Self::replace_file(&this, generation, file, &live, cx).await;
+                let go_on = this
+                    .update(cx, |this, cx| {
+                        let Some(outcome) = outcome else {
+                            return false;
+                        };
+                        if generation != this.search.generation {
+                            return false;
+                        }
+                        wrote |= outcome.wrote();
+                        let go_on = this.search.review.record(file, outcome);
+                        cx.notify();
+                        go_on
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if generation == this.search.generation {
+                    // `release(job)`: the plan goes; another batch needs a new preview.
+                    this.search.plan = None;
+                    this.search.apply_live = None;
+                    this.search.review.finish_apply();
+                    this.search.feedback = Some(replace::texts::DONE.to_owned());
+                    if wrote {
+                        this.explorer_refresh(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// One file of a batch: the editor's and the bridge's checks, the document transaction,
+    /// the wait for a grant held by an Explorer operation, the preview, root and binding
+    /// checked again, the write off the UI thread and the tab's adoption. `None` ends the
+    /// batch without a receipt (interrupted or superseded).
+    async fn replace_file(
+        this: &gpui::WeakEntity<Self>,
+        generation: u64,
+        file: u64,
+        live: &Arc<AtomicBool>,
+        cx: &mut gpui::AsyncApp,
+    ) -> Option<Outcome> {
+        match this
+            .update(cx, |this, cx| this.replace_file_begin(generation, file, cx))
+            .ok()?
+        {
+            Ok(()) => {}
+            Err(Step::Stop) => return None,
+            Err(Step::Refuse(message)) => return Some(Outcome::Refused(message.to_owned())),
+        }
+        // The transaction is held from here: every exit ends it. A test profile may hold it
+        // for a moment first (the flows' file "in flight"); the checks below come after.
+        let hold = this
+            .update(cx, |this, _| this.automation.replace_hold)
+            .ok()?;
+        if let Some(hold) = hold {
+            cx.background_executor().timer(hold).await;
+        }
+        let started = std::time::Instant::now();
+        let write = loop {
+            let ready = this
+                .update(cx, |this, cx| this.replace_file_ready(generation, file, cx))
+                .ok();
+            match ready {
+                Some(Ok(Some(write))) => break Ok(write),
+                Some(Ok(None)) if started.elapsed() < GRANT_WAIT => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                Some(Ok(None)) => break Err(Step::Refuse(replace::texts::BUSY)),
+                Some(Err(step)) => break Err(step),
+                None => return None,
+            }
+        };
+        let write = match write {
+            Ok(write) => write,
+            Err(step) => {
+                let _ = this.update(cx, |this, cx| this.document_end(cx));
+                return match step {
+                    Step::Stop => None,
+                    Step::Refuse(message) => Some(Outcome::Refused(message.to_owned())),
+                };
+            }
+        };
+        let Write {
+            store,
+            root,
+            file: reviewed,
+            replacement,
+        } = write;
+        let binding = reviewed.open;
+        let path = reviewed.target.0.clone();
+        let flag = live.clone();
+        let protected = this
+            .update(cx, |this, _| this.documents.protected_folders())
+            .ok()?;
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                replace_fs::apply(
+                    &store,
+                    root,
+                    &reviewed.target,
+                    &reviewed.spans,
+                    &replacement,
+                    &protected,
+                    &|| flag.load(Ordering::SeqCst),
+                )
+            })
+            .await;
+        this.update(cx, |this, cx| {
+            let outcome = this.replace_file_end(binding, &path, result, cx);
+            this.document_end(cx);
+            outcome
+        })
+        .ok()
+    }
+
+    /// Before a file is written (`applyReplacement` and the bridge): the batch goes on, the
+    /// editor is free and the bound tab is still clean at its revision, no Explorer or index
+    /// write runs. Then the file holds the document transaction.
+    fn replace_file_begin(
+        &mut self,
+        generation: u64,
+        file: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Step> {
+        let s = &self.search;
+        if generation != s.generation
+            || s.review.stop_requested
+            || self.editing()
+            || self.window_closing()
+        {
+            return Err(Step::Stop);
+        }
+        let Some(planned) = s
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.pending.front())
+            .filter(|f| f.id == file)
+        else {
+            self.search.plan = None;
+            return Err(Step::Refuse(replace::texts::FILE_REFUSED));
+        };
+        if self.documents.busy
+            || planned
+                .open
+                .is_some_and(|binding| !self.document_replace_clean(binding))
+        {
+            return Err(Step::Refuse(replace::texts::TAB_CHANGED));
+        }
+        if self.explorer_writing_now() || self.git.index_writing() {
+            self.search.plan = None;
+            return Err(Step::Refuse(replace::texts::BUSY));
+        }
+        self.document_begin(cx);
+        Ok(())
+    }
+
+    /// Inside the transaction, after a test hold or a wait: Edit, the window close and an
+    /// interruption requested meanwhile stop the file before its write; `Ok(None)` while an
+    /// Explorer operation holds the grant (the file waits); otherwise the preview, the search,
+    /// the root and the tab binding are checked again and the write is ready.
+    fn replace_file_ready(
+        &mut self,
+        generation: u64,
+        file: u64,
+        _: &mut Context<Self>,
+    ) -> Result<Option<Write>, Step> {
+        // "Interromper após este arquivo" is checked before a file begins (as the reference's
+        // loop does): a file already in flight finishes. Edit mode and the window close stop it.
+        if generation != self.search.generation || self.window_closing() || self.editing() {
+            return Err(Step::Stop);
+        }
+        let preview = self.search.review.preview.as_ref().map(|p| p.id);
+        let Some(plan) = self
+            .search
+            .plan
+            .as_ref()
+            .filter(|plan| Some(plan.id) == preview)
+        else {
+            return Err(Step::Refuse(replace::texts::FILE_REFUSED));
+        };
+        let plan_root = plan.root;
+        let Some(planned) = plan.pending.front().filter(|f| f.id == file).cloned() else {
+            self.search.plan = None;
+            return Err(Step::Refuse(replace::texts::FILE_REFUSED));
+        };
+        let current_job = self.search.scanner.current().map(|j| j.id);
+        if current_job != Some(plan.job) {
+            self.search.plan = None;
+            return Err(Step::Refuse(replace::texts::FILE_REFUSED));
+        }
+        let replacement = plan.replacement.clone();
+        let (root, store) = match self.replace_grant(Some(plan_root)) {
+            Ok(grant) => grant,
+            Err(true) => return Ok(None),
+            Err(false) => {
+                self.search.plan = None;
+                return Err(Step::Refuse(replace::texts::FILE_REFUSED));
+            }
+        };
+        // `replaceSearchFile`: the binding observed now is the one the preview bound.
+        let observed = self.document_replace_binding(&planned.target.0, &planned.target.2);
+        if observed != Ok(planned.open) {
+            self.search.plan = None;
+            return Err(Step::Refuse(replace::texts::FILE_REFUSED));
+        }
+        Ok(Some(Write {
+            store,
+            root,
+            file: planned,
+            replacement,
+        }))
+    }
+
+    /// A file's write returned: the bound tab adopts the new text (its undo history resets
+    /// when the text changed), the tree and Git follow a write, and the receipt.
+    fn replace_file_end(
+        &mut self,
+        binding: Option<Binding>,
+        path: &str,
+        result: Result<Applied, ApplyFailure>,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
+        let wrote = match &result {
+            Ok(applied) => applied.wrote,
+            Err(ApplyFailure::Uncertain) => true,
+            Err(ApplyFailure::Refused) => false,
+        };
+        if wrote {
+            // `writeCount` moved: Git and Quick Open are revoked, the tree expires.
+            self.quick_open_revoke(cx);
+            self.git_sync(Some(crate::git_view::DiskChange::Saved), cx);
+        }
+        let outcome = match result {
+            Ok(applied) => {
+                if let Some(plan) = self.search.plan.as_mut() {
+                    plan.pending.pop_front();
+                    if plan.pending.is_empty() {
+                        self.search.plan = None;
+                    }
+                }
+                let adopted = match binding {
+                    Some(binding) => self.document_replace_adopt(binding, path, applied, cx),
+                    None => !self.document_holds(path),
+                };
+                if adopted {
+                    Outcome::Confirmed(None)
+                } else {
+                    self.search.plan = None;
+                    self.document_replace_lost(binding, cx);
+                    Outcome::Uncertain(replace::texts::LOST.to_owned())
+                }
+            }
+            Err(ApplyFailure::Uncertain) => {
+                self.search.plan = None;
+                self.document_replace_lost(binding, cx);
+                Outcome::Uncertain(replace::texts::LOST.to_owned())
+            }
+            Err(ApplyFailure::Refused) => {
+                self.search.plan = None;
+                Outcome::Refused(replace::texts::FILE_REFUSED.to_owned())
+            }
+        };
+        cx.notify();
+        outcome
+    }
+
+    /// The disclosure "Substituir ocorrências" of `surface` (only with matches): the field,
+    /// the selection, "Gerar prévia" with its unavailable reason, and the preview region with
+    /// its rows, receipts and buttons.
+    fn replace_section(
+        &mut self,
+        surface: Surface,
+        m: Metrics,
+        t: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = surface.key();
+        let id = |part: &str| SharedString::from(format!("{key}-replace-{part}"));
+        let unavailable = self.replace_unavailable();
+        let locked = self.editing() || self.window_closing();
+        let s = &self.search;
+        let ui = &s.surfaces[surface.index()];
+        let index = surface.index();
+        let open = ui.replace_open;
+        let review = &s.review;
+        let applying = review.applying;
+        let field_focused = ui.replacement.read(cx).is_focused(window);
+        let all = !s.matches.is_empty() && review.all_selected(s.matches.len());
+        let field = div()
+            .relative()
+            .child(search_input(&ui.replacement, field_focused, m, t))
+            .when(applying, |el| {
+                el.opacity(0.5).child(
+                    div()
+                        .id(id("field-cover"))
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .size_full()
+                        .occlude(),
+                )
+            });
+        let select_all = div()
+            .id(id("all-row"))
+            .flex()
+            .items_center()
+            .gap(m.px(6.0))
+            .when(!applying, |el| {
+                el.on_click(cx.listener(move |this, _, _, cx| this.replace_select_all(!all, cx)))
+            })
+            .child(
+                checkbox(id("all"), all)
+                    .label(replace::texts::SELECT_ALL)
+                    .disabled(applying)
+                    .on_toggle(cx.listener(|this, checked: &bool, _, cx| {
+                        this.replace_select_all(*checked, cx)
+                    })),
+            )
+            .child(replace::texts::SELECT_ALL);
+        // `.project-search details { color: muted }`: the buttons' text inherits it.
+        let muted = t.text_muted;
+        let preview_button = div().flex().child(
+            button(id("preview"))
+                .label(replace::texts::PREVIEW)
+                .text(12.0, 400.0)
+                .foreground(muted)
+                .disabled(unavailable.is_some())
+                .on_click(cx.listener(|this, _, _, cx| this.replace_prepare(cx))),
+        );
+        let note: Option<AnyElement> = if review.preparing {
+            Some(
+                div()
+                    .id(id("preparing"))
+                    .role(gpui::Role::Status)
+                    .my(m.px(8.0))
+                    .child(replace::texts::PREPARING)
+                    .into_any_element(),
+            )
+        } else {
+            unavailable.filter(|_| !applying).map(|reason| {
+                div()
+                    .id(id("unavailable"))
+                    .my(m.px(8.0))
+                    .child(reason)
+                    .into_any_element()
+            })
+        };
+        let region = review.preview.as_ref().map(|preview| {
+            // The header with the query and the replacement as code.
+            let code = |text: &str| (text.to_owned(), true);
+            let parts: Vec<(String, bool)> = vec![
+                (replace::texts::HEADER_START.to_owned(), false),
+                code(&s.submitted),
+                (replace::texts::HEADER_BY.to_owned(), false),
+                if review.replacement.is_empty() {
+                    (replace::texts::EMPTY_TEXT.to_owned(), false)
+                } else {
+                    code(&review.replacement)
+                },
+                (replace::texts::HEADER_END.to_owned(), false),
+            ];
+            let text: String = parts.iter().map(|(p, _)| p.as_str()).collect();
+            let runs: Vec<gpui::TextRun> = parts
+                .iter()
+                .filter(|(p, _)| !p.is_empty())
+                .map(|(p, mono)| gpui::TextRun {
+                    len: p.len(),
+                    font: if *mono {
+                        gpui::font("Consolas")
+                    } else {
+                        gpui::font(geppui::UI_FONT)
+                    },
+                    color: t.text_muted,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                })
+                .collect();
+            let rows: Vec<AnyElement> = preview
+                .files
+                .iter()
+                .map(|file| {
+                    div()
+                        .id(SharedString::from(format!("{key}-replace-row-{}", file.id)))
+                        .role(gpui::Role::ListItem)
+                        .child(SharedString::from(replace::row_text(
+                            file,
+                            review.outcomes.get(&file.id),
+                        )))
+                        .into_any_element()
+                })
+                .collect();
+            let writable = preview.writable();
+            let confirm = review.confirm_shown().then(|| {
+                div().flex().child(
+                    button(id("confirm"))
+                        .label(replace::texts::CONFIRM)
+                        .text(12.0, 400.0)
+                        .foreground(muted)
+                        .disabled(locked || !writable)
+                        .on_click(cx.listener(|this, _, _, cx| this.replace_apply(cx))),
+                )
+            });
+            let cancel = review.cancel_shown().then(|| {
+                div().flex().child(
+                    button(id("cancel"))
+                        .label(if applying {
+                            replace::texts::INTERRUPT
+                        } else {
+                            replace::texts::CANCEL
+                        })
+                        .text(12.0, 400.0)
+                        .foreground(muted)
+                        .on_click(cx.listener(|this, _, _, cx| this.replace_cancel(cx))),
+                )
+            });
+            // The paragraphs' 8px margins collapse: one 8px gap between them and the list.
+            div()
+                .id(id("region"))
+                .role(gpui::Role::Region)
+                .aria_label(replace::texts::REGION)
+                .flex()
+                .flex_col()
+                .pt(m.px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(m.px(8.0))
+                        .child(gpui::StyledText::new(text).with_runs(runs))
+                        .when(preview.partial, |el| el.child(replace::texts::PARTIAL))
+                        .child(
+                            div()
+                                .id(id("rows"))
+                                .role(gpui::Role::List)
+                                .flex()
+                                .flex_col()
+                                .children(rows),
+                        ),
+                )
+                .children(confirm)
+                .children(cancel)
+        });
+        let content = div()
+            .flex()
+            .flex_col()
+            .text_color(t.text_muted)
+            .child(field_label(
+                id("field-label"),
+                replace::texts::FIELD,
+                &ui.replacement,
+                cx,
+            ))
+            .child(field)
+            .child(select_all)
+            .child(preview_button)
+            .children(note)
+            .children(region);
+        div()
+            .mt(m.px(8.0))
+            .text_color(t.text_muted)
+            .child(
+                disclosure(
+                    SharedString::from(format!("{key}-replace")),
+                    replace::texts::DISCLOSURE,
+                    open,
+                )
+                .color(t.text_muted)
+                .on_toggle(cx.listener(move |this, open: &bool, _, cx| {
+                    this.search.surfaces[index].replace_open = *open;
+                    cx.notify();
+                }))
+                .child(content),
+            )
+            .into_any_element()
+    }
+
+    /// The trace's view of the replacement (names and texts only, never a path).
+    fn trace_replace(&self) -> serde_json::Value {
+        let s = &self.search;
+        let r = &s.review;
+        let files = r
+            .preview
+            .as_ref()
+            .map(|p| p.files.as_slice())
+            .unwrap_or(&[]);
+        serde_json::json!({
+            "open": Surface::ALL.map(|surface| s.surfaces[surface.index()].replace_open),
+            "selected": r.selected.len(),
+            "replacement": r.replacement,
+            "unavailable": self.replace_unavailable(),
+            "preparing": r.preparing,
+            "applying": r.applying,
+            "partial": r.preview.as_ref().map(|p| p.partial),
+            "previewFiles": files.iter().map(|f| f.file.clone()).collect::<Vec<_>>(),
+            "openTabs": files.iter().filter(|f| f.open.is_some()).map(|f| f.file.clone()).collect::<Vec<_>>(),
+            "excluded": files.iter().filter(|f| f.excluded.is_some()).map(|f| f.file.clone()).collect::<Vec<_>>(),
+            "outcomes": files
+                .iter()
+                .filter_map(|f| r.outcomes.get(&f.id).map(|o| (f.file.clone(), o.label())))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            "rows": files.iter().map(|f| replace::row_text(f, r.outcomes.get(&f.id))).collect::<Vec<_>>(),
+        })
+    }
+
     // ---- rendering -------------------------------------------------------------------------
 
     /// `SearchPanel`: the form, the policy, the excluded folders, the status, the feedback,
@@ -629,6 +1562,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let replace = (!self.search.matches.is_empty())
+            .then(|| self.replace_section(surface, m, t, window, cx));
         let key = surface.key();
         let id = |part: &str| SharedString::from(format!("{key}-{part}"));
         let locked = self.editing();
@@ -646,15 +1581,24 @@ impl Workbench {
         let filters = div()
             .flex()
             .flex_col()
+            .text_color(t.text_muted)
             .child(field_label(id("path-label"), texts::PATH, &ui.path, cx))
-            .child(search_input(&ui.path, path_focused, m, t))
+            .child(locked_while(
+                s.review.applying,
+                id("path-cover"),
+                search_input(&ui.path, path_focused, m, t),
+            ))
             .child(field_label(
                 id("extensions-label"),
                 texts::EXTENSIONS,
                 &ui.extensions,
                 cx,
             ))
-            .child(search_input(&ui.extensions, extensions_focused, m, t))
+            .child(locked_while(
+                s.review.applying,
+                id("extensions-cover"),
+                search_input(&ui.extensions, extensions_focused, m, t),
+            ))
             .when(!filters_valid, |el| {
                 el.child(
                     div()
@@ -665,6 +1609,7 @@ impl Workbench {
                 )
             });
         let match_case = s.match_case;
+        let applying = s.review.applying;
         let filters_open = ui.filters_open;
         let excluded_open = ui.excluded_open;
         let can_cancel = s.can_cancel();
@@ -701,7 +1646,11 @@ impl Workbench {
             .flex_col()
             .gap(m.px(6.0))
             .child(field_label(id("query-label"), texts::QUERY, &ui.query, cx))
-            .child(search_input(&ui.query, query_focused, m, t))
+            .child(locked_while(
+                applying,
+                id("query-cover"),
+                search_input(&ui.query, query_focused, m, t),
+            ))
             .when(query_invalid, |el| {
                 el.child(div().my(m.px(8.0)).child(texts::QUERY_INVALID))
             })
@@ -712,15 +1661,15 @@ impl Workbench {
                     .items_center()
                     .gap(m.px(6.0))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.search.match_case = !this.search.match_case;
-                        cx.notify();
+                        let checked = !this.search.match_case;
+                        this.search_set_case(checked, cx);
                     }))
                     .child(
                         checkbox(id("match-case"), match_case)
                             .label(texts::MATCH_CASE)
+                            .disabled(applying)
                             .on_toggle(cx.listener(|this, checked: &bool, _, cx| {
-                                this.search.match_case = *checked;
-                                cx.notify();
+                                this.search_set_case(*checked, cx);
                             })),
                     )
                     .child(texts::MATCH_CASE),
@@ -744,12 +1693,18 @@ impl Workbench {
             )
         });
         let mark = mix(t.accent, t.surface, 0.42);
+        let include = ui.replace_open;
+        let applying_rows = s.review.applying;
         let results = (!s.matches.is_empty()).then(|| {
             let rows: Vec<AnyElement> = s
                 .matches
                 .iter()
                 .enumerate()
-                .map(|(i, found)| result_row(surface, i, found, locked, mark, m, t, cx))
+                .map(|(i, found)| {
+                    let selected =
+                        include.then(|| (s.review.selected.contains(&found.id), applying_rows));
+                    result_row(surface, i, found, locked, selected, mark, m, t, cx)
+                })
                 .collect();
             div()
                 .id(id("results"))
@@ -808,16 +1763,7 @@ impl Workbench {
                         .child(SharedString::from(feedback)),
                 )
             })
-            // The filtered replacement comes with the next batch: shown, not available.
-            .when(!s.matches.is_empty(), |el| {
-                el.child(
-                    div().mt(m.px(8.0)).opacity(0.5).child(
-                        disclosure(id("replace"), texts::REPLACE, false)
-                            .color(t.text_muted)
-                            .disabled(true),
-                    ),
-                )
-            })
+            .children(replace)
             .children(results);
         div()
             .id(id(""))
@@ -855,13 +1801,84 @@ impl Workbench {
             "feedback": s.feedback,
             "matchCase": s.match_case,
             "window": self.floating.is_open(Kind::Search),
+            "replace": self.trace_replace(),
         })
     }
 }
 
-/// One result (`button.search-result`): `{file} L:C` and the snippet with its highlight.
+/// A field that takes no input while a replacement batch writes (`disabled`).
+fn locked_while(locked: bool, id: SharedString, field: Div) -> Div {
+    div().relative().child(field).when(locked, |el| {
+        el.opacity(0.5).child(
+            div()
+                .id(id)
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full()
+                .occlude(),
+        )
+    })
+}
+
+/// One result (`li`): with "Substituir ocorrências" open, its "Incluir na substituição"
+/// checkbox (`selected`: checked and disabled), then the `button.search-result` with
+/// `{file} L:C` and the snippet with its highlight.
 #[allow(clippy::too_many_arguments)]
 fn result_row(
+    surface: Surface,
+    index: usize,
+    found: &SearchMatch,
+    locked: bool,
+    selected: Option<(bool, bool)>,
+    mark: Hsla,
+    m: Metrics,
+    t: Theme,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let button = result_button(surface, index, found, locked, mark, m, t, cx);
+    let Some((checked, disabled)) = selected else {
+        return button;
+    };
+    let id = found.id;
+    let include = div()
+        .id(SharedString::from(format!(
+            "{}-include-row-{index}",
+            surface.key()
+        )))
+        .flex()
+        .items_center()
+        .gap(m.px(6.0))
+        .when(!disabled, |el| {
+            el.on_click(cx.listener(move |this, _, _, cx| this.replace_select(id, !checked, cx)))
+        })
+        .child(
+            checkbox(
+                SharedString::from(format!("{}-include-{index}", surface.key())),
+                checked,
+            )
+            .label(replace::include_label(
+                &found.file,
+                found.line,
+                found.column,
+            ))
+            .disabled(disabled)
+            .on_toggle(
+                cx.listener(move |this, value: &bool, _, cx| this.replace_select(id, *value, cx)),
+            ),
+        )
+        .child(replace::texts::INCLUDE);
+    div()
+        .flex()
+        .flex_col()
+        .child(include)
+        .child(button)
+        .into_any_element()
+}
+
+/// `button.search-result`: `{file} L:C` and the snippet with its highlight.
+#[allow(clippy::too_many_arguments)]
+fn result_button(
     surface: Surface,
     index: usize,
     found: &SearchMatch,

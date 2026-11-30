@@ -324,6 +324,8 @@ mod windows {
     /// `FILE_INFO_BY_HANDLE_CLASS::FileBasicInfo` and `FileNameInfo`.
     const FILE_BASIC_INFO_CLASS: i32 = 0;
     const FILE_NAME_INFO_CLASS: i32 = 2;
+    /// `FileAttributeTagInfo`.
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
     const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
     const TDF_POSITION_RELATIVE_TO_WINDOW: u32 = 0x1000;
     const TDF_SIZE_TO_CONTENT: u32 = 0x0100_0000;
@@ -462,6 +464,23 @@ mod windows {
                 .map(|pair| u16::from_ne_bytes(*pair))
                 .collect(),
         )
+    }
+
+    /// `FILE_ATTRIBUTE_TAG_INFO` of an open handle: its attributes and reparse tag.
+    pub fn attribute_tag(handle: *mut c_void) -> Option<(u32, u32)> {
+        // `FileAttributes` then `ReparseTag`, two DWORDs.
+        let mut info = [0u32; 2];
+        // SAFETY: the caller keeps the handle open; `info` is a live, aligned buffer of the
+        // documented 8-byte `FILE_ATTRIBUTE_TAG_INFO` layout, which the call fills.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                info.as_mut_ptr().cast(),
+                core::mem::size_of::<[u32; 2]>() as u32,
+            )
+        } != 0;
+        ok.then_some((info[0], info[1]))
     }
 
     /// No access right is requested.
@@ -839,6 +858,10 @@ mod windows {
     const EPOCH_1601_MS: i64 = 11_644_473_600_000;
 
     pub fn local_hour_minute(epoch_ms: f64) -> Option<(u16, u16)> {
+        local_time(epoch_ms).map(|t| (t.hour, t.minute))
+    }
+
+    pub fn local_time(epoch_ms: f64) -> Option<geppio_core::workspace_tools::LocalTime> {
         if !epoch_ms.is_finite() {
             return None;
         }
@@ -861,7 +884,14 @@ mod windows {
         if unsafe { SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc, &mut local) } == 0 {
             return None;
         }
-        Some((local.hour, local.minute))
+        Some(geppio_core::workspace_tools::LocalTime {
+            year: local.year,
+            month: local.month,
+            day: local.day,
+            hour: local.hour,
+            minute: local.minute,
+            second: local.second,
+        })
     }
 
     pub fn portuguese_ui() -> bool {
@@ -1357,6 +1387,67 @@ pub const REPARSE_POINT: u32 = 0x400;
 /// opens one, so no filter driver redirects or recalls it.
 pub const NOT_LOCAL: u32 = REPARSE_POINT | 0x1000 | 0x0004_0000 | 0x0040_0000;
 
+/// How [`open_read_granted`] refused.
+#[derive(Debug)]
+pub enum GrantedOpen {
+    /// The object at the path is a name surrogate (a symbolic link, a junction or another
+    /// mount point): it is never followed.
+    Surrogate,
+    /// The system refused the open.
+    Io,
+}
+
+/// `IsReparseTagNameSurrogate`: the reparse point names another object.
+pub fn name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// Opens the file at `path` for reading for an explicit open of a listed file: the object
+/// at the path is opened as itself first; a name surrogate (a symbolic link, a junction or
+/// another mount point, which could lead to a network share or outside the grant) is refused
+/// before anything behind it is opened; any other reparse point (cloud files, for example)
+/// is opened again through its filter, as the reference opens it; a plain file keeps the
+/// handle opened as itself. The caller checks the handle's identity before it reads.
+pub fn open_read_granted(path: &str) -> Result<std::fs::File, GrantedOpen> {
+    // As itself, with backup semantics so that a directory reparse point (a junction swapped
+    // in at the leaf) opens too and is classified rather than refused by the system.
+    let itself = {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            /// `SECURITY_IDENTIFICATION`, `FILE_FLAG_OPEN_REPARSE_POINT`,
+            /// `FILE_FLAG_BACKUP_SEMANTICS`.
+            const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+            const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.security_qos_flags(SECURITY_IDENTIFICATION);
+            options.custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
+        }
+        options.open(path).map_err(|_| GrantedOpen::Io)?
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        let Some((attributes, tag)) = windows::attribute_tag(itself.as_raw_handle()) else {
+            return Err(GrantedOpen::Io);
+        };
+        if attributes & REPARSE_POINT == 0 {
+            return Ok(itself);
+        }
+        if name_surrogate(tag) {
+            return Err(GrantedOpen::Surrogate);
+        }
+        drop(itself);
+        open_read(path, false).map_err(|_| GrantedOpen::Io)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(itself)
+    }
+}
+
 /// Opens the file at `path` for reading with an identification-only security quality of
 /// service (a server behind the path can never impersonate the app). With `as_itself` a
 /// reparse point at the path is opened as itself, never followed
@@ -1686,6 +1777,20 @@ pub fn local_hour_minute(epoch_ms: f64) -> Option<(u16, u16)> {
     #[cfg(windows)]
     {
         windows::local_hour_minute(epoch_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = epoch_ms;
+        None
+    }
+}
+
+/// The local wall-clock date and time of an instant (milliseconds since 1970 UTC), under the
+/// current time-zone rules; `None` off Windows or when the instant cannot be converted.
+pub fn local_time(epoch_ms: f64) -> Option<geppio_core::workspace_tools::LocalTime> {
+    #[cfg(windows)]
+    {
+        windows::local_time(epoch_ms)
     }
     #[cfg(not(windows))]
     {

@@ -10,12 +10,15 @@
 //! - [`scan`]: the read-only project traversal over an injected file system ([`scan::ScanFs`]),
 //!   its budgets and reasons, the content search job, the Quick Open inventory and the
 //!   result pages;
-//! - [`quick_open`]: the Quick Open ranking and its status line.
+//! - [`quick_open`]: the Quick Open ranking and its status line;
+//! - [`replace`]: the filtered replacement's limits, span arithmetic, grouping, preview,
+//!   receipts, review state and texts.
 //!
 //! The host implements [`scan::ScanFs`] with the Explorer's identity chains and runs the
 //! traversal off the UI thread; nothing here touches the disk.
 
 pub mod quick_open;
+pub mod replace;
 pub mod scan;
 pub mod text;
 

@@ -1,7 +1,7 @@
 //! The shared floating windows (reference `shared-views/SharedWindows.tsx`,
 //! `definition.ts`, `FloatingView.tsx`, `useFloatingWindows.ts`, `floating-view.css`): one
 //! internal window per shared view over the work area: "Alterações Git", "Busca no
-//! projeto" and, from the next batch, "Relatórios do projeto".
+//! projeto" and "Relatórios do projeto".
 //!
 //! - **Stack**: opening a view that is already open raises it; a pointer press or focus
 //!   inside a window raises it (the last one is active and paints on top); closing removes
@@ -30,8 +30,7 @@ use crate::workbench::Workbench;
 pub enum Kind {
     Git,
     Search,
-    /// "Relatórios do projeto": defined for the project reports (next batch), not opened yet.
-    #[allow(dead_code)]
+    /// "Relatórios do projeto" ([`crate::tools_view`]).
     Tools,
 }
 
@@ -49,7 +48,7 @@ impl Kind {
         match self {
             Kind::Git => geppio_core::git::TITLE,
             Kind::Search => geppio_core::search::texts::TITLE,
-            Kind::Tools => "Relatórios do projeto",
+            Kind::Tools => geppio_core::workspace_tools::texts::TITLE,
         }
     }
     /// `floatingSize` in CSS px.
@@ -496,7 +495,7 @@ impl Workbench {
             Kind::Search => {
                 self.search_panel(crate::search_view::Surface::Window, m, t, window, cx)
             }
-            Kind::Tools => div().into_any_element(),
+            Kind::Tools => self.tools_panel(m, t, window, cx),
         };
         let title = kind.title();
         // `tabIndex=-1`: the frame holds focus for Escape but is not a tab stop.

@@ -148,6 +148,14 @@ fn read_bound(
     chain: &str,
     binding: Binding,
 ) -> Result<(Evidence, Decoded), DocumentError> {
+    // A scanned result that is no longer local is refused from its stamp (the object at the
+    // path opened as itself) before the chain's inspection resolves its canonical spelling.
+    if binding == Binding::Local
+        && platform::file_stamp(&plain(path)?)
+            .is_some_and(|stamp| stamp.attributes & platform::NOT_LOCAL != 0)
+    {
+        return Err(DocumentError::Unsupported);
+    }
     let observed = store::inspect(path, Expect::File, &mut HostFs)
         .map_err(explorer)?
         .chain;
@@ -176,7 +184,23 @@ pub(crate) fn authorize(
     if meta.len() > DOCUMENT_LIMIT as u64 {
         return Err(DocumentError::Oversized);
     }
-    let file = platform::open_read(target, local).map_err(|_| DocumentError::Unavailable)?;
+    // A scanned result is opened as itself; any other read opens the object at the path as
+    // itself first and refuses a name surrogate (a link or junction swapped in at the leaf)
+    // before anything behind it is opened.
+    let raced = if binding == Binding::Inspected {
+        DocumentError::Conflict
+    } else {
+        DocumentError::Stale
+    };
+    let file = if local {
+        platform::open_read(target, true).map_err(|_| DocumentError::Unavailable)?
+    } else {
+        match platform::open_read_granted(target) {
+            Ok(file) => file,
+            Err(platform::GrantedOpen::Surrogate) => return Err(raced),
+            Err(platform::GrantedOpen::Io) => return Err(DocumentError::Unavailable),
+        }
+    };
     let initial = platform::handle_stamp(&file).ok_or(DocumentError::Unavailable)?;
     if initial != before {
         return Err(DocumentError::Conflict);
@@ -184,11 +208,7 @@ pub(crate) fn authorize(
     // Another object than the chain's leaf: a grant's frozen chain is stale (the reference's
     // `authorize`); the chain this read inspected itself was raced.
     if !same_identity(initial.identity, frozen) {
-        return Err(if binding != Binding::Inspected {
-            DocumentError::Stale
-        } else {
-            DocumentError::Conflict
-        });
+        return Err(raced);
     }
     if local && initial.attributes & platform::NOT_LOCAL != 0 {
         return Err(DocumentError::Unsupported);
@@ -282,10 +302,36 @@ fn opened(path: &str, evidence: Evidence, decoded: Decoded) -> Opened {
 }
 
 /// The file still holds exactly what `original` froze (`sameEvidence`); a read refusal
-/// propagates (the file is gone, or is no longer supported text).
-fn unchanged(original: &Evidence) -> Result<bool, DocumentError> {
-    let (disk, _) = read(&original.path)?;
+/// propagates (the file is gone, or is no longer supported text). With `frozen` the read is
+/// bound to `original`'s chain as a scanned result's ([`read_frozen`]): the path must still
+/// carry it, the file must be local and is opened as itself, and the handle must be the
+/// chain's leaf before a byte is read.
+fn unchanged(original: &Evidence, frozen: bool) -> Result<bool, DocumentError> {
+    let (disk, _) = if frozen {
+        read_frozen(&original.path, &original.chain)?
+    } else {
+        read(&original.path)?
+    };
     Ok(disk == *original)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only fault: the next write on this thread fails its read-back after the rename,
+    /// as if the result could not be confirmed.
+    pub(crate) static FAIL_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the injected fault after a rename fires (never outside tests).
+fn fault_after_rename() -> bool {
+    #[cfg(test)]
+    {
+        FAIL_AFTER_RENAME.with(|fault| fault.replace(false))
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// The same file system object: volume, index and creation time (the link count may move).
@@ -332,12 +378,36 @@ fn temporary_name() -> String {
 /// Saves `bytes` over the file `original` describes (see the module documentation).
 /// Returns the new evidence, or `original` itself when the bytes are unchanged.
 pub fn save(original: &Evidence, bytes: &[u8]) -> Result<Evidence, DocumentError> {
+    save_checked(original, bytes, false, &|| true)
+}
+
+/// The filtered replacement's write over a reviewed file (`replaceSearchFile`'s
+/// `replaceBytes`): [`save`] with every comparison of the target bound to the scan's frozen
+/// chain ([`read_frozen`]), and `current` (the caller's authority: the preview, the root and
+/// the window) checked with each comparison and after the rename. A caller that went before
+/// the rename is `stale` and nothing is replaced; after it, `unconfirmed`.
+pub fn save_frozen(
+    original: &Evidence,
+    bytes: &[u8],
+    current: &dyn Fn() -> bool,
+) -> Result<Evidence, DocumentError> {
+    save_checked(original, bytes, true, current)
+}
+
+fn save_checked(
+    original: &Evidence,
+    bytes: &[u8],
+    frozen: bool,
+    current: &dyn Fn() -> bool,
+) -> Result<Evidence, DocumentError> {
     let check = || -> Result<(), DocumentError> {
-        if unchanged(original)? {
-            Ok(())
-        } else {
-            Err(DocumentError::Conflict)
+        if !unchanged(original, frozen)? {
+            return Err(DocumentError::Conflict);
         }
+        if !current() {
+            return Err(DocumentError::Stale);
+        }
+        Ok(())
     };
     check()?;
     if bytes == original.bytes.as_slice() {
@@ -359,32 +429,62 @@ pub fn save(original: &Evidence, bytes: &[u8]) -> Result<Evidence, DocumentError
         platform::pin_folder(&plain(folder)?, folder_identity).ok_or(DocumentError::Conflict)?;
     let temporary_name = temporary_name();
     let temporary = paths::join(folder, &temporary_name);
+    // A temporary that was created but could not be deleted again (`Unknown`) may hold
+    // bytes in the folder: the outcome is unconfirmed, as for a new file.
     let mut staged =
-        platform::create_in(&pin, &temporary_name).map_err(|_| DocumentError::Write)?;
+        platform::create_in(&pin, &temporary_name).map_err(|outcome| match outcome {
+            CreateOutcome::Unknown => DocumentError::Unconfirmed,
+            CreateOutcome::Exists | CreateOutcome::Denied => DocumentError::Write,
+        })?;
     let identity = staged.identity();
-    {
+    // The temporary read back as the object this host created (for a frozen write: through
+    // the chain its own identity and the pinned folder's make, local and opened as itself).
+    let created_chain = format!(
+        "{}:{}:{}/{}",
+        identity.volume_serial,
+        identity.file_index,
+        identity.creation_time,
+        original.parent_chain()
+    );
+    let read_created = |path: &str| {
+        if frozen {
+            read_bound(path, &created_chain, Binding::Local)
+        } else {
+            read(path)
+        }
+    };
+    let staged_ready = (|| -> Result<(), DocumentError> {
         let file = staged.file().ok_or(DocumentError::Write)?;
         file.write_all(bytes).map_err(|_| DocumentError::Write)?;
         file.sync_all().map_err(|_| DocumentError::Write)?;
+        check()?;
+        let (ready, _) = read_created(&temporary).map_err(|_| DocumentError::Conflict)?;
+        if ready.parent_chain() != original.parent_chain()
+            || !same_identity(ready.stamp.identity, identity)
+            || ready.bytes != bytes
+        {
+            return Err(DocumentError::Conflict);
+        }
+        check()
+    })();
+    // Before the rename a refusal deletes the temporary through its handle; a temporary that
+    // could not be deleted makes the outcome unconfirmed (it holds the new bytes).
+    if let Err(code) = staged_ready {
+        return Err(if staged.discard() {
+            code
+        } else {
+            DocumentError::Unconfirmed
+        });
     }
-    check()?;
-    let (ready, _) = read(&temporary).map_err(|_| DocumentError::Conflict)?;
-    if ready.parent_chain() != original.parent_chain()
-        || !same_identity(ready.stamp.identity, identity)
-        || ready.bytes != bytes
-    {
-        return Err(DocumentError::Conflict);
-    }
-    check()?;
     match staged.rename_replace(&pin, &name) {
         RenameOutcome::Moved => {}
         RenameOutcome::Denied => {
             // Nothing was replaced: the temporary goes (through its handle), then the
             // target is compared once more.
-            drop(staged);
+            let discarded = staged.discard();
             drop(pin);
-            return match unchanged(original) {
-                Ok(true) => Err(DocumentError::Write),
+            return match unchanged(original, frozen) {
+                Ok(true) if discarded => Err(DocumentError::Write),
                 _ => Err(DocumentError::Unconfirmed),
             };
         }
@@ -392,10 +492,14 @@ pub fn save(original: &Evidence, bytes: &[u8]) -> Result<Evidence, DocumentError
     }
     staged.close();
     drop(pin);
-    let (evidence, _) = read(&original.path).map_err(|_| DocumentError::Unconfirmed)?;
+    if fault_after_rename() {
+        return Err(DocumentError::Unconfirmed);
+    }
+    let (evidence, _) = read_created(&original.path).map_err(|_| DocumentError::Unconfirmed)?;
     if !same_identity(evidence.stamp.identity, identity)
         || evidence.bytes != bytes
         || evidence.parent_chain() != original.parent_chain()
+        || !current()
     {
         return Err(DocumentError::Unconfirmed);
     }
@@ -634,6 +738,92 @@ mod tests {
         std::fs::set_permissions(&path, permissions).expect("writable");
         assert_eq!(dir.names(), vec!["a.txt".to_owned()]);
         let _ = reloaded;
+    }
+
+    /// An explicit open of a listed file never follows a name surrogate swapped in at the leaf:
+    /// a junction (and a symbolic link, when this account may create one) is refused before
+    /// anything behind it is opened; a plain file opens as itself.
+    #[cfg(windows)]
+    #[test]
+    fn granted_opens_refuse_name_surrogates_at_the_leaf() {
+        assert!(
+            platform::name_surrogate(0xA000_000C),
+            "IO_REPARSE_TAG_SYMLINK"
+        );
+        assert!(
+            platform::name_surrogate(0xA000_0003),
+            "IO_REPARSE_TAG_MOUNT_POINT"
+        );
+        assert!(
+            !platform::name_surrogate(0x9000_001A),
+            "IO_REPARSE_TAG_CLOUD_6"
+        );
+        let dir = Scratch::new("surrogate");
+        let outside = Scratch::new("surrogate-outside");
+        std::fs::write(outside.0.join("segredo.txt"), b"segredo").expect("seed");
+        let plain_file = dir.path("a.txt");
+        std::fs::write(&plain_file, b"valor").expect("seed");
+        assert!(platform::open_read_granted(&plain(&plain_file).unwrap()).is_ok());
+        let junction = dir.path("atalho");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(made, "mklink /J must succeed in the temp folder");
+        let refused = platform::open_read_granted(&plain(&junction).unwrap());
+        assert!(
+            matches!(refused, Err(platform::GrantedOpen::Surrogate)),
+            "{refused:?}"
+        );
+        // A file symbolic link needs the privilege or Developer Mode; checked when available.
+        let (evidence, _) = read(&plain_file).expect("read");
+        std::fs::remove_file(&plain_file).expect("remove");
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink"])
+            .arg(&plain_file)
+            .arg(outside.0.join("segredo.txt"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if linked {
+            let target = plain(&plain_file).unwrap();
+            assert!(matches!(
+                platform::open_read_granted(&target),
+                Err(platform::GrantedOpen::Surrogate)
+            ));
+            assert_eq!(
+                authorize(&target, &evidence.chain, Binding::Granted).err(),
+                Some(DocumentError::Stale)
+            );
+            let _ = std::fs::remove_file(&plain_file);
+        }
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "rmdir"])
+            .arg(&junction)
+            .status();
+    }
+
+    /// The pinned folder's ancestors cannot be renamed while the pin is held (the rename's
+    /// destination is built from the pinned folder's path), and neither can the folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_folder_and_its_ancestors_cannot_be_renamed() {
+        let dir = Scratch::new("pin");
+        let outer = dir.0.join("a");
+        let inner = outer.join("b");
+        std::fs::create_dir_all(&inner).expect("folders");
+        let inner_path = dir.path(r"a\b");
+        let identity = platform::file_identity(&plain(&inner_path).unwrap()).expect("identity");
+        let pin = platform::pin_folder(&plain(&inner_path).unwrap(), identity).expect("pin");
+        assert!(std::fs::rename(&outer, dir.0.join("a2")).is_err());
+        assert!(std::fs::rename(&inner, outer.join("b2")).is_err());
+        drop(pin);
+        std::fs::rename(&outer, dir.0.join("a2")).expect("free once released");
     }
 
     #[cfg(windows)]

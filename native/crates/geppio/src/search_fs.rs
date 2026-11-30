@@ -129,7 +129,7 @@ impl ScanFs for HostScanFs {
 }
 
 /// The chain of `path` as a file, or a skip.
-fn file_chain(path: &str) -> Result<String, Halt> {
+pub(crate) fn file_chain(path: &str) -> Result<String, Halt> {
     HostScanFs.inspect(path, Expect::File)
 }
 
@@ -205,7 +205,7 @@ fn read(path: &str, chain: &str, control: &mut dyn ReadControl) -> Result<(Strin
 
 /// The revalidated root folder and its frozen chain (`directories.folder(job.root)`); a
 /// root at or beneath `.git` is refused (`scope`), for both jobs and both opens.
-fn root_of(store: &DirectoryStore, root: NodeId) -> Option<(String, String)> {
+pub(crate) fn root_of(store: &DirectoryStore, root: NodeId) -> Option<(String, String)> {
     let folder = store.folder(root, &mut HostFs).ok()?;
     if inside_git(&folder) {
         return None;

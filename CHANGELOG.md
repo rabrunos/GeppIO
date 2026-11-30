@@ -2,6 +2,50 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.118] — 2026-11-30
+
+- **Native host: filtered replacement and project reports (D2c-2, #75).** No new crate.
+  - **"Substituir ocorrências":**
+    - "Substituir por" (1,024 UTF-16 units), "Selecionar todas as ocorrências" and one "Incluir na substituição" per result;
+    - "Gerar prévia", then the "Prévia da substituição" rows with the reference's exclusion reasons;
+    - "Confirmar substituição" and "Cancelar prévia", which becomes "Interromper após este arquivo" while applying;
+    - the receipts: Não executado, Confirmado, Incerto, Recusado.
+  - **The preview:**
+    - binds the job, the root, the selected spans, the saved file witnesses (stamp, size, SHA-256), the replacement and the eligible clean tabs (id and revision);
+    - limits: 100 files, 1,000 matches and 1 MiB per output including its BOM;
+    - excluded: pending drafts, uncertain documents, the app profile and encrypted files;
+    - nothing is written on scan, filter change or preview.
+  - **Apply:**
+    - one file at a time, stopping at the first refusal;
+    - each file holds the document transaction until its tab adopts the result;
+    - before writing, the root, the chain, a read bound to the frozen chain and the witness are checked again;
+    - the text is rebuilt from the saved bytes, keeping the BOM and line ends, and written through the existing safe writer (pinned folder, exclusive sibling temp, flush, rename of the temp's own handle, read-back) with every comparison bound to the frozen chain;
+    - a refusal before the rename deletes the temp; any doubt after it is "Incerto";
+    - a changed clean tab receives the new text and its undo history resets; confirmed files survive an interruption.
+  - **"Relatórios do projeto":**
+    - `.geppio/tools.json` under the authorized root: 64 KiB, strict UTF-8 and the strict parser, where duplicate and unknown keys invalidate the read (`json::parse_unique`);
+    - the reference's limits: 8 reports × 8 blocks, safe unique ids, text, list and table limits, and 1,000 items in all;
+    - read once per selected or restored root, then on "Atualizar"; a missing file clears the list, and a read error keeps the last snapshot as "Desatualizado. …";
+    - the 480×400 window, the third floating kind, with "Relatório", "Atualizar", "Última leitura: dd/mm/aaaa, hh:mm:ss" and the article (paragraph, list, horizontally scrolling "Tabela do relatório");
+    - opened from the Code rail and the Workbench project menu.
+  - **Tests:**
+    - span math with UTF-16, CR/LF/CRLF and BOM, every limit and exclusion, stale previews, interruption;
+    - every parser rule and limit, and the date format;
+    - Windows tests: CRLF/BOM rewrites with no temp left, a file swapped for a junction, changed or replaced between preview and apply refused (nothing written outside), an injected failure after the rename reported as uncertain, and the reports file read, missing, invalid, through a junction or hard link, and with a replaced root.
+  - **Security reviews:** the implementing agent's review, then an independent one. No High.
+    - **M1, fixed:** an uncertain outcome was only the tab's displayed error, so a later error or save cleared it. It is now a sticky flag that only a confirmed reload or closing the tab clears. While it is set, Save refuses with the reference's text and no file enters a preview.
+    - **Explicit opens:** the Explorer's and Quick Open's opens now open the file as itself and refuse a symbolic link or junction at the leaf before anything behind it is opened. Cloud files are still reopened through their filter.
+    - **Lows, fixed:**
+      - linear span arithmetic;
+      - a temporary that could not be removed is reported as unconfirmed;
+      - Edit or the window close is checked again after a wait;
+      - escaped lone surrogates in `tools.json` decode to U+FFFD, as the reference's parser accepts them;
+      - an explicit containment check before each write;
+      - tests for a hard link added after the preview and for a read-only target.
+    - **Recorded for later:** the target held without write sharing across the rename, and the rename made relative to the pinned folder handle (new FFI).
+  - **Interrupting:** as in the reference, "Interromper após este arquivo" lets the file in flight finish.
+  - **Visual:** the contents of "Substituir ocorrências", its buttons included, use the muted text colour, as in the reference.
+
 ## [0.1.0-alpha.117] — 2026-11-30
 
 - **Native host: project search, Quick Open and the shared floating windows (D2c-1, #75).** No new crate: `regex` (already adopted for GeppUI's find) also serves `geppio-core`'s escaped literal matcher, as approved with the 117–121 plan.

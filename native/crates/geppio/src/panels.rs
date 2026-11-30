@@ -1255,8 +1255,7 @@ impl Workbench {
                         demo(this, &text, cx)
                     })),
             )
-            // The shared views' windows (`openWindow`); the reports window is shown and
-            // unavailable until the project reports exist.
+            // The shared views' windows (`openWindow`).
             .child(
                 menu_item("project-git-window", geppio_core::git::OPEN_WINDOW)
                     .icon("git")
@@ -1280,9 +1279,16 @@ impl Workbench {
                 })),
             )
             .child(
-                menu_item("project-tools-window", "Abrir relatórios do projeto")
-                    .icon("document-chart-bar")
-                    .disabled(true),
+                menu_item(
+                    "project-tools-window",
+                    geppio_core::workspace_tools::texts::OPEN_WINDOW,
+                )
+                .icon("document-chart-bar")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    let opener = this.triggers.more.clone();
+                    this.floating_open(crate::floating::Kind::Tools, Some(opener), cx);
+                })),
             )
             .into_any_element()
     }

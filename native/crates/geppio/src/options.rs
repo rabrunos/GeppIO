@@ -24,6 +24,10 @@ pub struct Options {
     pub script: Option<Script>,
     /// JSON-lines trace file (inside the test profile).
     pub trace: Option<PathBuf>,
+    /// Milliseconds each file of a filtered replacement holds its document transaction
+    /// before its checks and write (`GEPPIO_NATIVE_TEST_REPLACE_HOLD`, at most 5,000): the
+    /// flows' deterministic "in flight" window, as the reference's smoke holds its write.
+    pub replace_hold: Option<u64>,
     /// `--geppio-demo-fixtures`: the demonstration widgets. Without it the first run is
     /// empty and stored demo widgets are retired, as in the reference, which keeps the demos
     /// for its test profiles only.
@@ -275,6 +279,9 @@ impl Options {
                 .as_deref()
                 .and_then(trace_name)
                 .map(|name| test_profile.join(name)),
+            replace_hold: get("GEPPIO_NATIVE_TEST_REPLACE_HOLD")
+                .and_then(|v| v.parse().ok())
+                .filter(|ms: &u64| (1..=5000).contains(ms)),
             profile: Some(test_profile),
             demo_fixtures: false,
         }
@@ -379,9 +386,14 @@ mod tests {
             env(&[
                 ("APPDATA", r"C:\Users\x\AppData\Roaming"),
                 ("GEPPIO_NATIVE_TEST_SCRIPT", "theme"),
+                ("GEPPIO_NATIVE_TEST_REPLACE_HOLD", "900"),
             ]),
             temp,
             identity,
+        );
+        assert_eq!(
+            owner.replace_hold, None,
+            "the replacement hold needs a test profile"
         );
         assert_eq!(
             owner.profile.unwrap(),
@@ -412,10 +424,12 @@ mod tests {
                 ("GEPPIO_NATIVE_TEST_FREEZE", "collapse@0.5"),
                 ("GEPPIO_NATIVE_TEST_SCRIPT", "peek"),
                 ("GEPPIO_NATIVE_TEST_TRACE", "trace.jsonl"),
+                ("GEPPIO_NATIVE_TEST_REPLACE_HOLD", "900"),
             ]),
             temp,
             identity,
         );
+        assert_eq!(test.replace_hold, Some(900));
         assert_eq!(test.zoom, 1.25);
         assert_eq!(test.size, Some((1280.0, 800.0)));
         assert_eq!(test.freeze, Some((Freeze::Collapse, 0.5)));

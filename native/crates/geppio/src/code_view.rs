@@ -9,8 +9,8 @@
 //! Each panel sits exactly on the Workbench region port it replaces. The Search activity is
 //! the live "Busca no projeto" panel ([`crate::search_view`]), the Git activity the live
 //! "Alterações Git" panel ([`crate::git_view`]); the rail's Quick Open opens
-//! [`crate::quick_open_view`]. The reports window comes with the project reports and is
-//! shown disabled.
+//! [`crate::quick_open_view`]; "Abrir relatórios do projeto" opens the reports window
+//! ([`crate::tools_view`]).
 use geppio_core::apps::code::CodeActivity;
 use geppui::{Metrics, Rect, Theme, icon_button};
 use gpui::{
@@ -80,8 +80,7 @@ impl Workbench {
             .into_any_element();
         let search = activity(CodeActivity::Search, "magnifying-glass", 32.0, 20.0);
         let git = activity(CodeActivity::Git, "git", 32.0, 20.0);
-        // Quick Open (`QuickOpenControl`); the reports window needs the project reports:
-        // shown, not available.
+        // Quick Open (`QuickOpenControl`), then the reports window.
         let quick_open = icon_button("code-quick-open", "document-magnifying-glass")
             .label(geppio_core::search::quick_open::LABEL)
             .color(t.text_muted)
@@ -91,15 +90,7 @@ impl Workbench {
                     geppui::button::registered_focus(&SharedString::from("code-quick-open"), cx);
                 this.quick_open_show(Some(opener), cx);
             }));
-        let tools = [
-            quick_open,
-            search,
-            git,
-            icon_button("code-tools-window", "document-chart-bar")
-                .label("Abrir relatórios do projeto")
-                .color(t.text_muted)
-                .disabled(true),
-        ];
+        let tools = [quick_open, search, git, self.tools_rail_button(t, cx)];
         let column_h = 18.0 + tools.len() as f32 * BAR_PITCH - (BAR_PITCH - 32.0);
         let buttons = tools
             .into_iter()
