@@ -2,6 +2,41 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.117] — 2026-11-30
+
+- **Native host: project search, Quick Open and the shared floating windows (D2c-1, #75).** No new crate: `regex` (already adopted for GeppUI's find) also serves `geppio-core`'s escaped literal matcher, as approved with the 117–121 plan.
+  - **`geppio-core::search` (pure, no I/O):**
+    - the reference's budgets, excluded folders, query and filter validation and texts;
+    - literal matching with `(?i)` simple case folding, CR/LF/CRLF line ends, UTF-16 columns and 240-unit snippets that never split a surrogate pair;
+    - the traversal over an injected file system, in the reference's order, with the depth, child and visited limits; links, junctions, reparse points and multiply linked files are skipped and counted;
+    - result pages (100 matches, 128 KiB), the serialized match and inventory budgets, and the Quick Open ranking in UTF-16 order.
+  - **Reads (`search_fs.rs`):**
+    - every path goes through the Explorer's identity chain, and directory entries are classified without following them;
+    - a read refuses reparse points and offline content, opens the object itself and requires the handle to match the frozen identity;
+    - it reads exactly the inspected size within the 1 MiB file and 32 MiB scan budgets, decodes strict UTF-8 after a BOM and rechecks stamps, size and chain afterwards;
+    - nothing is ever written.
+  - **"Busca no projeto":**
+    - the Code activity panel and its floating window share one session: query, "Diferenciar maiúsculas e minúsculas", "Filtrar arquivos", "Buscar"/"Cancelar busca", "Pastas excluídas", the status and the results;
+    - a result opens through the document transaction and selects the match only when the tab still equals the scanned file; otherwise the reference's notice keeps the tab;
+    - a changed root or an Explorer write revokes the results;
+    - "Substituir ocorrências" stays unavailable until 118.
+  - **Quick Open** ("Abrir arquivo do projeto…", Ctrl+P in the Code shell):
+    - the reference's blockers, ranking, arrow keys, Enter and Escape;
+    - an open checks the inventoried identity before and after the read.
+  - **Floating windows (`floating.rs`):**
+    - one manager for the shared views: Git and Search now, reports in 118;
+    - one window per kind, a raise-on-focus stack and start offsets of −70·k, +54·k;
+    - the title drag, "Mover janela", Escape and the focus return to the opener;
+    - the Workbench project menu opens the search window.
+  - **Tests:** validation, case folding, line ends, BOM, UTF-16 columns, snippets, every budget and reason, pages, cancel and revocation, ranking, plus Windows tests on temporary folders (junction and hard link skipped, stale match, root replacement, `.git` root refused, inventory open by identity).
+  - **Independent security review:** no High.
+    - **M1, fixed:** an open read the file before checking the handle. Document reads now authorize a handle first, as the reference's `authorize` does. Its stamp must equal the path's and its identity must be the chain's leaf before a byte is read. The path's stamp is taken before and after the final chain check.
+    - **Grant-bound reads:** the Explorer's open, a search result and Quick Open read through the grant's frozen chain, so another object at the path is stale. A search result is also opened as itself and must be local, like the scan. An explicit open of a listed file still opens a cloud placeholder, as in the reference.
+    - **Lows, fixed:** identification-only security quality of service on reads; jobs revoked when a close starts; one scanner per window; an open tab reused only when it is the scanned file; opens tied to their job and root; host tests that fail on setup errors.
+    - **Recorded for later:** handle-based canonical spelling and folder listing need new FFI.
+- **Test trace:** the project search is `projectSearch`, beside the catalog's `search` filter.
+- **GeppUI:** `Disclosure` can be disabled, and the scroll area gains an `overflow: auto` gutter.
+
 ## [0.1.0-alpha.116] — 2026-11-29
 
 - **Native host: Git (D2b, #75).** One new crate: `similar =3.2.1` in `geppio-core` (only its `std` feature, no I/O; adoption record on #75).

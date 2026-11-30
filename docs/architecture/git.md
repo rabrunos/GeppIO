@@ -28,8 +28,8 @@ opens, on "Atualizar", after a confirmed index action and after an Explorer refr
 a document save, waiting for the Explorer, the documents and Edit; there is no watcher.
 "Comparação Git" is a read-only dialog with Monaco's diff colours in both themes; Escape closes
 it and focus returns to its row. Known differences: no syntax colouring and no horizontal
-scrolling in the comparison, and the project menu's search and reports windows stay
-unavailable.
+scrolling in the comparison, and the project menu's reports window stays unavailable. Since
+alpha.117 the window is one of the shared floating windows ([Search](search.md#native-host--alpha117)).
 
 ## First-parent history — alpha.67
 

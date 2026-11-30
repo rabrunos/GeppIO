@@ -26,7 +26,7 @@ const directions: Record<string, string[]> = {
 const nativeDirections: Record<string, string[]> = {
   'geppui-board': [],
   geppui: ['gpui', 'geppui-board', 'regex'],
-  'geppio-core': ['serde', 'serde_json', 'geppui-board', 'similar'],
+  'geppio-core': ['serde', 'serde_json', 'geppui-board', 'similar', 'regex'],
   geppio: ['geppui', 'geppio-core', 'gpui', 'gpui_platform', 'serde', 'serde_json', 'alacritty_terminal'],
   'geppui-consumer': ['geppui', 'gpui', 'gpui_platform']
 }

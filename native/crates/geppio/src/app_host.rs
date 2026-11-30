@@ -116,6 +116,7 @@ impl Workbench {
             || library.mapping.is_some()
             || library.import.is_some()
             || self.explorer.form.is_some()
+            || self.quick_open.visible
     }
 
     /// `selectExperience`: a refused change explains itself in the toast; a change closes the

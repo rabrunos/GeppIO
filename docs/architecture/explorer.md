@@ -152,7 +152,9 @@ difference); its "denied" message is kept verbatim. A confirmed new file takes t
 instead of opening. A write whose destination or parent is an open document's file refuses
 with the reference's "vínculo ativo" message. Renaming an open document's file is the rename
 binding: the document follows its file to the new name ([Documents](documents.md)). A file
-row's click or Enter opens the file in the native editor through the grant.
+row's click or Enter opens the file in the native editor through the grant: the read is bound to
+the node's frozen chain, so its handle must be the listed object before a byte is read. As in the
+reference, a listed file that is not local (a cloud placeholder, for example) still opens.
 
 The Explorer widget can be maximized over Main. The reference's 2px backdrop blur becomes
 the floating Sidebar's tint, because GPUI has no backdrop blur.

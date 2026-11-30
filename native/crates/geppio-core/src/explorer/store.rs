@@ -229,6 +229,21 @@ impl DirectoryStore {
         Ok(node.path.clone())
     }
 
+    /// The native path and frozen identity chain of a held, revalidated file node: a read
+    /// through the grant checks its handle against the chain's leaf.
+    pub fn file_evidence(
+        &self,
+        root: NodeId,
+        id: NodeId,
+        fs: &mut impl ExplorerFs,
+    ) -> Result<(String, String), ExplorerError> {
+        let node = self.target(root, id, fs)?;
+        if node.kind != NodeKind::File {
+            return Err(ExplorerError::Unsupported);
+        }
+        Ok((node.path.clone(), node.chain.clone()))
+    }
+
     /// The revalidated native path of the selected root (`folder`), for host-side owners.
     pub fn folder(&self, root: NodeId, fs: &mut impl ExplorerFs) -> Result<String, ExplorerError> {
         Ok(self.target(root, root, fs)?.path.clone())

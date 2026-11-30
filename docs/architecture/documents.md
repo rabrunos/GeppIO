@@ -271,6 +271,18 @@ groups, recovery, dialog texts, status labels); the differential fixtures `docum
 `groups.json` and `recovery.json` replay them against the TypeScript runtime. Paths stay in the
 host's evidence map; the registry, the UI and the test trace see names and `parent/name` labels.
 
+**Reads.** `native/crates/geppio/src/document_fs.rs` reads a file through its identity chain
+(`inspectExplorerPath`), the size cap and a handle whose stamp equals the path's and whose identity
+is the chain's leaf before a byte is read (the reference's `authorize`); the read is sized from that
+handle and opened with an identification-only security quality of service. Afterwards the handle's
+stamp, the size and decoding are checked, and the path's stamp is taken before and after the final
+chain check. A read bound to a grant's frozen chain (the Explorer's open, project search and Quick
+Open) requires that chain, and another leaf object makes it stale. A search result's read also
+opens the object at the path as itself and refuses a file that is not local (a reparse point,
+offline or recall-on-access content), as the scan that matched it did; an explicit open of a
+listed file (the Explorer, Quick Open) opens such a file, as the reference does. Refusal texts are
+unchanged.
+
 A model change may carry several edits (multiple cursors, Replace All, their undo and redo). They
 never overlap, come in descending order and are read in the text before the change; the host
 applies them together to the exact draft, as `applyDocumentChanges` does, so inserted breaks take

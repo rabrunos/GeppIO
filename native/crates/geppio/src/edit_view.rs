@@ -29,6 +29,7 @@ use crate::edit::{
     Flight, FocusRequest, GestureKind, UiGesture, area, flips_between, region, zone_index,
 };
 use crate::edit_chrome::{self, BannerActions};
+use crate::search_view::Surface;
 use crate::widgets::{self, Properties};
 use crate::workbench::Workbench;
 
@@ -2910,17 +2911,51 @@ impl Workbench {
             ("field:plugin-search", &self.panels.plugin_search),
             ("field:rename", &self.panels.rename_field),
             ("field:name", &self.name_field),
-            ("field:code-search", &self.apps.ui.query),
-            ("field:code-search-path", &self.apps.ui.filter_path),
+            (
+                "field:code-search",
+                &self.search.fields(Surface::Panel).query,
+            ),
+            (
+                "field:code-search-path",
+                &self.search.fields(Surface::Panel).path,
+            ),
             (
                 "field:code-search-extensions",
-                &self.apps.ui.filter_extensions,
+                &self.search.fields(Surface::Panel).extensions,
             ),
+            (
+                "field:window-search",
+                &self.search.fields(Surface::Window).query,
+            ),
+            (
+                "field:window-search-path",
+                &self.search.fields(Surface::Window).path,
+            ),
+            (
+                "field:window-search-extensions",
+                &self.search.fields(Surface::Window).extensions,
+            ),
+            ("field:quick-open", &self.quick_open.field),
         ];
-        fields
+        if let Some(name) = fields
             .iter()
             .find(|(_, f)| f.read(cx).is_focused(window))
             .map(|(name, _)| (*name).to_owned())
+        {
+            return Some(name);
+        }
+        // The documents' editor views and the terminal (no registered id of their own).
+        if self
+            .documents
+            .active_editor()
+            .is_some_and(|e| e.read(cx).is_focused(window))
+        {
+            return Some("editor".to_owned());
+        }
+        if self.terminal.read(cx).focus.is_focused(window) {
+            return Some("terminal".to_owned());
+        }
+        None
     }
 
     /// The edit state for the automated flows (`GEPPIO_NATIVE_TEST_TRACE` only).
@@ -3088,6 +3123,10 @@ impl Workbench {
         state["maximized"] = serde_json::json!(self.maximized_surface());
         // Git: repository, branch, counts, mode and the floating window (names only).
         state["git"] = self.trace_git();
+        // The project search, Quick Open and the floating windows' stack (names only).
+        state["projectSearch"] = self.trace_search();
+        state["quickOpen"] = self.trace_quick_open(window, cx);
+        state["windows"] = self.trace_windows();
         state["maximizePhase"] = serde_json::json!(
             self.maximized_surface()
                 .and(self.maximize.state.state())

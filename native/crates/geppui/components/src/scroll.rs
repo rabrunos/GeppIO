@@ -3,7 +3,8 @@
 //! buttons (15×9px with a 5×3px triangle; 14%, hovered 36%, cannot scroll 8%).
 //! [`ScrollArea::thin`] reproduces Chromium's Windows `scrollbar-width: thin` used by widget
 //! contents: a 10px track that takes space only while the content overflows, a 6px thumb
-//! and end arrows. [`ScrollArea::both_axes`] scrolls horizontally too, with the same thin
+//! and end arrows; [`ScrollArea::auto_gutter`] gives the custom bar the same behaviour
+//! (`overflow: auto`). [`ScrollArea::both_axes`] scrolls horizontally too, with the same thin
 //! bars on the right and bottom edges.
 use gpui::{
     AnyElement, App, Bounds, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
@@ -22,6 +23,8 @@ pub struct ScrollArea {
     thumb: f32,
     arrows: bool,
     thin: bool,
+    /// The classic bar takes its gutter only while the content overflows (`overflow: auto`).
+    auto: bool,
     both: bool,
     /// Bars decided from known sizes (vertical, horizontal); otherwise from the last frame.
     bars: Option<(bool, bool)>,
@@ -41,6 +44,7 @@ pub fn scroll_area(id: impl Into<SharedString>, handle: &ScrollHandle) -> Scroll
         thumb: 5.0,
         arrows: true,
         thin: false,
+        auto: false,
         both: false,
         bars: None,
         locked: false,
@@ -87,6 +91,12 @@ impl ScrollArea {
     }
     pub fn arrows(mut self, arrows: bool) -> Self {
         self.arrows = arrows;
+        self
+    }
+    /// The custom bar of an `overflow: auto` box: no gutter and no bar until the content
+    /// overflows (read from the previous frame), like the thin platform bar.
+    pub fn auto_gutter(mut self) -> Self {
+        self.auto = true;
         self
     }
     /// Chromium's thin platform scrollbar (widget contents).
@@ -168,6 +178,7 @@ struct Paint {
     thumb: f32,
     arrows: bool,
     thin: bool,
+    auto: bool,
     track_color: Hsla,
     thumb_color: Hsla,
     arrow_color: Hsla,
@@ -197,7 +208,7 @@ fn paint_scrollbar(p: &Paint, handle: &ScrollHandle, axis: Axis, corner: f32, wi
             -f32::from(handle.offset().x),
         )
     };
-    if p.thin && max <= 0.5 {
+    if (p.thin || p.auto) && max <= 0.5 {
         return;
     }
     let content = viewport + max;
@@ -300,7 +311,7 @@ impl RenderOnce for ScrollArea {
         // The thin platform scrollbar takes space only while the content overflows (read from the
         // previous frame); the reference Sidebar gutter is stable.
         let (reserve, reserve_x) = self.bars.unwrap_or((
-            !self.thin || f32::from(self.handle.max_offset().y) > 0.5,
+            !(self.thin || self.auto) || f32::from(self.handle.max_offset().y) > 0.5,
             false,
         ));
         let bars = self.bars;
@@ -312,6 +323,7 @@ impl RenderOnce for ScrollArea {
             thumb: self.thumb,
             arrows: self.arrows,
             thin: self.thin,
+            auto: self.auto,
             track_color: t.thin_track,
             thumb_color: if self.thin {
                 t.thin_thumb

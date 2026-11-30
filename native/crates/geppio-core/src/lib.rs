@@ -35,6 +35,9 @@ pub mod geometry;
 pub mod git;
 pub mod json;
 pub mod layout;
+/// Project search and Quick Open: budgets, matching, the traversal over an injected file
+/// system, the jobs, the ranking and the texts.
+pub mod search;
 pub mod shell;
 /// The first-party terminal: phases, labels, budgets, launch configuration and keys.
 pub mod terminal;

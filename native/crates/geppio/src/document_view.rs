@@ -1293,14 +1293,14 @@ impl Workbench {
 
     // ---- operations ------------------------------------------------------------------------
 
-    fn document_begin(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn document_begin(&mut self, cx: &mut Context<Self>) {
         self.documents.busy = true;
         self.documents.notice = None;
         self.document_sync_editing(cx);
         cx.notify();
     }
 
-    fn document_end(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn document_end(&mut self, cx: &mut Context<Self>) {
         self.documents.busy = false;
         self.document_sync_editing(cx);
         cx.notify();
@@ -1473,6 +1473,87 @@ impl Workbench {
         self.document_editor(id, &decoded.text, cx);
         self.documents_view(Some(id), cx);
         self.documents_changed(cx);
+        true
+    }
+
+    /// A file the project search or Quick Open read through the grant, taken into the
+    /// registry like [`Self::document_adopt`]. An open document at the same path keeps its
+    /// model, draft and undo history and becomes active only when [`reuse_tab`] accepts it:
+    /// for a search match (`witness`) its saved evidence must be the scanned file, for Quick
+    /// Open the same file. Returns the document, or the refusal's message (a stale match or
+    /// file, the eight-tab and byte limits).
+    pub(crate) fn document_adopt_found(
+        &mut self,
+        opened: Opened,
+        location: Option<Location>,
+        witness: Option<&crate::search_fs::Witness>,
+        cx: &mut Context<Self>,
+    ) -> Result<DocumentId, String> {
+        let path = opened.evidence.path.to_lowercase();
+        let existing = self
+            .documents
+            .evidence
+            .iter()
+            .find(|(_, e)| e.path.to_lowercase() == path)
+            .map(|(id, e)| (*id, e.clone()));
+        if let Some((id, held)) = existing {
+            reuse_tab(&held, &opened.evidence, witness)?;
+            self.documents.registry.activate(id);
+            self.documents_view(Some(id), cx);
+            return Ok(id);
+        }
+        if let Err(code) = self.documents.registry.admit(opened.evidence.bytes.len()) {
+            return Err(code.message().to_owned());
+        }
+        let Opened {
+            evidence,
+            decoded,
+            name,
+            label,
+        } = opened;
+        let id =
+            self.documents
+                .registry
+                .open(name, label, location, decoded.text.clone(), decoded.bom);
+        self.documents.evidence.insert(id, evidence);
+        self.document_editor(id, &decoded.text, cx);
+        self.documents_view(Some(id), cx);
+        self.documents_changed(cx);
+        Ok(id)
+    }
+
+    /// `revealMatch`: selects `line:column` (UTF-16, from 1) and `length` units in the
+    /// focused group's view of `id` and centres it, only while `id` is the session's
+    /// document, its draft equals the saved text and the model shows it. The editor takes
+    /// the focus at the next frame.
+    pub(crate) fn document_reveal(
+        &mut self,
+        id: DocumentId,
+        (line, column, length): (usize, usize, usize),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(document) = self.documents.registry.get(id) else {
+            return false;
+        };
+        if self.documents.current_id() != Some(id) || document.dirty() {
+            return false;
+        }
+        let expected = editor_text(&document.draft).into_owned();
+        let Some(editor) = self.documents.active_editor().cloned() else {
+            return false;
+        };
+        let range = {
+            let model = editor.read(cx).text();
+            if *model != *expected {
+                return false;
+            }
+            model_range(&model, line, column, length)
+        };
+        let Some(range) = range else {
+            return false;
+        };
+        editor.update(cx, |e, cx| e.reveal_range(range, cx));
+        self.pending_handle_focus = Some(editor.focus_handle(cx));
         true
     }
 
@@ -1808,6 +1889,9 @@ impl Workbench {
         {
             return false;
         }
+        // The close begins: the search and the Quick Open inventory are revoked and Quick
+        // Open closes.
+        self.project_jobs_revoke(cx);
         self.explorer_remember_window(window);
         if self.documents.close_resolved || !self.documents.registry.any_dirty() {
             // The copies go first; their end resumes the close.
@@ -2859,6 +2943,11 @@ impl Workbench {
                 "ratio": g.ratio,
             },
             "find": editor.as_ref().map(|e| if e.is_find_open() { "open" } else { "closed" }),
+            // The primary selection as UTF-16 offsets in the model (anchor, head).
+            "selection": editor.as_ref().map(|e| {
+                let (anchor, head) = e.selection_utf16();
+                [anchor, head]
+            }),
             "status": {
                 "state": state.label(),
                 "cursor": cursor.map(|p| status::cursor_label(status::CursorPosition { line: p.line, column: p.column })),
@@ -2868,6 +2957,59 @@ impl Workbench {
             },
         })
     }
+}
+
+/// Whether an open tab at an opened file's path may take that file (`select`'s reuse): never
+/// by path alone. A search match (`witness`) needs the tab's saved evidence to be the scanned
+/// file (same object, stamp, size and digest), otherwise the result is stale; Quick Open
+/// (`reuse: 'file-identity'`) needs the same object through the same chain.
+fn reuse_tab(
+    held: &Evidence,
+    opened: &Evidence,
+    witness: Option<&crate::search_fs::Witness>,
+) -> Result<(), String> {
+    let same_object = document_fs::same_file(held.stamp.identity, opened.stamp.identity);
+    match witness {
+        Some(w) => {
+            let scanned = same_object
+                && held.stamp == w.stamp
+                && held.size == w.size
+                && geppio_core::digest::sha256(&held.bytes) == w.digest;
+            if scanned {
+                Ok(())
+            } else {
+                Err(geppio_core::search::texts::STALE_RESULT.to_owned())
+            }
+        }
+        None if same_object && held.chain == opened.chain => Ok(()),
+        None => Err(DocumentError::Stale.message().to_owned()),
+    }
+}
+
+/// The byte range of `line:column` and `length` UTF-16 units in an LF model (Monaco's
+/// `Range(line, column, line, column + length)` within `getLineMaxColumn`).
+fn model_range(
+    model: &str,
+    line: usize,
+    column: usize,
+    length: usize,
+) -> Option<std::ops::Range<usize>> {
+    if line == 0 || column == 0 || length == 0 {
+        return None;
+    }
+    let start = if line == 1 {
+        0
+    } else {
+        model.match_indices('\n').nth(line - 2)?.0 + 1
+    };
+    let text = &model[start..];
+    let text = &text[..text.find('\n').unwrap_or(text.len())];
+    if column + length > text.encode_utf16().count() + 1 {
+        return None;
+    }
+    let from = geppio_core::search::text::utf16_to_byte(text, column - 1);
+    let to = geppio_core::search::text::utf16_to_byte(text, column - 1 + length);
+    Some(start + from..start + to)
 }
 
 /// `.file-editor-empty` without a document.
@@ -2902,6 +3044,74 @@ fn empty_state(m: Metrics) -> Div {
 mod tests {
     use super::*;
     use geppui::editor::TextEdit;
+
+    /// An evidence for `bytes` on object `index`, changed at `change`.
+    fn evidence(index: u64, change: u64, bytes: &[u8]) -> Evidence {
+        Evidence {
+            path: r"C:\p\a.txt".to_owned(),
+            chain: format!("1:{index}:5/1:2:3"),
+            stamp: crate::platform::Stamp {
+                identity: crate::platform::Identity {
+                    volume_serial: 1,
+                    file_index: index,
+                    creation_time: 5,
+                    links: 1,
+                },
+                attributes: 0x20,
+                change_time: change,
+            },
+            size: bytes.len() as u64,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_open_tab_takes_a_found_file_only_when_it_is_the_same() {
+        let held = evidence(7, 100, b"valor");
+        let witness = |e: &Evidence| crate::search_fs::Witness {
+            stamp: e.stamp,
+            size: e.size,
+            digest: geppio_core::digest::sha256(&e.bytes),
+        };
+        // A search match: the tab's saved evidence is the scanned file.
+        assert_eq!(reuse_tab(&held, &held, Some(&witness(&held))), Ok(()));
+        // The file changed on disk since the tab read it, or another object took the path.
+        let changed = evidence(7, 101, b"VALOR");
+        assert_eq!(
+            reuse_tab(&held, &changed, Some(&witness(&changed))),
+            Err(geppio_core::search::texts::STALE_RESULT.to_owned())
+        );
+        let other = evidence(8, 100, b"valor");
+        assert_eq!(
+            reuse_tab(&held, &other, Some(&witness(&other))),
+            Err(geppio_core::search::texts::STALE_RESULT.to_owned())
+        );
+        // Quick Open: the same object through the same chain, whatever its content now.
+        assert_eq!(reuse_tab(&held, &changed, None), Ok(()));
+        assert_eq!(
+            reuse_tab(&held, &other, None),
+            Err(DocumentError::Stale.message().to_owned())
+        );
+    }
+
+    #[test]
+    fn match_ranges_follow_monaco_columns() {
+        let model = "import { valor }
+
+export function main() {
+  return valor * 2
+}
+";
+        assert_eq!(model_range(model, 4, 10, 5), Some(52..57));
+        assert_eq!(&model[52..57], "valor");
+        assert_eq!(model_range(model, 1, 10, 5), Some(9..14));
+        // Past the line's end, a missing line or empty values select nothing.
+        assert_eq!(model_range(model, 1, 14, 5), None);
+        assert_eq!(model_range(model, 9, 1, 1), None);
+        assert_eq!(model_range(model, 1, 0, 1), None);
+        // UTF-16 columns.
+        assert_eq!(model_range("😀é valor", 1, 5, 5), Some(7..12));
+    }
 
     #[test]
     fn picked_paths_are_plain_drive_paths() {

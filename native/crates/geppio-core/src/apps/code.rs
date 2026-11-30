@@ -189,78 +189,17 @@ pub fn terminal_title(label: &str, error: Option<&str>) -> String {
 // ---- project search policy (`shared/search.ts`, `shared/search-replacement.ts`) ----------
 
 /// `SEARCH_LIMITS.query` in UTF-16 code units.
-pub const SEARCH_QUERY_LIMIT: usize = 256;
+pub const SEARCH_QUERY_LIMIT: usize = crate::search::SEARCH_LIMITS.query;
 /// `validSearchFilters` limits in UTF-16 code units.
-pub const SEARCH_PATH_LIMIT: usize = 512;
-pub const SEARCH_EXTENSIONS_LIMIT: usize = 128;
+pub const SEARCH_PATH_LIMIT: usize = crate::search::PATH_LIMIT;
+pub const SEARCH_EXTENSIONS_LIMIT: usize = crate::search::EXTENSIONS_LIMIT;
 /// Folders the project search never enters, besides `.git`.
-pub const SEARCH_EXCLUDED_DIRECTORIES: &[&str] = &[
-    "node_modules",
-    "vendor",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    "out",
-    "coverage",
-];
-
-/// The "Pastas excluídas" list: `.git` and the excluded folders.
-pub fn excluded_directories() -> String {
-    std::iter::once(".git")
-        .chain(SEARCH_EXCLUDED_DIRECTORIES.iter().copied())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// `validSearchQuery`: 1..=256 UTF-16 units on one line, without control characters.
-pub fn valid_search_query(query: &str) -> bool {
-    let len = utf16_len(query);
-    len > 0
-        && len <= SEARCH_QUERY_LIMIT
-        && !query
-            .chars()
-            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
-}
-
-/// `validSearchFilters`: a literal relative path (a trailing `/` for folders, at most 32
-/// segments, no `.`/`..` or Windows-reserved characters) and up to 12 comma-separated
-/// extensions without dots.
-pub fn valid_search_filters(path: &str, extensions: &str) -> bool {
-    if utf16_len(path) > SEARCH_PATH_LIMIT || utf16_len(extensions) > SEARCH_EXTENSIONS_LIMIT {
-        return false;
-    }
-    let path_ok = path.is_empty() || {
-        let trimmed = path.strip_suffix('/').unwrap_or(path);
-        let parts: Vec<&str> = trimmed.split('/').collect();
-        parts.len() <= 32
-            && parts.iter().all(|part| {
-                !part.is_empty()
-                    && *part != "."
-                    && *part != ".."
-                    && !part.chars().any(|c| {
-                        matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-                            || c.is_control()
-                    })
-            })
-    };
-    let extensions_ok = extensions.is_empty() || {
-        let list: Vec<&str> = extensions.split(',').collect();
-        list.len() <= 12
-            && list.iter().all(|ext| {
-                let ext = ext.trim();
-                (1..=16).contains(&ext.len())
-                    && ext
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            })
-    };
-    path_ok && extensions_ok
-}
+pub use crate::search::EXCLUDED_DIRECTORIES as SEARCH_EXCLUDED_DIRECTORIES;
+/// The "Pastas excluídas" list, `validSearchQuery` and `validSearchFilters`
+/// ([`crate::search`]).
+pub use crate::search::{
+    excluded_directories, valid_filters as valid_search_filters, valid_query as valid_search_query,
+};
 
 #[cfg(test)]
 mod tests {

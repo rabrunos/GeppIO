@@ -83,12 +83,20 @@ pub struct Workbench {
     pub(crate) terminal: Entity<crate::terminal_view::Terminal>,
     /// "Alterações Git": the session shared by the Git activity, the widget and the window.
     pub(crate) git: crate::git_view::GitUi,
+    /// "Busca no projeto": the session shared by the Search activity and its window.
+    pub(crate) search: crate::search_view::SearchUi,
+    /// Quick Open ("Abrir arquivo do projeto").
+    pub(crate) quick_open: crate::quick_open_view::QuickOpenUi,
+    /// The shared floating windows (Git, Search).
+    pub(crate) floating: crate::floating::Floating,
     /// The maximized Main surface (presentation only).
     pub(crate) maximize: crate::maximize_view::MaximizeUi,
     /// Header triggers, which regain focus when their panel closes.
     pub(crate) triggers: Triggers,
     /// A text field to focus at the next render.
     pub(crate) pending_text_focus: Option<Entity<TextField>>,
+    /// A control to focus at the next render (the editor after a search or Quick Open).
+    pub(crate) pending_handle_focus: Option<FocusHandle>,
     peek_timer: Option<Task<()>>,
     splitter: Option<SplitterDrag>,
     splitter_hover: [Transition; 2],
@@ -336,6 +344,9 @@ impl Workbench {
             ),
             terminal,
             git: crate::git_view::GitUi::new(),
+            search: crate::search_view::SearchUi::new(cx),
+            quick_open: crate::quick_open_view::QuickOpenUi::new(cx),
+            floating: Default::default(),
             maximize: Default::default(),
             triggers: Triggers {
                 plugins: cx.focus_handle(),
@@ -345,6 +356,7 @@ impl Workbench {
                 project: cx.focus_handle().tab_stop(true),
             },
             pending_text_focus: None,
+            pending_handle_focus: None,
             peek_timer: None,
             splitter: None,
             splitter_hover: [Transition::new(0.0), Transition::new(0.0)],
@@ -881,6 +893,14 @@ impl Workbench {
                 self.removing = None;
                 cx.notify();
             }
+            return;
+        }
+        // Keys inside Quick Open stay there: Escape closes it.
+        if self.quick_open_key(event, window, cx) {
+            return;
+        }
+        // Ctrl+P opens Quick Open from the GeppIO Code shell.
+        if self.quick_open_shortcut(event, window, cx) {
             return;
         }
         // Escape first closes the presentation menu (`popover="auto"` closes wherever focus
@@ -1875,6 +1895,9 @@ impl Render for Workbench {
             let handle = gpui::Focusable::focus_handle(&field, cx);
             window.focus(&handle, cx);
         }
+        if let Some(handle) = self.pending_handle_focus.take() {
+            window.focus(&handle, cx);
+        }
         // A Git query waits for the Explorer, the documents and Edit: once they settled,
         // the deferred one starts.
         if self.git_wants_drain() {
@@ -2274,14 +2297,16 @@ impl Render for Workbench {
         // Splitters stay usable in Edit (resize without collapsing).
         layers.extend(splitters);
         layers.push(self.status_bar(&c, &s, cx).into_any_element());
-        // The floating Git window, over the work area and under the menus and dialogs.
-        if let Some(floating) = self.git_window_layer(m, t, window, cx) {
-            layers.push(floating);
-        }
+        // The floating windows, over the work area and under the menus and dialogs.
+        let windows = self.floating_layers(m, t, window, cx);
+        layers.extend(windows);
         layers.push(self.header(&c, cx).into_any_element());
         layers.extend(self.overlays(m, t, window, cx));
         if let Some(form) = self.explorer_form_dialog(m, t, window, cx) {
             layers.push(form);
+        }
+        if let Some(quick_open) = self.quick_open_dialog(m, t, window, cx) {
+            layers.push(quick_open);
         }
         if let Some(comparison) = self.git_comparison_dialog(m, t, cx) {
             layers.push(comparison);
@@ -2322,7 +2347,7 @@ impl Render for Workbench {
                 .into_any_element(),
             );
         }
-        if let Some(cover) = self.git_drag_cover(cx) {
+        if let Some(cover) = self.floating_drag_cover(cx) {
             layers.push(cover);
         }
         if self.automation.trace.is_some() {
@@ -2362,7 +2387,7 @@ impl Render for Workbench {
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     let pressed = e.pressed_button == Some(MouseButton::Left);
                     if !this.document_divider_move(pos, pressed, cx)
-                        && !this.git_window_move(pos, pressed, cx)
+                        && !this.floating_move(pos, pressed, cx)
                         && !this.pair_move(pos, pressed, cx)
                         && !this.swap_move(pos, pressed, cx)
                         && !this.panel_move(pos, pressed, cx)
@@ -2380,7 +2405,7 @@ impl Render for Workbench {
                     let m = this.metrics;
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     if !this.document_divider_up(cx)
-                        && !this.git_window_up(cx)
+                        && !this.floating_up(cx)
                         && !this.pair_up(pos, cx)
                         && !this.swap_up(pos, cx)
                         && !this.panel_up(pos, cx)
@@ -2400,7 +2425,7 @@ impl Render for Workbench {
                     let m = this.metrics;
                     let pos = (m.css(e.position.x), m.css(e.position.y));
                     if !this.document_divider_up(cx)
-                        && !this.git_window_up(cx)
+                        && !this.floating_up(cx)
                         && !this.pair_up(pos, cx)
                         && !this.swap_up(pos, cx)
                         && !this.panel_up(pos, cx)

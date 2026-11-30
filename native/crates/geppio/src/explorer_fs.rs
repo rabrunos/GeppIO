@@ -550,7 +550,8 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
     }
 }
 
-/// `explorer:open`: the grant's revalidated path, the document read, the grant checked
+/// `explorer:open`: the grant's revalidated path and frozen chain, the document read bound
+/// to that chain (its handle is the node's object before a byte is read), the grant checked
 /// again (`authorize`), and the names below the revalidated root.
 fn open_file(session: &ExplorerSession, store: &DirectoryStore, node: NodeId) -> FileOpen {
     let refused = |error: ExplorerError| (None, error.message().to_owned());
@@ -558,9 +559,11 @@ fn open_file(session: &ExplorerSession, store: &DirectoryStore, node: NodeId) ->
         .root()
         .map(|root| root.id)
         .ok_or_else(|| refused(ExplorerError::Stale))?;
-    let path = store.file(root, node, &mut HostFs).map_err(refused)?;
-    let opened =
-        crate::document_fs::open(&path).map_err(|code| (Some(code), code.message().to_owned()))?;
+    let (path, chain) = store
+        .file_evidence(root, node, &mut HostFs)
+        .map_err(refused)?;
+    let opened = crate::document_fs::open_granted(&path, &chain)
+        .map_err(|code| (Some(code), code.message().to_owned()))?;
     if store.file(root, node, &mut HostFs).map_err(refused)? != path {
         return Err(refused(ExplorerError::Stale));
     }
@@ -1075,6 +1078,52 @@ mod tests {
             children(&outcome),
             [("leia.txt".to_owned(), NodeKind::File)]
         );
+    }
+
+    /// A listed file opens through its node's frozen chain: once its folder is swapped for a
+    /// junction to another folder holding the same name, the open is refused and the other
+    /// file's bytes never reach a document.
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_file_never_opens_through_a_swapped_ancestor() {
+        let mut scratch = Scratch::new("open-swap").expect("scratch folder");
+        scratch.dir("sub");
+        std::fs::write(scratch.root.join(r"sub\a.txt"), b"valor").unwrap();
+        scratch.dir("out");
+        std::fs::write(scratch.root.join(r"out\a.txt"), b"SEGREDO").unwrap();
+        let outcome = select(&scratch, scratch.text(""));
+        assert!(
+            outcome.session.root().is_some(),
+            "the temp folder is grantable"
+        );
+        let sub = child(&outcome, "sub");
+        let listed = run(
+            Op::Toggle(sub, NodeKind::Directory),
+            outcome.session,
+            outcome.held,
+            &[scratch.root.with_extension("profile")],
+        );
+        let file = listed
+            .session
+            .children(sub)
+            .and_then(|nodes| nodes.iter().find(|n| n.name == "a.txt"))
+            .map(|n| n.id)
+            .expect("a.txt is listed");
+        let profile = [scratch.root.with_extension("profile")];
+        let open = |o: Outcome| run(Op::OpenFile(file), o.session, o.held, &profile);
+        let first = open(listed);
+        match &first.opened {
+            Some((_, Ok((opened, _)))) => assert_eq!(opened.decoded.text, "valor"),
+            _ => panic!("the listed file opens"),
+        }
+        std::fs::rename(scratch.root.join("sub"), scratch.root.join("sub-old")).unwrap();
+        assert!(scratch.junction("sub", "out"), "mklink /J must succeed");
+        let swapped = open(first);
+        match &swapped.opened {
+            Some((_, Err(_))) => {}
+            Some((_, Ok((opened, _)))) => panic!("opened {:?}", opened.decoded.text),
+            None => panic!("no open outcome"),
+        }
     }
 
     /// A junction is listed as a blocked entry and refused as an ancestor of a selection.

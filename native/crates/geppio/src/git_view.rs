@@ -28,11 +28,11 @@ use geppio_core::git::limits::{
     HISTORY_COMMITS, HISTORY_FILES, HISTORY_PAGE, HISTORY_PAGE_BYTES, HISTORY_RETAINED_BYTES, TEXT,
 };
 use geppio_core::git::{self, GitComparison, GitError, GitFailure, GitStatus};
-use geppui::{Metrics, Theme, ThemeName, button, css_weight, dialog, icon_button, titled};
+use geppui::{Metrics, Theme, ThemeName, button, css_weight, dialog, titled};
 use gpui::{
     AnyElement, Context, Div, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 
 use crate::git_fs::{self, GitStore, Reply, Request, Root};
@@ -77,26 +77,6 @@ pub struct Shown {
     pub diff: Rc<SideBySide>,
 }
 
-/// The floating window ("Alterações Git"): its position while open, the keyboard move and
-/// a pointer drag, and the control that opened it.
-#[derive(Clone, Debug, Default)]
-pub struct FloatingGit {
-    /// The chosen position (layer CSS px); `None` is the initial placement.
-    pub position: Option<(f32, f32)>,
-    /// "Mover janela" is on: the position to restore on Escape.
-    pub move_origin: Option<(f32, f32)>,
-    /// A pointer drag.
-    drag: Option<Drag>,
-    /// The control focus returns to (the opener).
-    opener: Option<FocusHandle>,
-    /// Focus the close button at the next render.
-    focus_close: bool,
-}
-
-/// A pointer drag of the window's title: the frame's origin, the pointer's start and the
-/// position to restore on cancel.
-type Drag = ((f32, f32), (f32, f32), Option<(f32, f32)>);
-
 /// The session (`GitSession`) and its host-side store.
 pub struct GitUi {
     store: Option<GitStore>,
@@ -122,7 +102,6 @@ pub struct GitUi {
     writing: bool,
     writing_since: Option<Instant>,
     cancel: Arc<AtomicBool>,
-    pub window: Option<FloatingGit>,
     /// The comparison's opener and whether it was inside the floating window.
     trigger: Option<(SharedString, bool)>,
     scrolls: [ScrollHandle; 3],
@@ -170,7 +149,6 @@ impl GitUi {
             writing: false,
             writing_since: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            window: None,
             trigger: None,
             scrolls: Default::default(),
             diff_scroll: gpui::UniformListScrollHandle::new(),
@@ -212,53 +190,6 @@ impl GitUi {
         self.history_error = None;
     }
 }
-
-/// `fitFloatingFrame` on one axis: the size within 12px edges and the clamped start.
-fn floating_axis(available: f32, desired: f32, offset: Option<f32>, align_end: bool) -> (f32, f32) {
-    let edge = 12f32.min(available / 2.0);
-    let size = desired.min(available - 2.0 * edge);
-    let end = available - size - edge;
-    let start = offset.unwrap_or(if align_end { end - 20.0 } else { edge + 12.0 });
-    (start.min(end).max(edge), size)
-}
-
-/// `fitFloatingFrame(area, preferred, position)`: x, y, width, height in the layer.
-pub fn floating_bounds(
-    area: (f32, f32),
-    size: (f32, f32),
-    position: Option<(f32, f32)>,
-) -> (f32, f32, f32, f32) {
-    let (x, w) = floating_axis(area.0, size.0, position.map(|p| p.0), true);
-    let (y, h) = floating_axis(area.1, size.1, position.map(|p| p.1), false);
-    (x, y, w, h)
-}
-
-/// `moveWithArrow`: one pixel, or ten with Shift, within the same bounds.
-pub fn move_with_arrow(
-    key: &str,
-    shifted: bool,
-    origin: (f32, f32),
-    area: (f32, f32),
-    size: (f32, f32),
-) -> Option<(f32, f32)> {
-    let (dx, dy) = match key {
-        "left" => (-1.0, 0.0),
-        "right" => (1.0, 0.0),
-        "up" => (0.0, -1.0),
-        "down" => (0.0, 1.0),
-        _ => return None,
-    };
-    let step = if shifted { 10.0 } else { 1.0 };
-    let (x, y, _, _) = floating_bounds(
-        area,
-        size,
-        Some((origin.0 + step * dx, origin.1 + step * dy)),
-    );
-    Some((x, y))
-}
-
-/// The floating window's move hint.
-const MOVE_HINT: &str = "Use as setas para mover um pixel, ou dez com Shift. Enter confirma e Escape restaura a posição.";
 
 /// Monaco's diff colours: removed and inserted line and character backgrounds, as the
 /// reference's dialog paints them over the editor background.
@@ -847,13 +778,13 @@ impl Workbench {
             Some((id, from_window)) => {
                 if self.git_trigger_alive(id) {
                     Some(geppui::button::registered_focus(id, cx))
-                } else if *from_window && self.git.window.is_some() {
+                } else if *from_window && self.floating.is_open(crate::floating::Kind::Git) {
                     Some(geppui::button::registered_focus(
                         &SharedString::from("git-window-close"),
                         cx,
                     ))
                 } else {
-                    Some(self.git_fallback_focus(cx))
+                    Some(self.floating_fallback(crate::floating::Kind::Git, cx))
                 }
             }
             None => None,
@@ -887,16 +818,6 @@ impl Workbench {
         }
     }
 
-    /// The control a closing Git window gives focus to when its opener is gone: the
-    /// project menu's trigger on the Workbench, the Git activity in GeppIO Code.
-    fn git_fallback_focus(&self, cx: &mut Context<Self>) -> FocusHandle {
-        if self.code_active() {
-            geppui::button::registered_focus(&SharedString::from("code-activity-git"), cx)
-        } else {
-            self.triggers.more.clone()
-        }
-    }
-
     /// Keys while the comparison is open: Escape closes it; the rest (Ctrl+S included)
     /// stays inside the read-only dialog. Returns whether the key was taken.
     pub(crate) fn git_comparison_key(
@@ -912,188 +833,6 @@ impl Workbench {
             self.git_close_comparison(window, cx);
         }
         true
-    }
-
-    // ---- floating window -------------------------------------------------------------------
-
-    /// "Abrir Git em janela": opens the window (or raises it) and focuses its close button.
-    pub(crate) fn git_open_window(&mut self, opener: Option<FocusHandle>, cx: &mut Context<Self>) {
-        match self.git.window.as_mut() {
-            Some(w) => {
-                w.opener = opener;
-                w.focus_close = true;
-            }
-            None => {
-                self.git.window = Some(FloatingGit {
-                    opener,
-                    focus_close: true,
-                    ..FloatingGit::default()
-                })
-            }
-        }
-        cx.notify();
-    }
-
-    /// Close or Escape: the window goes, and focus returns to the opener or the fallback when
-    /// it was inside.
-    fn git_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(floating) = self.git.window.take() else {
-            return;
-        };
-        let frame = geppui::button::registered_focus(&SharedString::from("git-window"), cx);
-        let inside = frame.contains_focused(window, cx);
-        if inside && self.git.comparison.is_none() {
-            let target = floating
-                .opener
-                .unwrap_or_else(|| self.git_fallback_focus(cx));
-            window.focus(&target, cx);
-        }
-        cx.notify();
-    }
-
-    /// The layer the window lives in (`.internal-view-layer`): the work area right of the
-    /// rail, in window CSS px.
-    fn git_window_area(&self) -> (f32, f32, f32, f32) {
-        use geppio_core::shell::{CONTEXT, HEADER, RAIL, STATUS};
-        let (w, h) = self.viewport;
-        let top = (HEADER + CONTEXT) as f32;
-        (
-            RAIL as f32,
-            top,
-            (w as f32 - RAIL as f32).max(0.0),
-            (h as f32 - STATUS as f32 - top).max(0.0),
-        )
-    }
-
-    fn git_window_bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        let floating = self.git.window.as_ref()?;
-        let (_, _, w, h) = self.git_window_area();
-        let size = (git::FLOATING_SIZE.0 as f32, git::FLOATING_SIZE.1 as f32);
-        Some(floating_bounds((w, h), size, floating.position))
-    }
-
-    /// The pointer moved with the window's title grip held; `true` when it took the move.
-    pub(crate) fn git_window_move(
-        &mut self,
-        pos: (f32, f32),
-        pressed: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let (_, _, w, h) = self.git_window_area();
-        let Some(floating) = self.git.window.as_mut() else {
-            return false;
-        };
-        let Some((origin, start, previous)) = floating.drag else {
-            return false;
-        };
-        if !pressed {
-            floating.drag = None;
-            let _ = previous;
-            cx.notify();
-            return true;
-        }
-        let size = (git::FLOATING_SIZE.0 as f32, git::FLOATING_SIZE.1 as f32);
-        let (x, y, _, _) = floating_bounds(
-            (w, h),
-            size,
-            Some((origin.0 + pos.0 - start.0, origin.1 + pos.1 - start.1)),
-        );
-        floating.position = Some((x, y));
-        cx.notify();
-        true
-    }
-
-    /// The pointer was released; `true` when it ended a window drag.
-    pub(crate) fn git_window_up(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(floating) = self.git.window.as_mut() else {
-            return false;
-        };
-        if floating.drag.take().is_none() {
-            return false;
-        }
-        cx.notify();
-        true
-    }
-
-    /// While the title is dragged, a cover over the whole window takes the pointer (the
-    /// reference's pointer capture): the window under the pointer would otherwise hide the
-    /// moves from the workbench.
-    pub(crate) fn git_drag_cover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.git.window.as_ref()?.drag?;
-        let cover = div()
-            .id("git-window-drag-cover")
-            .absolute()
-            .left_0()
-            .top_0()
-            .size_full()
-            .occlude()
-            .cursor_grabbing()
-            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
-                let m = this.metrics;
-                let pressed = e.pressed_button == Some(MouseButton::Left);
-                this.git_window_move((m.css(e.position.x), m.css(e.position.y)), pressed, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                    this.git_window_up(cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                    this.git_window_up(cx);
-                }),
-            );
-        Some(gpui::deferred(cover).with_priority(5).into_any_element())
-    }
-
-    /// Keys inside the window: Escape restores a keyboard move, cancels a drag or closes;
-    /// with "Mover janela" on, the arrows move and Enter confirms.
-    fn git_window_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let k = &event.keystroke;
-        let (_, _, w, h) = self.git_window_area();
-        let size = (git::FLOATING_SIZE.0 as f32, git::FLOATING_SIZE.1 as f32);
-        let bounds = self.git_window_bounds();
-        let comparison = self.git.comparison.is_some();
-        let Some(floating) = self.git.window.as_mut() else {
-            return;
-        };
-        if k.key == "escape" && !comparison {
-            cx.stop_propagation();
-            if let Some(origin) = floating.move_origin.take() {
-                floating.position = Some(origin);
-            } else if let Some((_, _, previous)) = floating.drag.take() {
-                floating.position = previous;
-            } else {
-                self.git_close_window(window, cx);
-                return;
-            }
-            cx.notify();
-            return;
-        }
-        let moving = geppui::button::registered_focus(&SharedString::from("git-window-move"), cx)
-            .is_focused(window);
-        if floating.move_origin.is_none() || !moving {
-            return;
-        }
-        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
-            return;
-        }
-        // Enter confirms through the button's own activation (GPUI clicks on key up), which
-        // toggles the move off.
-        if let Some((x, y, _, _)) = bounds
-            && let Some(next) = move_with_arrow(&k.key, k.modifiers.shift, (x, y), (w, h), size)
-        {
-            cx.stop_propagation();
-            floating.position = Some(next);
-            cx.notify();
-        }
     }
 
     // ---- rendering -------------------------------------------------------------------------
@@ -1167,7 +906,7 @@ impl Workbench {
                                 &SharedString::from("code-git-window"),
                                 cx,
                             );
-                            this.git_open_window(Some(opener), cx)
+                            this.floating_open(crate::floating::Kind::Git, Some(opener), cx)
                         })),
                 )
             });
@@ -1700,147 +1439,6 @@ impl Workbench {
         )
     }
 
-    /// The floating window and its layer (`FloatingView`), above the work area.
-    pub(crate) fn git_window_layer(
-        &mut self,
-        m: Metrics,
-        t: Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let (ax, ay, aw, ah) = self.git_window_area();
-        let (x, y, w, h) = self.git_window_bounds()?;
-        // Leaving "Mover janela" (blur) confirms the keyboard move.
-        let move_focus =
-            geppui::button::registered_focus(&SharedString::from("git-window-move"), cx);
-        let close_focus =
-            geppui::button::registered_focus(&SharedString::from("git-window-close"), cx);
-        let floating = self.git.window.as_mut()?;
-        if floating.move_origin.is_some() && !move_focus.is_focused(window) {
-            floating.move_origin = None;
-        }
-        if floating.focus_close {
-            floating.focus_close = false;
-            window.focus(&close_focus, cx);
-        }
-        let moving = floating.move_origin.is_some();
-        let content = self.git_panel(Surface::Window, true, false, m, t, cx);
-        let title = git::TITLE;
-        // `tabIndex=-1`: the frame holds focus for Escape but is not a tab stop.
-        let frame_focus =
-            geppui::button::registered_focus(&SharedString::from("git-window"), cx).tab_stop(false);
-        let grip_focus = frame_focus.clone();
-        let grip = div()
-            .id("git-window-grip")
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .px(m.px(10.0))
-            .cursor_grab()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    let z = this.metrics.zoom;
-                    let pos = (f32::from(e.position.x) / z, f32::from(e.position.y) / z);
-                    if let Some(floating) = this.git.window.as_mut()
-                        && floating.drag.is_none()
-                    {
-                        floating.drag = Some(((x, y), pos, floating.position));
-                    }
-                    // A drag takes the window's focus unless it already holds it.
-                    if !grip_focus.contains_focused(window, cx) {
-                        window.focus(&grip_focus, cx);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(m.px(13.0))
-                    .line_height(m.px(18.0))
-                    .child(title),
-            );
-        let titlebar = div()
-            .flex()
-            .flex_none()
-            .h(m.px(36.0))
-            .items_center()
-            .pr(m.px(4.0))
-            .border_b(m.border(1.0))
-            .border_color(t.border)
-            .child(grip)
-            .child(
-                div().relative().child(
-                    icon_button("git-window-move", "arrows-pointing-out")
-                        .label("Mover janela")
-                        .color(t.text)
-                        .pressed(moving)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(floating) = this.git.window.as_mut()
-                                && floating.drag.is_none()
-                            {
-                                floating.move_origin = if floating.move_origin.is_some() {
-                                    None
-                                } else {
-                                    Some((x, y))
-                                };
-                                cx.notify();
-                            }
-                        })),
-                ),
-            )
-            .child(
-                icon_button("git-window-close", "x-mark")
-                    .label(crate::i18n::t("Fechar"))
-                    .color(t.text)
-                    .on_click(cx.listener(|this, _, window, cx| this.git_close_window(window, cx))),
-            );
-        let frame =
-            div()
-                .id("git-window")
-                .track_focus(&frame_focus)
-                .role(gpui::Role::Dialog)
-                .aria_label(title)
-                .aria_description(MOVE_HINT)
-                .absolute()
-                .left(m.px(x))
-                .top(m.px(y))
-                .w(m.px(w))
-                .h(m.px(h))
-                .flex()
-                .flex_col()
-                .occlude()
-                .border(m.border(1.0))
-                .border_color(t.border)
-                .rounded(m.px(12.0))
-                .bg(t.surface)
-                .text_color(t.text)
-                .shadow(vec![m.shadow(t.shadow_side)])
-                .overflow_hidden()
-                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                    this.git_window_key(e, window, cx)
-                }))
-                .child(titlebar)
-                .child(div().flex_1().min_h_0().child(content));
-        Some(
-            div()
-                .absolute()
-                .left(m.px(ax))
-                .top(m.px(ay))
-                .w(m.px(aw))
-                .h(m.px(ah))
-                .child(frame)
-                .into_any_element(),
-        )
-    }
-
     /// The context bar chips for an open project (`projectStatus`).
     pub(crate) fn git_chips(&self, m: Metrics) -> Option<Div> {
         let root = self.explorer.session.root().map(|r| r.id)?;
@@ -1878,7 +1476,8 @@ impl Workbench {
         let count = |f: &dyn Fn(&git::GitChange) -> bool| {
             status.map_or(0, |s| s.changes.iter().filter(|c| f(c)).count())
         };
-        let bounds = self.git_window_bounds();
+        let window = self.floating.get(crate::floating::Kind::Git);
+        let bounds = self.floating_bounds_of(crate::floating::Kind::Git);
         serde_json::json!({
             "repo": status.is_some(),
             "branch": status.map(|s| s.branch.clone()),
@@ -1892,7 +1491,7 @@ impl Workbench {
             "comparison": git.comparison.as_ref().map(|c| c.comparison.name.clone()),
             "history": git.history.as_ref().map(|h| h.commits.iter().map(|c| c.hash.clone()).collect::<Vec<_>>()),
             "commit": git.commit.as_ref().map(|c| c.hash.clone()),
-            "window": git.window.as_ref().map(|w| serde_json::json!({
+            "window": window.map(|w| serde_json::json!({
                 "bounds": bounds.map(|(x, y, w, h)| [x, y, w, h]),
                 "moving": w.move_origin.is_some(),
                 "dragging": w.drag.is_some(),
@@ -2093,43 +1692,6 @@ fn diff_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn s81_floating_bounds_and_arrow_moves() {
-        // 1280×800: the layer is 1232×679; the 460×390 window starts 20px from the right
-        // edge's 12px margin and 24px from the top.
-        let area = (1232.0, 679.0);
-        let size = (460.0, 390.0);
-        assert_eq!(
-            floating_bounds(area, size, None),
-            (740.0, 24.0, 460.0, 390.0)
-        );
-        assert_eq!(
-            move_with_arrow("left", false, (740.0, 24.0), area, size),
-            Some((739.0, 24.0))
-        );
-        assert_eq!(
-            move_with_arrow("down", true, (740.0, 24.0), area, size),
-            Some((740.0, 34.0))
-        );
-        assert_eq!(
-            move_with_arrow("right", true, (755.0, 24.0), area, size),
-            Some((760.0, 24.0))
-        );
-        assert_eq!(
-            move_with_arrow("up", false, (740.0, 12.0), area, size),
-            Some((740.0, 12.0))
-        );
-        assert_eq!(
-            move_with_arrow("enter", false, (740.0, 24.0), area, size),
-            None
-        );
-        // A small area shrinks the window inside its edges.
-        assert_eq!(
-            floating_bounds((300.0, 200.0), size, None),
-            (12.0, 12.0, 276.0, 176.0)
-        );
-    }
 
     #[test]
     fn tabs_expand_to_monaco_stops() {

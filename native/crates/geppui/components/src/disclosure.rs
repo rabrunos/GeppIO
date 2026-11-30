@@ -21,6 +21,7 @@ pub struct Disclosure {
     text: (f32, f32),
     color: Option<Hsla>,
     on_toggle: Option<Toggle>,
+    disabled: bool,
     children: Vec<AnyElement>,
 }
 
@@ -37,6 +38,7 @@ pub fn disclosure(
         text: (12.0, 16.0),
         color: None,
         on_toggle: None,
+        disabled: false,
         children: Vec::new(),
     }
 }
@@ -50,6 +52,11 @@ impl Disclosure {
     /// The summary's text and triangle colour (the theme text by default).
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
+        self
+    }
+    /// A disclosure that cannot open yet: no focus and no activation (the host dims it).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
     /// Called with the requested open state when the summary is activated.
@@ -109,18 +116,17 @@ impl RenderOnce for Disclosure {
             .role(gpui::Role::DisclosureTriangle)
             .aria_label(self.summary.clone())
             .aria_expanded(open)
-            .track_focus(&focus)
+            .when(!self.disabled, |el| el.track_focus(&focus).cursor_pointer())
             .focus_visible(move |s| {
                 s.shadow(vec![
                     gpui::BoxShadow::new(px(0.0), px(0.0), ring).spread_radius(px(2.0)),
                 ])
             })
             .flex()
-            .cursor_pointer()
             .text_size(em)
             .line_height(m.px(line))
             .text_color(color)
-            .when_some(self.on_toggle, |el, toggle| {
+            .when_some(self.on_toggle.filter(|_| !self.disabled), |el, toggle| {
                 el.on_click(move |_, window, cx| toggle(&!open, window, cx))
             })
             // `::marker` is the triangle and a space: the text starts 1.08 em in.

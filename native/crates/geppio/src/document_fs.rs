@@ -5,9 +5,14 @@
 //!
 //! - **Read**: the path's identity chain ([`store::inspect`]: drive path, no link or
 //!   junction ancestor, a single-link regular file, canonical spelling), then the size cap,
-//!   then one bounded read on a handle whose stamp must equal the path's before and after,
-//!   strict decoding ([`codec::decode`]) and the chain again. The evidence keeps the chain,
-//!   the stamp (identity, attributes, change time), the size and the exact bytes.
+//!   then a handle whose stamp must equal the path's and whose identity must be the chain's
+//!   leaf before a byte is read (the reference's `authorize`), one read sized from that
+//!   handle, strict decoding ([`codec::decode`]), the handle's stamp again, and the path's
+//!   stamp before and after the final chain check. The evidence keeps the chain, the stamp
+//!   (identity, attributes, change time), the size and the exact bytes. A read bound to a
+//!   grant's frozen chain ([`read_frozen`]: the Explorer, project search and Quick Open) also
+//!   requires that chain, refuses a file that is not local (a reparse point, offline or
+//!   recall-on-access content) and opens the object at the path as itself.
 //! - **Save** (`replaceBytes`): the target must still match its evidence byte for byte; equal
 //!   bytes write nothing; a read-only target refuses; the folder is pinned as the identity
 //!   the chain froze; the new bytes go to an exclusive temporary `.geppio-<random>.tmp`
@@ -109,20 +114,107 @@ pub fn read(path: &str) -> Result<(Evidence, Decoded), DocumentError> {
     let chain = store::inspect(path, Expect::File, &mut HostFs)
         .map_err(explorer)?
         .chain;
-    let target = plain(path)?;
-    let before = platform::file_stamp(&target).ok_or(DocumentError::Unavailable)?;
-    let meta = std::fs::symlink_metadata(&target).map_err(|_| DocumentError::Unavailable)?;
+    checked_read(path, &chain, Binding::Inspected)
+}
+
+/// How a read is bound to its chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    /// The chain this read inspected itself: another leaf object is a conflict.
+    Inspected,
+    /// A grant's frozen chain, for an explicit open of a listed file (the Explorer, Quick
+    /// Open): another leaf object is stale; content that is not local (a cloud placeholder,
+    /// for example) opens as in the reference.
+    Granted,
+    /// A grant's frozen chain for a scanned search result: the object is also opened as
+    /// itself and must be local, as the scan that matched it was.
+    Local,
+}
+
+/// Reads the file at `path` through a grant's frozen `chain` for a scanned result
+/// ([`Binding::Local`]): the path must still carry the chain, the file must be local and is
+/// opened as itself, and the handle must be the chain's leaf before anything is read.
+pub fn read_frozen(path: &str, chain: &str) -> Result<(Evidence, Decoded), DocumentError> {
+    read_bound(path, chain, Binding::Local)
+}
+
+/// [`read_frozen`] for an explicit open of a listed file ([`Binding::Granted`]).
+pub fn read_granted(path: &str, chain: &str) -> Result<(Evidence, Decoded), DocumentError> {
+    read_bound(path, chain, Binding::Granted)
+}
+
+fn read_bound(
+    path: &str,
+    chain: &str,
+    binding: Binding,
+) -> Result<(Evidence, Decoded), DocumentError> {
+    let observed = store::inspect(path, Expect::File, &mut HostFs)
+        .map_err(explorer)?
+        .chain;
+    if observed != chain {
+        return Err(DocumentError::Stale);
+    }
+    checked_read(path, chain, binding)
+}
+
+/// The reference's `authorize(initial)`: a handle on the verbatim `target` whose stamp
+/// equals the path's (taken first) and whose identity is `chain`'s leaf. With
+/// [`Binding::Local`] the object is opened as itself and must be local. Nothing is read
+/// here: the caller reads only through the handle this returns, sized from it.
+pub(crate) fn authorize(
+    target: &str,
+    chain: &str,
+    binding: Binding,
+) -> Result<(std::fs::File, Stamp, u64), DocumentError> {
+    let local = binding == Binding::Local;
+    let frozen = frozen_identity(chain).ok_or(DocumentError::Conflict)?;
+    let before = platform::file_stamp(target).ok_or(DocumentError::Unavailable)?;
+    if local && before.attributes & platform::NOT_LOCAL != 0 {
+        return Err(DocumentError::Unsupported);
+    }
+    let meta = std::fs::symlink_metadata(target).map_err(|_| DocumentError::Unavailable)?;
     if meta.len() > DOCUMENT_LIMIT as u64 {
         return Err(DocumentError::Oversized);
     }
-    let mut file = std::fs::File::open(&target).map_err(|_| DocumentError::Unavailable)?;
+    let file = platform::open_read(target, local).map_err(|_| DocumentError::Unavailable)?;
     let initial = platform::handle_stamp(&file).ok_or(DocumentError::Unavailable)?;
     if initial != before {
         return Err(DocumentError::Conflict);
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Another object than the chain's leaf: a grant's frozen chain is stale (the reference's
+    // `authorize`); the chain this read inspected itself was raced.
+    if !same_identity(initial.identity, frozen) {
+        return Err(if binding != Binding::Inspected {
+            DocumentError::Stale
+        } else {
+            DocumentError::Conflict
+        });
+    }
+    if local && initial.attributes & platform::NOT_LOCAL != 0 {
+        return Err(DocumentError::Unsupported);
+    }
+    let size = file
+        .metadata()
+        .map_err(|_| DocumentError::Unavailable)?
+        .len();
+    if size > DOCUMENT_LIMIT as u64 {
+        return Err(DocumentError::Oversized);
+    }
+    Ok((file, initial, size))
+}
+
+/// [`authorize`], then the read and the checks after it.
+fn checked_read(
+    path: &str,
+    chain: &str,
+    binding: Binding,
+) -> Result<(Evidence, Decoded), DocumentError> {
+    let target = plain(path)?;
+    let (mut file, initial, size) = authorize(&target, chain, binding)?;
+    // One byte past the authorized size tells growth apart.
+    let mut bytes = Vec::with_capacity(size as usize);
     (&mut file)
-        .take(DOCUMENT_LIMIT as u64 + 1)
+        .take(size + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| DocumentError::Unavailable)?;
     if bytes.len() > DOCUMENT_LIMIT {
@@ -130,15 +222,20 @@ pub fn read(path: &str) -> Result<(Evidence, Decoded), DocumentError> {
     }
     let decoded = codec::decode(&bytes)?;
     let after = platform::handle_stamp(&file).ok_or(DocumentError::Unavailable)?;
-    let size = file
+    let length = file
         .metadata()
         .map_err(|_| DocumentError::Unavailable)?
         .len();
     drop(file);
+    // The path's stamp brackets the last chain check, so a swap and a swap back between the
+    // two cannot pass.
+    let first = platform::file_stamp(&target);
     let again = store::inspect(path, Expect::File, &mut HostFs).map_err(explorer)?;
+    let last = platform::file_stamp(&target);
     if after != initial
-        || platform::file_stamp(&target) != Some(after)
-        || size != bytes.len() as u64
+        || first != Some(after)
+        || last != Some(after)
+        || length != bytes.len() as u64
         || again.chain != chain
     {
         return Err(DocumentError::Conflict);
@@ -146,9 +243,9 @@ pub fn read(path: &str) -> Result<(Evidence, Decoded), DocumentError> {
     Ok((
         Evidence {
             path: path.to_owned(),
-            chain,
+            chain: chain.to_owned(),
             stamp: after,
-            size,
+            size: length,
             bytes,
         },
         decoded,
@@ -158,13 +255,30 @@ pub fn read(path: &str) -> Result<(Evidence, Decoded), DocumentError> {
 /// Opens a file for a new document: [`read`] plus its name and label.
 pub fn open(path: &str) -> Result<Opened, DocumentError> {
     let (evidence, decoded) = read(path)?;
+    Ok(opened(path, evidence, decoded))
+}
+
+/// Opens a scanned search result through its frozen `chain` ([`read_frozen`]).
+pub fn open_frozen(path: &str, chain: &str) -> Result<Opened, DocumentError> {
+    let (evidence, decoded) = read_frozen(path, chain)?;
+    Ok(opened(path, evidence, decoded))
+}
+
+/// Opens a listed file (the Explorer, Quick Open) through its frozen `chain`
+/// ([`read_granted`]).
+pub fn open_granted(path: &str, chain: &str) -> Result<Opened, DocumentError> {
+    let (evidence, decoded) = read_granted(path, chain)?;
+    Ok(opened(path, evidence, decoded))
+}
+
+fn opened(path: &str, evidence: Evidence, decoded: Decoded) -> Opened {
     let (name, label) = name_and_label(path);
-    Ok(Opened {
+    Opened {
         evidence,
         decoded,
         name,
         label,
-    })
+    }
 }
 
 /// The file still holds exactly what `original` froze (`sameEvidence`); a read refusal

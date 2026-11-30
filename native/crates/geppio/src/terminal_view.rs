@@ -1684,12 +1684,13 @@ impl Workbench {
             .min_h_0()
             .overflow_hidden()
             .when(!inert, |el| {
-                el.track_focus(&focus)
-                    .on_key_down(move |e: &KeyDownEvent, _, cx| {
+                el.track_focus(&focus).key_context("Terminal").on_key_down(
+                    move |e: &KeyDownEvent, _, cx| {
                         if view.update(cx, |t, cx| t.key_down(e, cx)) {
                             cx.stop_propagation();
                         }
-                    })
+                    },
+                )
             })
             .child(TerminalGrid {
                 view: self.terminal.clone(),

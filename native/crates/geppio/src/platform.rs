@@ -1350,6 +1350,38 @@ pub fn handle_stamp(file: &std::fs::File) -> Option<Stamp> {
     }
 }
 
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+pub const REPARSE_POINT: u32 = 0x400;
+/// A file whose content is not plainly on the volume: a reparse point, or offline
+/// (`OFFLINE`), recall-on-open or recall-on-data-access content. A grant-bound read never
+/// opens one, so no filter driver redirects or recalls it.
+pub const NOT_LOCAL: u32 = REPARSE_POINT | 0x1000 | 0x0004_0000 | 0x0040_0000;
+
+/// Opens the file at `path` for reading with an identification-only security quality of
+/// service (a server behind the path can never impersonate the app). With `as_itself` a
+/// reparse point at the path is opened as itself, never followed
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`); the caller checks the handle's identity before it
+/// reads.
+pub fn open_read(path: &str, as_itself: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        /// `SECURITY_IDENTIFICATION` (the standard library adds `SECURITY_SQOS_PRESENT`).
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+        /// `FILE_FLAG_OPEN_REPARSE_POINT`.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.security_qos_flags(SECURITY_IDENTIFICATION);
+        if as_itself {
+            options.custom_flags(OPEN_REPARSE_POINT);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = as_itself;
+    options.open(path)
+}
+
 /// A folder held open as itself for the duration of a write: while held it cannot be
 /// renamed, moved or deleted, and a rename's source and destination are checked against it.
 pub struct FolderPin {

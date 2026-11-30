@@ -404,6 +404,8 @@ impl Workbench {
                 self.explorer.form = None;
             }
             self.git_sync(None, cx);
+            self.search_sync(false, cx);
+            self.quick_open_sync(false, cx);
             cx.notify();
             return;
         }
@@ -415,6 +417,9 @@ impl Workbench {
         }
         let root = next.root().map(|root| root.id);
         let changed = root.is_some() && root != before;
+        // A write that was not refused changed the tree (`mutationVersion`).
+        let mutated = matches!(disk, Some(DiskChange::Written))
+            && next.disk_version() != self.explorer.session.disk_version();
         self.explorer.session = next;
         self.explorer.workspace = Some(held.memory.state.status());
         self.explorer.held = Some(held);
@@ -465,6 +470,9 @@ impl Workbench {
         self.document_sync_editing(cx);
         // A new root, a refresh or a write: the Git status follows.
         self.git_sync(disk, cx);
+        // A new root or a write revokes the search results and closes Quick Open.
+        self.search_sync(mutated, cx);
+        self.quick_open_sync(mutated, cx);
         cx.notify();
     }
 
@@ -924,8 +932,10 @@ impl Workbench {
     }
 
     fn explorer_close_window(&mut self, cx: &mut Context<Self>) {
-        // The window's Git work ends with it (the reference aborts on destruction).
+        // The window's Git work ends with it (the reference aborts on destruction), and so do
+        // its search and Quick Open scans.
         self.git.cancel();
+        self.project_jobs_revoke(cx);
         if let Some(window) = self.explorer.window {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, _| window.remove_window());

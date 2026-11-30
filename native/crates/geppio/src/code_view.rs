@@ -6,15 +6,16 @@
 //!   [`crate::document_view`]) and the terminal card in the Bottom tray
 //!   (`terminal/TerminalView.tsx`, the live session of [`crate::terminal_view`]).
 //!
-//! Each panel sits exactly on the Workbench region port it replaces. Controls that need the
-//! project tools or the other floating windows are shown in place and disabled; the Git
-//! activity is the live "Alterações Git" panel ([`crate::git_view`]).
-use geppio_core::apps::code::{self, CodeActivity};
-use geppui::{Metrics, Rect, TextField, Theme, button, checkbox, disclosure, icon_button};
+//! Each panel sits exactly on the Workbench region port it replaces. The Search activity is
+//! the live "Busca no projeto" panel ([`crate::search_view`]), the Git activity the live
+//! "Alterações Git" panel ([`crate::git_view`]); the rail's Quick Open opens
+//! [`crate::quick_open_view`]. The reports window comes with the project reports and is
+//! shown disabled.
+use geppio_core::apps::code::CodeActivity;
+use geppui::{Metrics, Rect, Theme, icon_button};
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
 use crate::bars::BAR_PITCH;
@@ -30,112 +31,18 @@ fn card(m: Metrics, t: Theme) -> Div {
         .overflow_hidden()
 }
 
-/// GeppIO Code's panel state for this session.
+/// GeppIO Code's panel state for this session (the search session is
+/// [`crate::search_view::SearchUi`]).
 pub struct CodeUi {
-    /// "Texto a buscar" and the two "Filtrar arquivos" fields.
-    pub query: Entity<TextField>,
-    pub filter_path: Entity<TextField>,
-    pub filter_extensions: Entity<TextField>,
-    pub match_case: bool,
-    pub filters_open: bool,
-    pub excluded_open: bool,
     pub rail_scroll: ScrollHandle,
-    pub search_scroll: ScrollHandle,
 }
 
 impl CodeUi {
-    pub fn new(cx: &mut Context<Workbench>) -> Self {
-        let field = |cx: &mut Context<Workbench>,
-                     max: usize,
-                     label: &'static str,
-                     placeholder: Option<&'static str>| {
-            let field = cx.new(|cx| {
-                let field = TextField::new(cx)
-                    .font(12.0, 16.0)
-                    .max_length(max)
-                    .label(label);
-                match placeholder {
-                    Some(text) => field.placeholder(text),
-                    None => field,
-                }
-            });
-            cx.subscribe(&field, |_, _, _: &geppui::TextFieldEvent, cx| cx.notify())
-                .detach();
-            field
-        };
+    pub fn new(_: &mut Context<Workbench>) -> Self {
         Self {
-            query: field(cx, code::SEARCH_QUERY_LIMIT, "Texto a buscar", None),
-            filter_path: field(
-                cx,
-                code::SEARCH_PATH_LIMIT,
-                "Caminho relativo",
-                Some("src/ ou src/editor.ts"),
-            ),
-            filter_extensions: field(
-                cx,
-                code::SEARCH_EXTENSIONS_LIMIT,
-                "Extensões",
-                Some("ts, txt"),
-            ),
-            match_case: false,
-            filters_open: false,
-            excluded_open: false,
             rail_scroll: ScrollHandle::new(),
-            search_scroll: ScrollHandle::new(),
         }
     }
-}
-
-/// A project-search text box (`padding: 5px 7px`, 4px radius) with the document focus
-/// outline (2px in the text colour, 3px away).
-fn search_input(field: &Entity<TextField>, focused: bool, m: Metrics, t: Theme) -> Div {
-    div()
-        .relative()
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .px(m.px(7.0))
-                .py(m.px(5.0))
-                .rounded(m.px(4.0))
-                .border(m.border(1.0))
-                .border_color(t.border)
-                .bg(t.surface)
-                .text_color(t.text)
-                .cursor_text()
-                .child(div().flex_1().min_w_0().child(field.clone())),
-        )
-        .when(focused, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(m.px(-5.0))
-                    .left(m.px(-5.0))
-                    .right(m.px(-5.0))
-                    .bottom(m.px(-5.0))
-                    .rounded(m.px(9.0))
-                    .border(m.border(2.0))
-                    .border_color(t.text),
-            )
-        })
-}
-
-/// A `<label>` that focuses its field when clicked.
-fn field_label(
-    id: &'static str,
-    text: &'static str,
-    field: &Entity<TextField>,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
-    let field = field.clone();
-    div()
-        .id(id)
-        .child(text)
-        .on_click(cx.listener(move |_, _, window, cx| {
-            let handle = gpui::Focusable::focus_handle(&field, cx);
-            window.focus(&handle, cx);
-        }))
 }
 
 impl Workbench {
@@ -173,12 +80,19 @@ impl Workbench {
             .into_any_element();
         let search = activity(CodeActivity::Search, "magnifying-glass", 32.0, 20.0);
         let git = activity(CodeActivity::Git, "git", 32.0, 20.0);
-        // Quick open and the reports window need the project tools: shown, not available.
+        // Quick Open (`QuickOpenControl`); the reports window needs the project reports:
+        // shown, not available.
+        let quick_open = icon_button("code-quick-open", "document-magnifying-glass")
+            .label(geppio_core::search::quick_open::LABEL)
+            .color(t.text_muted)
+            .disabled(!self.quick_open_available())
+            .on_click(cx.listener(|this, _, _, cx| {
+                let opener =
+                    geppui::button::registered_focus(&SharedString::from("code-quick-open"), cx);
+                this.quick_open_show(Some(opener), cx);
+            }));
         let tools = [
-            icon_button("code-quick-open", "document-magnifying-glass")
-                .label("Abrir arquivo do projeto...")
-                .color(t.text_muted)
-                .disabled(true),
+            quick_open,
             search,
             git,
             icon_button("code-tools-window", "document-chart-bar")
@@ -216,7 +130,7 @@ impl Workbench {
     /// The selected activity's panel on the Sidebar port (`.editor-explorer-panel`); none
     /// while the port has no area (`hidden`).
     pub(crate) fn code_sidebar_panel(
-        &self,
+        &mut self,
         width: f32,
         height: f32,
         m: Metrics,
@@ -231,7 +145,9 @@ impl Workbench {
             CodeActivity::Explorer => {
                 self.explorer_panel(width - 2.0, height - 2.0, true, false, m, t, cx)
             }
-            CodeActivity::Search => self.code_search(m, t, window, cx),
+            CodeActivity::Search => {
+                self.search_panel(crate::search_view::Surface::Panel, m, t, window, cx)
+            }
             CodeActivity::Git => {
                 self.git_panel(crate::git_view::Surface::Activity, true, false, m, t, cx)
             }
@@ -243,162 +159,6 @@ impl Workbench {
                 .child(content)
                 .into_any_element(),
         )
-    }
-
-    /// `SearchPanel` without a folder: the form stays usable, the search itself is not.
-    fn code_search(
-        &self,
-        m: Metrics,
-        t: Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ui = &self.apps.ui;
-        let focused = |field: &Entity<TextField>| field.read(cx).is_focused(window);
-        let (query_focused, path_focused, extensions_focused) = (
-            focused(&ui.query),
-            focused(&ui.filter_path),
-            focused(&ui.filter_extensions),
-        );
-        let query = ui.query.read(cx).text().to_owned();
-        let query_invalid = !query.is_empty() && !code::valid_search_query(&query);
-        let filters_valid = code::valid_search_filters(
-            ui.filter_path.read(cx).text(),
-            ui.filter_extensions.read(cx).text(),
-        );
-        let action = |id: &'static str, label: &'static str| {
-            button(id).label(label).text(12.0, 400.0).disabled(true)
-        };
-        let filters = div()
-            .flex()
-            .flex_col()
-            .child(field_label(
-                "code-search-path-label",
-                "Caminho relativo",
-                &ui.filter_path,
-                cx,
-            ))
-            .child(search_input(&ui.filter_path, path_focused, m, t))
-            .child(field_label(
-                "code-search-extensions-label",
-                "Extensões",
-                &ui.filter_extensions,
-                cx,
-            ))
-            .child(search_input(
-                &ui.filter_extensions,
-                extensions_focused,
-                m,
-                t,
-            ))
-            .when(!filters_valid, |el| {
-                el.child(
-                    div()
-                        .id("code-search-filters-alert")
-                        .role(gpui::Role::Alert)
-                        .my(m.px(8.0))
-                        .child("Use um caminho relativo literal, com / no fim para pastas. Separe as extensões por vírgula, sem ponto."),
-                )
-            });
-        let match_case = ui.match_case;
-        let form = div()
-            .flex()
-            .flex_col()
-            .gap(m.px(6.0))
-            .child(field_label(
-                "code-search-query-label",
-                "Texto a buscar",
-                &ui.query,
-                cx,
-            ))
-            .child(search_input(&ui.query, query_focused, m, t))
-            .when(query_invalid, |el| {
-                el.child(div().my(m.px(8.0)).child(
-                    "Use até 256 caracteres UTF-16 em uma linha, sem caracteres de controle.",
-                ))
-            })
-            .child(
-                div()
-                    .id("code-search-option")
-                    .flex()
-                    .items_center()
-                    .gap(m.px(6.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.apps.ui.match_case = !this.apps.ui.match_case;
-                        cx.notify();
-                    }))
-                    .child(
-                        checkbox("code-search-match-case", match_case)
-                            .label("Diferenciar maiúsculas e minúsculas")
-                            .on_toggle(cx.listener(|this, checked: &bool, _, cx| {
-                                this.apps.ui.match_case = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child("Diferenciar maiúsculas e minúsculas"),
-            )
-            .child(
-                disclosure("code-search-filters", "Filtrar arquivos", ui.filters_open)
-                    .color(t.text_muted)
-                    .on_toggle(cx.listener(|this, open: &bool, _, cx| {
-                        this.apps.ui.filters_open = *open;
-                        cx.notify();
-                    }))
-                    .child(filters),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(m.px(6.0))
-                    .child(action("code-search-start", "Buscar"))
-                    .child(action("code-search-cancel", "Cancelar busca"))
-                    .child(action("code-search-window", "Abrir busca em janela")),
-            );
-        let content = div()
-            .flex()
-            .flex_col()
-            .p(m.px(10.0))
-            .child(form)
-            .child(
-                div()
-                    .mt(m.px(8.0))
-                    .child("Abra uma pasta no Explorador para buscar no projeto."),
-            )
-            .child(div().mt(m.px(8.0)).text_color(t.text_muted).child(
-                "A busca lê os arquivos salvos no disco. Rascunhos do editor ficam de fora.",
-            ))
-            .child(
-                div().mt(m.px(8.0)).child(
-                    disclosure("code-search-excluded", "Pastas excluídas", ui.excluded_open)
-                        .color(t.text_muted)
-                        .on_toggle(cx.listener(|this, open: &bool, _, cx| {
-                            this.apps.ui.excluded_open = *open;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .my(m.px(8.0))
-                                .text_color(t.text_muted)
-                                .child(code::excluded_directories()),
-                        ),
-                ),
-            );
-        div()
-            .id("code-search")
-            .role(gpui::Role::Region)
-            .aria_label("Busca no projeto")
-            .size_full()
-            .text_size(m.px(12.0))
-            .line_height(m.px(16.0))
-            .text_color(t.text)
-            .child(
-                geppui::scroll_area("code-search-scroll", &ui.search_scroll)
-                    .thin()
-                    .child(content),
-            )
-            .into_any_element()
     }
 
     /// `FileEditor` on the Main port (`.direct-file-editor`): the window's documents in a

@@ -1169,6 +1169,7 @@ impl Workbench {
                     "project-info",
                     "project-export",
                     "project-git-window",
+                    "project-search-window",
                 ]
                 .map(SharedString::from)
                 .to_vec(),
@@ -1254,8 +1255,8 @@ impl Workbench {
                         demo(this, &text, cx)
                     })),
             )
-            // The shared views' windows (`openWindow`); only Git has its window here, the
-            // project search and reports windows are shown and unavailable.
+            // The shared views' windows (`openWindow`); the reports window is shown and
+            // unavailable until the project reports exist.
             .child(
                 menu_item("project-git-window", geppio_core::git::OPEN_WINDOW)
                     .icon("git")
@@ -1263,13 +1264,20 @@ impl Workbench {
                         this.menu = None;
                         // The window owns the focus; closing it returns to "Mais opções".
                         let opener = this.triggers.more.clone();
-                        this.git_open_window(Some(opener), cx);
+                        this.floating_open(crate::floating::Kind::Git, Some(opener), cx);
                     })),
             )
             .child(
-                menu_item("project-search-window", "Abrir busca em janela")
-                    .icon("magnifying-glass")
-                    .disabled(true),
+                menu_item(
+                    "project-search-window",
+                    geppio_core::search::texts::OPEN_WINDOW,
+                )
+                .icon("magnifying-glass")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    let opener = this.triggers.more.clone();
+                    this.floating_open(crate::floating::Kind::Search, Some(opener), cx);
+                })),
             )
             .child(
                 menu_item("project-tools-window", "Abrir relatórios do projeto")
