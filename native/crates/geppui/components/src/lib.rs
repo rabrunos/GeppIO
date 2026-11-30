@@ -1,13 +1,17 @@
 //! GeppUI: GeppIO's independent component library for upstream GPUI.
 //!
-//! It knows nothing about GeppIO, widgets, bars or persistence. Hosts install an
+//! It knows nothing about GeppIO, its widget types, bars or persistence. Hosts install an
 //! [`Appearance`] (theme, zoom, reduced motion and the motion clock) as a GPUI global and
-//! compose the primitives. Labels and open/close decisions always come from the caller.
+//! compose the primitives. Labels and open/close decisions always come from the caller. The
+//! [`board_view`] component draws a consumer's widget board and runs its gestures over a
+//! model the consumer supplies.
 #![forbid(unsafe_code)]
 
 pub mod actions;
 pub mod anchor;
 pub mod assets;
+#[warn(missing_docs)]
+pub mod board_view;
 pub mod button;
 pub mod controls;
 pub mod dialog;
@@ -49,8 +53,10 @@ pub use theme::{Shadow, Theme, ThemeName};
 pub use toast::{Toast, toast};
 pub use validation::{ValidationBubble, validation_bubble, validation_duration_ms, value_missing};
 
+pub use board_view::{BoardEvent, BoardModel, BoardView};
 /// GeppUI Board: the pure layout calculation of widget boards (clearance, bounded reflow and
-/// alignment for free and stacked areas), re-exported through the GeppUI facade.
+/// alignment for free and stacked areas), re-exported through the GeppUI facade. Its GPUI
+/// component, which draws the areas and runs their gestures, is [`board_view`].
 pub use geppui_board as board;
 
 /// Milliseconds since the host started, or a frozen instant for deterministic captures.

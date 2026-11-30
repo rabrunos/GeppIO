@@ -2,6 +2,32 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.121] — 2026-11-30
+
+- **GeppUI Board component (Board-2b, #76 step 4).** No visible or behavioural change in GeppIO; no new crate.
+  - **`geppui::board_view`:** the drawing and gestures of the widget engine, generic over the consumer's areas.
+    - `geometry`: ports inset by each area's `Inset`, window↔content coordinates, drop-zone and release hit-testing, and the 7 px edge and 14 px corner resize zones.
+    - `Drag`: the held widget, with the 5 px lift, the pickup picture and the pointer frame.
+    - `ZoneHover`, `Flight`/`Landing`, `Flip` and `Entering`, timed by `BoardMotion` (default `geppui::motion`).
+    - `render`: the frame, the edit chrome (move heading, eight resize zones, grip), the picture, the drag label, the origin placeholder, drop zones, guides, the stack insertion line and the edit outline.
+    - `EdgeScroll` and the keyboard steps (1 px, Shift 10 px).
+    - `BoardModel`, the seam, and `BoardView`, which runs the lifecycle and emits `Started`, `Preview`, `Committed`, `Transferred`, `Cancelled`, `Refused` and `Clicked`.
+    - Labels, icons and accessible names come from the consumer.
+  - **GeppIO uses it:**
+    - `drag_layer.rs` is gone, and the lift, FLIP, flights, hit tests, chrome and edge-scroll logic left `edit.rs` and `edit_view.rs`;
+    - `EditSession` is adapted through `BoardModel`;
+    - the region ports now read the area insets, with the same pixels.
+    - Keyboard move stays off in GeppIO, as in the reference's release build.
+  - **Second consumer:** `examples/geppui-consumer` defines a free area and a vertical stack through the public API only.
+    - Its own acceptance rule refuses a widget type with a visible reason.
+    - It supports drag, resize, transfer between the areas, keyboard move, and undo and redo per gesture through `geppui_board::Transaction`.
+  - **Proof:**
+    - 19 new component tests, with the differential tests unchanged;
+    - captures identical to 120 (246 of 252; the rest differ only in caret blink);
+    - identical motion-trace tracks and landings;
+    - the 117–119 Code flows all pass.
+- **Docs:** an ambiguous rustdoc link in the GeppUI editor (`column` is both a module and a macro) now points at the module.
+
 ## [0.1.0-alpha.120] — 2026-11-30
 
 - **GeppUI Board: the area API (Board-2a, #76 step 3).** No visible or behavioural change; no new crate.

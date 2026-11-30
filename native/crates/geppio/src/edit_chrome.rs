@@ -1,5 +1,6 @@
-//! Edit-mode chrome: the 2px window frame and the header banner with Undo, Redo, Cancelar,
-//! Salvar edição and Concluir (`persistent-mode-indicator.css`, `Header.tsx` at alpha.99).
+//! Edit-mode chrome: the header banner with Undo, Redo, Cancelar, Salvar edição and Concluir
+//! (`persistent-mode-indicator.css`, `Header.tsx` at alpha.99). The 2px window frame is the
+//! Board component's edit outline (`geppui::board_view::edit_outline`).
 use std::rc::Rc;
 
 use geppui::{Metrics, Shadow, Theme, ThemeName, button::hover_state, css_weight, icon};
@@ -58,17 +59,6 @@ pub struct BannerActions {
     pub label: SharedString,
     /// "Formato + widgets · Barra lateral fixada" and its variants (`editingHint`).
     pub hint: SharedString,
-}
-
-/// The 2px accent frame around the window (z 90, no hit testing).
-pub fn window_frame(t: &Theme, m: Metrics) -> Div {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .border(m.border(2.0))
-        .border_color(t.accent.opacity(0.75))
 }
 
 #[allow(clippy::too_many_arguments)]

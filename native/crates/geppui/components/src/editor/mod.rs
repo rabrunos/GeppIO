@@ -14,7 +14,7 @@
 //! - [`brackets`]: bracket pairs outside strings and comments (matching, colourization).
 //! - [`folding`]: folding ranges, each view's collapsed regions and the fold commands.
 //! - [`occurrences`]: the word and selection occurrence highlights.
-//! - [`column`]: box (column) selection.
+//! - [`column`](mod@column): box (column) selection.
 //! - [`guides`]: indentation guides and the active one.
 //! - [`style`]: font, metrics and colours (from the GeppUI theme by default).
 //! - [`view`]: the GPUI view [`CodeEditor`] and its [`CodeEditorEvent`]s.

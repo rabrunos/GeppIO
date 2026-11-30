@@ -36,7 +36,52 @@ GeppIO configures its regions in `geppio_core::layout::regions`:
 - The edit session uses the board's history and frame solver.
 - Bars, compositions, presentations, slots, the catalog and the `geppio:workbench:v1` format stay in GeppIO.
 - So do the edit session's persistence rules: the compare-and-swap store, recovery and normalization.
-- Drawing and gestures move into a GeppUI component in step 4.
+- Drawing and gestures are the GeppUI Board component (step 4, below).
+
+## Board component — Issue #76 step 4
+
+The GeppUI Board component (`geppui::board_view`, `native/crates/geppui/components/src/board_view/`) draws the areas of a `geppui_board::Board` in GPUI and runs their widget gestures. It depends only on `gpui` and `geppui-board`, and it knows nothing about any consumer.
+
+**What it owns:**
+- **Area geometry** (`geometry`): an area's port is its container inset by the area's `Inset`. It also converts between window and content coordinates, hit-tests drop zones (3 px outside the port) and release targets (12 px), and gives a frame's resize zones from its constraint (7 px edges, 14 px corners).
+- **Frames with edit chrome** (`render`): the positioned frame box (FLIP and entering motion, hidden while a picture or flight holds it), the move heading, the eight resize zones and the grip.
+- **Lift and pickup** (`drag`): `Drag` follows the pointer and lifts a move after 5 px. The picture travels from the frame to the pointer minus 4 px over the pickup duration. The component also draws the drag label and the origin placeholder.
+- **Placement feedback:** drop zones with their hover highlight (`ZoneHover`), alignment and spacing guides, a stack's insertion line, flights (`Flight` lands, returns or shrinks into its source) and FLIP (`Flip`, `flips_between`, `Entering`).
+- **Movement:** edge auto-scroll (`EdgeScroll::STACK`: 7 px per frame in a 28 px band; `EdgeScroll::FREE`: half the depth into a 30 px band, at most 20 px, in the pointer's direction), and keyboard move and resize (`keyboard`: arrows 1 px, Shift 10 px; one intention per key, no snapping; the focused grip or zone keeps the focus and the area scrolls to reveal the widget).
+- **The edit outline:** the 2 px accent frame around the edited surface.
+
+**What the consumer supplies:**
+- the widget content (an element per frame, and the picture's content at any size);
+- every label and accessible name: the drag label, the zone tooltips and the keyboard names (GeppUI has no product strings);
+- the motion (`BoardMotion`, default `geppui::motion`) and reduced motion;
+- the model, through the `BoardModel` trait.
+
+**Model seam and events:**
+- `BoardModel<A>` (`A` names the consumer's areas):
+  - `frames` lists the shown widgets;
+  - `pick_up` opens one intention and returns the drop zones;
+  - `preview` shows a frame solved from the starting scene, or returns `None` when the gesture has no live preview;
+  - `commit`, `transfer` and `cancel` close the intention.
+- **`BoardView<A>`** runs the whole lifecycle over a model: press, pointer move, tick (edge scroll), release, cancel and key. It also renders the frames and the overlays.
+  - It reports `BoardEvent`s: `Started`, `Preview`, `Committed`, `Transferred`, `Cancelled`, `Refused` (with the `Refusal`) and `Clicked` (a short click on a grip).
+  - A consumer with gestures of its own composes the same parts in the same order.
+
+**GeppIO** composes the parts itself:
+- **Its own gesture parts:** catalog drags (`DragKind::External`), format slots, the 250 ms bar switch and the Sidebar insertion point.
+- **`SessionModel`** implements `BoardModel` over `EditSession`. The session keeps its committed, draft and checkpoint state; its committed state is the persisted `WorkbenchSnapshot`.
+  - A Sidebar move has no live preview and reinserts at release.
+  - Keyboard move and resize stay off, as in the packaged reference (development builds only).
+- **Ports** come from each region's container and its area inset: Main's padded region, the Sidebar list below the context row, and the Bottom tray with its border. A unit test checks the same pixels against the former shell constants over animated tracks.
+- **Stays in GeppIO:**
+  - the catalog column, the banner, slots, compositions, presentations and bars;
+  - the `geppio:workbench:v1` format, persistence and recovery;
+  - its strings, its regional minima and the Sidebar bar-height preview;
+  - Maximize, the floating windows and the trace format (same fields and values).
+
+**Second consumer:** `native/examples/geppui-consumer` (own workspace and lockfile, public API only) adds a board:
+- a free area (gap 12, inset 14/12, four widgets) and a vertical stack (gap 8, inset 10/10, three widgets, vertical scroll) whose acceptance rule refuses charts with a visible reason;
+- four widgets with their own minimum and maximum sizes, edited through a `geppui_board::Transaction`;
+- drag in each area, resize, transfer with refusals, undo and redo per gesture (buttons, Ctrl+Z, Ctrl+Y) and keyboard move.
 
 ## Editor regional presentations — alpha.41 / Issue #48
 

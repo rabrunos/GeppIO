@@ -10,7 +10,6 @@ mod compositions_view;
 mod document_fs;
 mod document_view;
 mod draft_fs;
-mod drag_layer;
 mod edit;
 mod edit_chrome;
 mod edit_view;

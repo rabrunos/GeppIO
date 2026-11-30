@@ -1,13 +1,15 @@
-//! Edit-mode UI state around `geppio_core::workbench::EditSession`: pointer gestures with the
-//! 5px lift threshold, the pickup lerp, drop flights, FLIP after committed actions, the
-//! catalog column and transaction toasts. The core owns geometry, transactions and history;
-//! this module only turns pointer input into core calls and frames into motion.
+//! Edit-mode UI state around `geppio_core::workbench::EditSession`. The GeppUI Board
+//! component (`geppui::board_view`) owns the gesture state with its 5px lift threshold and
+//! pickup lerp, drop flights and FLIP; this module adds GeppIO's data about a gesture (the
+//! fixture, a catalog tile, a single-view move and the format slot under the pointer), the
+//! catalog column and transaction toasts. The core owns geometry, transactions and history.
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use geppio_core::layout::{AlignmentGuide, Direction, Region};
+use geppio_core::layout::Region;
 use geppio_core::workbench::WorkbenchStore;
-use geppui::{AnchorHandle, Rect, TextField, Transition, Tween, motion};
+use geppui::board_view::{self, BoardMotion, Entering, ZoneHover};
+use geppui::{AnchorHandle, Rect, TextField, Transition, motion};
 use gpui::{Entity, ScrollHandle};
 
 use crate::catalog::{Area, CatalogState};
@@ -124,94 +126,46 @@ pub fn region(area: Area) -> Region {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum GestureKind {
-    Move,
-    Resize(Direction),
-    /// A catalog tile: the widget type id.
-    Catalog(String),
-}
+/// A gesture's kind: a move, a resize, or a catalog tile (`External` with the type id).
+pub use geppui::board_view::DragKind as GestureKind;
+pub use geppui::board_view::Flip;
 
-#[derive(Clone, Debug)]
-pub struct UiGesture {
-    pub kind: GestureKind,
-    /// View id (move/resize) or type id (catalog).
-    pub id: String,
+/// GeppIO's data about a gesture, beside the component's.
+#[derive(Clone, Debug, Default)]
+pub struct Pick {
     /// Widget fixture rendered in the picture.
     pub fixture: String,
-    pub region: Option<Region>,
-    pub down: (f32, f32),
-    pub pointer: (f32, f32),
-    pub lifted: bool,
-    pub lifted_at: f64,
-    /// Picture start rectangle (window CSS pixels).
-    pub origin: Rect,
-    pub zones: Vec<Region>,
-    pub guides: Vec<AlignmentGuide>,
     /// A catalog drag: the tile's rectangle (a refusal shrinks back into it).
     pub tile: Option<Rect>,
     /// A catalog drag of a single-view widget that is already placed: that view moves
     /// (its frame is ghosted and the label names its region).
     pub moving: Option<String>,
-    /// Pressed on the grip: a short click opens the catalog's move mode.
-    pub grip: bool,
-    /// The region's scroll at the press (scrolling during the gesture moves the frame).
-    pub scroll0: (f32, f32),
-    /// Pointer travel the expanded Main could not scroll (the occupied extent grows).
-    pub extension: f32,
-    /// The last horizontal direction of the pointer (−1, 0, 1).
-    pub dir_x: f32,
     /// The format slot under the pointer and whether it accepts the drag.
     pub hover_slot: Option<(String, bool)>,
 }
 
-impl UiGesture {
-    pub fn distance(&self) -> f32 {
-        ((self.pointer.0 - self.down.0).powi(2) + (self.pointer.1 - self.down.1).powi(2)).sqrt()
+/// An edit gesture: the component's held widget, by region, with GeppIO's data.
+pub type UiGesture = board_view::Drag<Region, Pick>;
+
+/// The drag label (`gestureLabel`).
+pub fn gesture_label(g: &UiGesture) -> &'static str {
+    match (&g.kind, g.area) {
+        (GestureKind::External(_), _) if g.data.moving.is_none() => "Adicionando widget",
+        (_, Some(Region::Sidebar)) => "Movendo da barra lateral",
+        (_, Some(Region::Bottom)) => "Movendo da barra inferior",
+        _ => "Movendo da área principal",
     }
-    /// Picture rectangle at `now`: lerp from the origin to pointer − 4px over 220ms.
-    pub fn picture(&self, now: f64, reduced: bool) -> Rect {
-        let rest = Rect::new(
-            self.pointer.0 - 4.0,
-            self.pointer.1 - 4.0,
-            self.origin.w,
-            self.origin.h,
-        );
-        let elapsed = if reduced {
-            1.0
-        } else {
-            ((now - self.lifted_at) / motion::duration::PICKUP).clamp(0.0, 1.0)
-        };
-        Rect::lerp(self.origin, rest, motion::FLIGHT.ease(elapsed) as f32)
-    }
-    pub fn label(&self) -> &'static str {
-        match (&self.kind, self.region) {
-            (GestureKind::Catalog(_), _) if self.moving.is_none() => "Adicionando widget",
-            (_, Some(Region::Sidebar)) => "Movendo da barra lateral",
-            (_, Some(Region::Bottom)) => "Movendo da barra inferior",
-            _ => "Movendo da área principal",
-        }
-    }
+}
+
+/// What a flight shows: the widget fixture, compact in the Bottom tray.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub fixture: String,
+    pub compact: bool,
 }
 
 /// The picture flying to its destination (accepted) or back (rejected).
-#[derive(Clone, Debug)]
-pub struct Flight {
-    /// The view revealed when the flight completes.
-    pub view: Option<String>,
-    pub fixture: String,
-    pub compact: bool,
-    pub tween: Tween,
-    /// A rejected catalog drag shrinks and fades instead of resizing.
-    pub shrink: bool,
-}
-
-/// A FLIP of a frame after a committed action (undo/redo, add, transfer).
-#[derive(Clone, Debug)]
-pub struct Flip {
-    pub id: String,
-    pub tween: Tween,
-}
+pub type Flight = board_view::Flight<Shown>;
 
 pub struct EditUi {
     pub catalog_open: bool,
@@ -229,8 +183,10 @@ pub struct EditUi {
     /// The frame whose last preview or drop was refused (`.widget-frame.invalid`).
     pub blocked: Option<String>,
     pub toast: Option<(String, f64)>,
-    pub over: Option<Region>,
-    pub zone_over: [Transition; 3],
+    /// The drop zone under the pointer and each region's hover highlight.
+    pub zones: ZoneHover<Region>,
+    /// The motion of edit gestures (the reference's, `geppui::motion`).
+    pub motion: BoardMotion,
     /// The catalog's plugin filter button.
     pub filter_anchor: geppui::AnchorHandle,
     /// Layout bounds of each catalog tile.
@@ -253,8 +209,8 @@ pub struct EditUi {
     pub focus: Option<FocusRequest>,
     /// A catalog press that moved 5px is a drag: its click must not open the destination.
     pub suppress_click: bool,
-    /// New frames of an applied composition fading in: start, duration and view ids.
-    pub entering: Option<(f64, f64, Vec<String>)>,
+    /// New frames of an applied composition fading in.
+    pub entering: Option<Entering>,
     /// The current click landed on a tile or the destination box (read by the browser's
     /// outside-click handler, which runs after it).
     pub keep_destination: bool,
@@ -291,13 +247,9 @@ impl EditUi {
             selected: None,
             blocked: None,
             toast: None,
-            over: None,
+            zones: ZoneHover::new(Region::ALL),
+            motion: BoardMotion::default(),
             filter_anchor: geppui::AnchorHandle::default(),
-            zone_over: [
-                Transition::new(0.0),
-                Transition::new(0.0),
-                Transition::new(0.0),
-            ],
             tile_anchors: HashMap::new(),
             grid_scroll: ScrollHandle::new(),
             category_scroll: ScrollHandle::new(),
@@ -314,14 +266,6 @@ impl EditUi {
             panel: Default::default(),
             pairs: Default::default(),
         }
-    }
-}
-
-pub fn zone_index(region: Region) -> usize {
-    match region {
-        Region::Main => 0,
-        Region::Sidebar => 1,
-        Region::Bottom => 2,
     }
 }
 
@@ -376,14 +320,7 @@ impl EditUi {
     }
     /// Frame rectangle at `now`, following a running FLIP.
     pub fn flipped(&self, id: &str, rect: Rect, now: f64) -> Rect {
-        match self.flips.iter().find(|f| f.id == id) {
-            Some(f) if !f.tween.done(now) => {
-                let mut tween = f.tween;
-                tween.to = rect;
-                tween.at(now)
-            }
-            _ => rect,
-        }
+        board_view::flipped(&self.flips, id, rect, now)
     }
     pub fn settle(&mut self, now: f64) {
         self.flips.retain(|f| !f.tween.done(now));
@@ -393,14 +330,10 @@ impl EditUi {
         if self.slot_motion.is_some_and(|at| now - at >= 520.0) {
             self.slot_motion = None;
         }
-        if self
-            .entering
-            .as_ref()
-            .is_some_and(|(at, duration, _)| now - at >= *duration)
-        {
+        if self.entering.as_ref().is_some_and(|e| e.done(now)) {
             self.entering = None;
         }
-        if self.flight.as_ref().is_some_and(|f| f.tween.done(now)) {
+        if self.flight.as_ref().is_some_and(|f| f.done(now)) {
             self.flight = None;
         }
     }
@@ -412,11 +345,8 @@ impl EditUi {
             || self.slot_motion.is_some()
             || self.entering.is_some()
             || self.dwell.as_ref().is_some_and(|(_, at)| at.is_finite())
-            || self.zone_over.iter().any(|z| z.animating(now))
-            || self
-                .gesture
-                .as_ref()
-                .is_some_and(|g| g.lifted && now - g.lifted_at < motion::duration::PICKUP)
+            || self.zones.animating(now)
+            || self.gesture.as_ref().is_some_and(|g| g.picking(now))
             || self
                 .toast
                 .as_ref()
@@ -424,7 +354,8 @@ impl EditUi {
     }
 }
 
-/// Flips for every frame whose rectangle changed between two renders of the scene.
+/// Flips for every frame whose rectangle changed between two renders of the scene, with
+/// the reference's motion (`geppui::board_view::flips_between`).
 pub fn flips_between(
     before: &[(String, Rect)],
     after: &[(String, Rect)],
@@ -432,26 +363,7 @@ pub fn flips_between(
     reduced: bool,
     skip: Option<&str>,
 ) -> Vec<Flip> {
-    if reduced {
-        return Vec::new();
-    }
-    after
-        .iter()
-        .filter(|(id, _)| Some(id.as_str()) != skip)
-        .filter_map(|(id, to)| {
-            let (_, from) = before.iter().find(|(b, _)| b == id)?;
-            (from != to).then(|| Flip {
-                id: id.clone(),
-                tween: Tween {
-                    from: *from,
-                    to: *to,
-                    start_ms: now,
-                    duration_ms: motion::duration::FLIGHT,
-                    easing: motion::FLIGHT,
-                },
-            })
-        })
-        .collect()
+    board_view::flips_between(before, after, now, reduced, skip, &BoardMotion::default())
 }
 
 #[cfg(test)]
@@ -516,43 +428,5 @@ mod tests {
         assert_eq!(demo.get().unwrap().as_deref(), Some("{\"demo\":2}"));
         assert_eq!(main.get().unwrap().as_deref(), Some("{\"owner\":1}"));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn pickup_rests_at_pointer_minus_four_and_flips_only_changed_frames() {
-        let g = UiGesture {
-            kind: GestureKind::Move,
-            id: "v".into(),
-            fixture: "summary".into(),
-            region: Some(Region::Main),
-            down: (0.0, 0.0),
-            pointer: (100.0, 60.0),
-            lifted: true,
-            lifted_at: 0.0,
-            origin: Rect::new(10.0, 10.0, 50.0, 40.0),
-            zones: vec![],
-            guides: vec![],
-            tile: None,
-            moving: None,
-            grip: false,
-            scroll0: (0.0, 0.0),
-            extension: 0.0,
-            dir_x: 0.0,
-            hover_slot: None,
-        };
-        assert_eq!(g.picture(1000.0, false), Rect::new(96.0, 56.0, 50.0, 40.0));
-        assert_eq!(g.picture(0.0, false), g.origin);
-        let before = vec![
-            ("a".to_string(), Rect::new(0.0, 0.0, 1.0, 1.0)),
-            ("b".to_string(), Rect::new(5.0, 5.0, 1.0, 1.0)),
-        ];
-        let after = vec![
-            ("a".to_string(), Rect::new(0.0, 0.0, 1.0, 1.0)),
-            ("b".to_string(), Rect::new(9.0, 5.0, 1.0, 1.0)),
-        ];
-        let flips = flips_between(&before, &after, 0.0, false, None);
-        assert_eq!(flips.len(), 1);
-        assert_eq!(flips[0].id, "b");
-        assert!(flips_between(&before, &after, 0.0, true, None).is_empty());
     }
 }
