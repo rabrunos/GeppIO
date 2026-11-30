@@ -14,7 +14,11 @@
 //!   last row (clipped to the card's rounded corners).
 //!   It fits the emulator (and a running pseudoconsole) to its size, takes the wheel
 //!   (scrollback, or cursor keys on the alternate screen), the pointer selection and the
-//!   text input path (IME included).
+//!   text input path (IME included). xterm 6's overlay scrollbar ([`model::scrollbar`])
+//!   shows over the right edge while the pointer is over the terminal, while dragged and
+//!   shortly after a scroll; its slider drags and its track jumps. A program that enables
+//!   mouse reporting receives the pointer instead ([`model::mouse`]; Shift keeps the
+//!   selection).
 //! - The toolbar, the feedback line and the start (shell, environment and the revalidated
 //!   project folder, off the UI thread) belong to the [`Workbench`], which knows the project.
 //! - Keystrokes follow xterm (`geppio_core::terminal::keys`): Ctrl+Shift+C copies, Ctrl+V
@@ -41,6 +45,8 @@ use geppio_core::explorer::{DirectoryStore, NodeId};
 use geppio_core::terminal::{
     self as model, InputBudget, Phase, Shell, TerminalState,
     keys::{self, Key},
+    mouse::{self, Action as MouseAction, Button as MouseReportButton, Protocol},
+    scrollbar,
 };
 use geppui::{Metrics, Theme, ThemeName, button, css_weight, titled};
 use gpui::{
@@ -64,6 +70,8 @@ const FONT_FAMILY: &str = "Consolas";
 const FONT_SIZE: f32 = 13.0;
 /// xterm's row for Consolas 13px, in CSS px; it is rounded up to whole device pixels.
 const CELL_HEIGHT: f32 = 15.0;
+/// The cell's advance is measured at this multiple of the font size (no hinting) and scaled.
+const MEASURE_SCALE: f32 = 64.0;
 /// Chromium's wheel: one line of the system setting is 100/3 CSS px.
 const WHEEL_LINE: f32 = 100.0 / 3.0;
 /// How often the start looks again while the Explorer holds its grant, and for how long.
@@ -245,6 +253,55 @@ struct Drag {
     clicks: usize,
 }
 
+/// The overlay scrollbar's track as last painted: window px, and the CSS px the model uses.
+#[derive(Clone, Copy, Debug)]
+struct Track {
+    left: Pixels,
+    right: Pixels,
+    top: Pixels,
+    bottom: Pixels,
+    /// Window px per CSS px.
+    scale: f32,
+    /// The viewport and the content, CSS px.
+    visible: f32,
+    total: f32,
+    /// The slider, CSS px from the track's top.
+    slider_top: f32,
+    slider_size: f32,
+    cell_height: f32,
+    history: usize,
+}
+
+/// The overlay scrollbar's interaction and visibility.
+#[derive(Default)]
+struct Scrollbar {
+    /// The pointer is over the terminal (`_mouseIsOver`).
+    hovered: bool,
+    /// The pointer is over the slider.
+    over_slider: bool,
+    /// A slider drag: the pointer's offset and the slider's top (CSS px) when it began.
+    drag: Option<(f32, f32)>,
+    /// Shown until then after a scroll.
+    reveal_until: Option<Instant>,
+    /// The visibility the opacity moves towards, the opacity it left and when.
+    shown: bool,
+    from: f32,
+    changed: Option<Instant>,
+    /// The scroll position (lines from the top) and history when last painted.
+    position: Option<(usize, usize)>,
+    track: Option<Track>,
+    hide: Option<Task<()>>,
+}
+
+impl Scrollbar {
+    fn opacity(&self, now: Instant) -> f32 {
+        let elapsed = self
+            .changed
+            .map_or(f32::INFINITY, |at| now.duration_since(at).as_secs_f32());
+        scrollbar::opacity(self.from, self.shown, elapsed)
+    }
+}
+
 /// What the output task does next.
 enum Pump {
     Idle,
@@ -279,6 +336,18 @@ pub struct Terminal {
     dark: bool,
     /// Whether it had the focus when last painted (focus reports follow changes).
     focused: bool,
+    /// The mouse protocol the shell selected (followed here as xterm does: the emulator
+    /// ignores X10 and keeps normal tracking after `?9l`).
+    mouse_modes: mouse::MouseModes,
+    /// The last reported pointer event (xterm's `_lastEvent`).
+    last_mouse: Option<mouse::Event>,
+    /// The button of a reported press, until its release.
+    reporting: Option<MouseReportButton>,
+    scrollbar: Scrollbar,
+    /// The toolbar's sideways scroll (`.terminal-toolbar { overflow-x: auto }`) and a drag of
+    /// its scrollbar's thumb (the pointer's x and the offset when it began, window px).
+    pub toolbar_scroll: gpui::ScrollHandle,
+    toolbar_drag: Option<(Pixels, Pixels)>,
     _pump: Task<()>,
     /// Ends the shell when the app quits, even if this entity outlives the window.
     _quit: Subscription,
@@ -335,6 +404,12 @@ impl Terminal {
             wheel: 0.0,
             dark: false,
             focused: false,
+            mouse_modes: mouse::MouseModes::default(),
+            last_mouse: None,
+            reporting: None,
+            scrollbar: Scrollbar::default(),
+            toolbar_scroll: gpui::ScrollHandle::new(),
+            toolbar_drag: None,
             _pump: pump,
             _quit: quit,
         }
@@ -342,6 +417,9 @@ impl Terminal {
 
     fn reset_emulator(&mut self) {
         let (cols, rows) = self.size;
+        self.mouse_modes = mouse::MouseModes::default();
+        self.last_mouse = None;
+        self.reporting = None;
         self.term = emulator(cols, rows, self.listener.clone());
         self.parser = Processor::new();
         self.listener.0.borrow_mut().clear();
@@ -501,6 +579,7 @@ impl Terminal {
                 self.reset_emulator();
                 self.feedback = Some(model::OUTPUT_DROPPED.to_owned());
             }
+            self.mouse_modes.feed(page.data.as_bytes());
             self.parser.advance(&mut self.term, page.data.as_bytes());
             cx.notify();
         }
@@ -667,11 +746,117 @@ impl Terminal {
         (GridPoint::new(Line(line), Column(column)), side)
     }
 
+    /// The mouse protocol a program enabled (`CoreMouseService.activeProtocol`).
+    fn mouse_protocol(&self) -> Protocol {
+        self.mouse_modes.protocol
+    }
+
+    /// Reports one pointer event to the program (`triggerMouseEvent`), through the input
+    /// path like xterm's `onData`.
+    fn report_mouse(
+        &mut self,
+        button: MouseReportButton,
+        action: MouseAction,
+        position: Point<Pixels>,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(g) = self.geometry else {
+            return;
+        };
+        let (col, row) = mouse::cell(
+            f32::from(position.x - g.origin.x),
+            f32::from(position.y - g.origin.y),
+            (f32::from(g.cell.width), f32::from(g.cell.height)),
+            self.size,
+        );
+        let event = mouse::Event {
+            col,
+            row,
+            button,
+            action,
+            ctrl: modifiers.control,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+        };
+        let sgr = self.term.mode().contains(TermMode::SGR_MOUSE);
+        let protocol = self.mouse_protocol();
+        if let Some(report) = mouse::report(protocol, sgr, event, &mut self.last_mouse)
+            && !report.is_empty()
+        {
+            self.input(&report, cx);
+        }
+    }
+
+    /// Scrolls so the slider's top sits at `top` CSS px of the track.
+    fn scroll_to_slider(&mut self, track: &Track, top: f32) {
+        let position = scrollbar::position(track.visible, track.total, top);
+        let line = (position / track.cell_height).round() as usize;
+        let target = track.history.saturating_sub(line.min(track.history));
+        let current = self.term.grid().display_offset();
+        let delta = target as i64 - current as i64;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta as i32));
+        }
+    }
+
+    /// A press over the scrollbar's column while content scrolls: the slider drags, the
+    /// track jumps the slider's middle under the pointer and drags on (VS Code's
+    /// `scrollByPage: false`). Whether the scrollbar took it.
+    fn scrollbar_down(&mut self, position: Point<Pixels>) -> bool {
+        let Some(track) = self.scrollbar.track else {
+            return false;
+        };
+        if position.x < track.left
+            || position.x > track.right
+            || position.y < track.top
+            || position.y > track.bottom
+        {
+            return false;
+        }
+        let y = f32::from(position.y - track.top) / track.scale;
+        let top = if (track.slider_top..=track.slider_top + track.slider_size).contains(&y) {
+            track.slider_top
+        } else {
+            let top = y - track.slider_size / 2.0;
+            self.scroll_to_slider(&track, top);
+            top.clamp(0.0, track.visible - track.slider_size)
+        };
+        self.scrollbar.drag = Some((y, top));
+        true
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         let Some(g) = self.geometry else {
             return;
         };
+        if event.button == MouseButton::Left && self.scrollbar_down(event.position) {
+            cx.notify();
+            return;
+        }
+        // A program that asked for the mouse gets it; Shift keeps the selection
+        // (`shouldForceSelection`).
+        if self.mouse_protocol() != Protocol::None && !event.modifiers.shift {
+            let button = match event.button {
+                MouseButton::Left => MouseReportButton::Left,
+                MouseButton::Middle => MouseReportButton::Middle,
+                MouseButton::Right => MouseReportButton::Right,
+                _ => return,
+            };
+            self.reporting = Some(button);
+            self.report_mouse(
+                button,
+                MouseAction::Down,
+                event.position,
+                event.modifiers,
+                cx,
+            );
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
         let (at, side) = self.cell_at(&g, event.position);
         let kind = match event.click_count {
             2 => SelectionType::Semantic,
@@ -691,8 +876,57 @@ impl Terminal {
         cx.notify();
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    /// Every pointer move in the window (`hovered`: over the terminal): the scrollbar's
+    /// hover and drag, a reported move, or the selection's drag.
+    fn mouse_move(&mut self, event: &MouseMoveEvent, hovered: bool, cx: &mut Context<Self>) {
+        let over_slider = hovered
+            && self.scrollbar.track.is_some_and(|track| {
+                let y = f32::from(event.position.y - track.top) / track.scale;
+                event.position.x >= track.left
+                    && event.position.x <= track.right
+                    && (track.slider_top..=track.slider_top + track.slider_size).contains(&y)
+            });
+        let changed =
+            hovered != self.scrollbar.hovered || over_slider != self.scrollbar.over_slider;
+        self.scrollbar.hovered = hovered;
+        self.scrollbar.over_slider = over_slider;
+        if let (Some((start, top)), Some(track)) = (self.scrollbar.drag, self.scrollbar.track) {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.scrollbar.drag = None;
+            } else {
+                let y = f32::from(event.position.y - track.top) / track.scale;
+                self.scroll_to_slider(&track, top + y - start);
+            }
+            cx.notify();
+            return;
+        }
+        if self.mouse_protocol() != Protocol::None {
+            match (self.reporting, event.pressed_button) {
+                (Some(button), Some(_)) => self.report_mouse(
+                    button,
+                    MouseAction::Move,
+                    event.position,
+                    event.modifiers,
+                    cx,
+                ),
+                (None, None) if hovered => self.report_mouse(
+                    MouseReportButton::None,
+                    MouseAction::Move,
+                    event.position,
+                    event.modifiers,
+                    cx,
+                ),
+                _ => {}
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
         let (Some(drag), Some(g)) = (self.drag.as_mut(), self.geometry) else {
+            if changed {
+                cx.notify();
+            }
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -715,7 +949,24 @@ impl Terminal {
         cx.notify();
     }
 
-    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.scrollbar.drag.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.reporting.take().is_some() {
+            let button = match event.button {
+                MouseButton::Left => MouseReportButton::Left,
+                MouseButton::Middle => MouseReportButton::Middle,
+                MouseButton::Right => MouseReportButton::Right,
+                _ => return,
+            };
+            self.report_mouse(button, MouseAction::Up, event.position, event.modifiers, cx);
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
         if let Some(drag) = self.drag.take() {
             // A click without movement clears the selection (xterm).
             if !drag.moved && drag.clicks <= 1 {
@@ -723,6 +974,17 @@ impl Terminal {
             }
             cx.notify();
         }
+    }
+
+    /// The scrollbar shows for [`scrollbar::HIDE_AFTER`] after a scroll.
+    fn reveal_scrollbar(&mut self, cx: &mut Context<Self>) {
+        self.scrollbar.reveal_until = Some(Instant::now() + scrollbar::HIDE_AFTER);
+        self.scrollbar.hide = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(scrollbar::HIDE_AFTER + Duration::from_millis(20))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
     }
 
     fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
@@ -738,8 +1000,25 @@ impl Terminal {
         if rows == 0 {
             return;
         }
+        let protocol = self.mouse_protocol();
+        if protocol.wheel() {
+            // The program takes the wheel: one report per movement (xterm's `wheel`).
+            let action = if rows > 0 {
+                MouseAction::Up
+            } else {
+                MouseAction::Down
+            };
+            self.report_mouse(
+                MouseReportButton::Wheel,
+                action,
+                event.position,
+                event.modifiers,
+                cx,
+            );
+            return;
+        }
         let mode = *self.term.mode();
-        if mode.contains(TermMode::ALT_SCREEN) && !mode.intersects(TermMode::MOUSE_MODE) {
+        if mode.contains(TermMode::ALT_SCREEN) && protocol == Protocol::None {
             // The alternate screen has no history: the wheel moves the cursor (xterm).
             let key = if rows > 0 { "up" } else { "down" };
             if let Key::Send(bytes) = keys::encode(
@@ -906,6 +1185,10 @@ pub struct TerminalGrid {
 /// What a frame paints, in window pixels.
 pub struct Painted {
     hitbox: Hitbox,
+    /// The scrollbar's column while it shows (the arrow cursor).
+    track_hitbox: Option<Hitbox>,
+    /// The scrollbar's slider and its colour.
+    slider: Option<(Bounds<Pixels>, Hsla)>,
     background: Hsla,
     quads: Vec<(Bounds<Pixels>, Hsla)>,
     /// The strip below the last row: (rectangle, colour, rounded bottom-left,
@@ -977,9 +1260,12 @@ impl Element for TerminalGrid {
         let font_size = m.px(FONT_SIZE);
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&base);
+        // xterm's cell is the font's 'W' advance at 13 CSS px (`measureText`, unhinted and the
+        // same at every zoom and scale: 7.1475 for Consolas), measured large and scaled down
+        // so no size-dependent rounding enters; the zoom then scales it like the page's px.
         let cell_width = text_system
-            .advance(font_id, font_size, 'W')
-            .map(|s| s.width)
+            .advance(font_id, px(FONT_SIZE * MEASURE_SCALE), 'W')
+            .map(|s| m.px(f32::from(s.width) / MEASURE_SCALE))
             .unwrap_or(font_size * 0.55);
         let cell_height = m.ceil(CELL_HEIGHT);
         let cell = size(cell_width, cell_height);
@@ -995,14 +1281,77 @@ impl Element for TerminalGrid {
             .flatten();
         let origin = bounds.origin;
         let focused = !self.inert && self.view.read(cx).focus.is_focused(window);
-        self.view.update(cx, |t, _| {
+        let inert = self.inert;
+        let scale = f32::from(m.px(1.0));
+        let now = Instant::now();
+        let (slider, animating) = self.view.update(cx, |t, cx| {
             if let Some((cols, rows)) = fitted {
                 t.resize_to(cols, rows);
             }
             t.geometry = Some(Geometry { origin, cell });
             t.dark = dark;
             t.report_focus(focused);
+            if inert {
+                return (None, false);
+            }
+            // The overlay scrollbar over the viewport's right edge.
+            let grid = t.term.grid();
+            let rows = grid.screen_lines();
+            let history = grid.total_lines().saturating_sub(rows);
+            let line = history - grid.display_offset().min(history);
+            let cell_css = f32::from(cell_height) / scale;
+            let visible = rows as f32 * cell_css;
+            let total = (history + rows) as f32 * cell_css;
+            if t.scrollbar.position.is_some_and(|p| p != (line, history)) {
+                t.reveal_scrollbar(cx);
+            }
+            t.scrollbar.position = Some((line, history));
+            let placed = scrollbar::slider(visible, total, line as f32 * cell_css);
+            t.scrollbar.track = placed.map(|(slider_top, slider_size)| Track {
+                left: bounds.right() - px(scrollbar::WIDTH * scale),
+                right: bounds.right(),
+                top: origin.y,
+                bottom: origin.y + px(visible * scale),
+                scale,
+                visible,
+                total,
+                slider_top,
+                slider_size,
+                cell_height: cell_css,
+                history,
+            });
+            let want = placed.is_some()
+                && (t.scrollbar.hovered
+                    || t.scrollbar.drag.is_some()
+                    || t.scrollbar.reveal_until.is_some_and(|until| until > now));
+            if want != t.scrollbar.shown {
+                t.scrollbar.from = t.scrollbar.opacity(now);
+                t.scrollbar.shown = want;
+                t.scrollbar.changed = Some(now);
+            }
+            let opacity = t.scrollbar.opacity(now);
+            let animating = opacity != if want { 1.0 } else { 0.0 };
+            let alpha = if t.scrollbar.drag.is_some() {
+                scrollbar::ALPHA_ACTIVE
+            } else if t.scrollbar.over_slider {
+                scrollbar::ALPHA_HOVER
+            } else {
+                scrollbar::ALPHA
+            };
+            let slider = t.scrollbar.track.filter(|_| opacity > 0.0).map(|track| {
+                (
+                    Bounds::new(
+                        point(track.left, track.top + px(track.slider_top * scale)),
+                        size(px(scrollbar::WIDTH * scale), px(track.slider_size * scale)),
+                    ),
+                    alpha * opacity,
+                )
+            });
+            (slider, animating)
         });
+        if animating {
+            window.request_animation_frame();
+        }
         let t = self.view.read(cx);
         let (cols, rows) = (usize::from(t.size.0), usize::from(t.size.1));
         // A focused cursor is xterm's focused style; unfocused, or once the session ended, it
@@ -1312,8 +1661,20 @@ impl Element for TerminalGrid {
             lines.push((origin, shaped));
         }
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let track_hitbox = slider.map(|(rect, _)| {
+            window.insert_hitbox(
+                Bounds::new(
+                    point(rect.origin.x, origin.y),
+                    size(rect.size.width, cell_height * rows as f32),
+                ),
+                HitboxBehavior::Normal,
+            )
+        });
+        let slider = slider.map(|(rect, alpha)| (rect, rgba(pal.foreground, alpha)));
         Painted {
             hitbox,
+            track_hitbox,
+            slider,
             background: color(pal.background, false),
             quads,
             edges,
@@ -1392,31 +1753,48 @@ impl Element for TerminalGrid {
                     window.paint_quad(fill(quad, color));
                 }
             }
+            // The slider, clipped by the card's rounded bottom-right corner like the page's.
+            if let Some((rect, color)) = p.slider {
+                let tall = (bounds.bottom() - rect.origin.y).max(corner * 2.0);
+                let mut quad = fill(
+                    Bounds::new(
+                        point(rect.origin.x, bounds.bottom() - tall),
+                        size(rect.size.width, tall),
+                    ),
+                    color,
+                );
+                quad.corner_radii.bottom_right = corner;
+                window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+                    window.paint_quad(quad)
+                });
+            }
         });
         if self.inert {
             return;
         }
         window.set_cursor_style(CursorStyle::IBeam, &p.hitbox);
+        if let Some(track) = &p.track_hitbox {
+            window.set_cursor_style(CursorStyle::Arrow, track);
+        }
         let view = self.view.clone();
         let hitbox = p.hitbox.clone();
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble
-                && e.button == MouseButton::Left
-                && hitbox.is_hovered(window)
-            {
+            if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                 view.update(cx, |t, cx| t.mouse_down(e, window, cx));
             }
         });
         let view = self.view.clone();
-        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble && view.read(cx).drag.is_some() {
-                view.update(cx, |t, cx| t.mouse_move(e, cx));
+        let hitbox = p.hitbox.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                let hovered = hitbox.is_hovered(window);
+                view.update(cx, |t, cx| t.mouse_move(e, hovered, cx));
             }
         });
         let view = self.view.clone();
         window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                view.update(cx, |t, cx| t.mouse_up(cx));
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |t, cx| t.mouse_up(e, cx));
             }
         });
         let view = self.view.clone();
@@ -1571,12 +1949,38 @@ impl Workbench {
     /// output).
     pub(crate) fn trace_terminal(&self, cx: &App) -> serde_json::Value {
         let state = self.terminal_state(cx);
+        let t = self.terminal.read(cx);
+        let grid = t.term.grid();
+        let history = grid.total_lines().saturating_sub(grid.screen_lines());
+        let now = Instant::now();
         serde_json::json!({
             "phase": state.phase.as_str(),
             "shell": state.shell.map(Shell::name),
             "cols": state.cols,
             "rows": state.rows,
             "exitCode": state.exit_code,
+            // The mouse protocol a program asked for (never what it received).
+            "mouse": match t.mouse_protocol() {
+                Protocol::None => "none",
+                Protocol::X10 => "x10",
+                Protocol::Normal => "normal",
+                Protocol::Button => "button",
+                Protocol::Any => "any",
+            },
+            // The scrollback position and the overlay scrollbar (slider in window px).
+            "history": history,
+            "offset": grid.display_offset(),
+            "scrollbar": {
+                "shown": t.scrollbar.shown,
+                "opacity": (t.scrollbar.opacity(now) * 100.0).round() / 100.0,
+                "slider": t.scrollbar.track.map(|track| [
+                    f32::from(track.left).round(),
+                    (f32::from(track.top) + track.slider_top * track.scale).round(),
+                    (scrollbar::WIDTH * track.scale).round(),
+                    (track.slider_size * track.scale).round(),
+                ]),
+            },
+            "toolbarOverflow": f32::from(t.toolbar_scroll.max_offset().x).round(),
         })
     }
 
@@ -1643,13 +2047,19 @@ impl Workbench {
         let close = tool("terminal-close", "Encerrar", state.can_close()).when(!inert, |b| {
             b.on_click(move |_, _, cx| view.update(cx, |t, cx| t.close(cx)))
         });
+        // `.terminal-toolbar { overflow-x: auto }`: the phase label gives way first (it may
+        // shrink to nothing), then the toolbar scrolls sideways with Chromium's classic
+        // scrollbar below it.
+        let toolbar_scroll = terminal.toolbar_scroll.clone();
         let toolbar = div()
+            .id("terminal-toolbar")
             .flex()
             .flex_none()
             .items_center()
             .gap(m.px(6.0))
             .min_h(m.px(28.0))
-            .overflow_hidden()
+            .overflow_x_scroll()
+            .track_scroll(&toolbar_scroll)
             .text_size(m.px(11.0))
             .line_height(m.px((11.0f32 * 1.33).round()))
             .child(titled(
@@ -1665,6 +2075,7 @@ impl Workbench {
                 div()
                     .id("terminal-phase")
                     .min_w_0()
+                    .flex_shrink(1.0)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -1676,6 +2087,7 @@ impl Workbench {
             .child(copy)
             .child(interrupt)
             .child(close);
+        let toolbar_bar = classic_hbar(&self.terminal, &toolbar_scroll, inert, m, t);
         let view = self.terminal.clone();
         let host = div()
             .id("terminal-host")
@@ -1711,6 +2123,7 @@ impl Workbench {
             .overflow_hidden()
             .text_color(t.text)
             .child(toolbar)
+            .children(toolbar_bar)
             .child(host)
             .when_some(feedback, |el, text| {
                 // `.terminal-feedback` (`role="status"`): 11px, 1px margins, at most 36px.
@@ -1729,6 +2142,160 @@ impl Workbench {
             })
             .into_any_element()
     }
+}
+
+/// Chromium's classic horizontal scrollbar under a sideways-scrolling toolbar, while it
+/// overflows: a 15px track with 15px arrow buttons (40px per click) and a 9px thumb that
+/// drags (`color-scheme` dark: track #2c2c2c, thumb and arrows #9f9f9f; light: #f1f1f1,
+/// #c1c1c1 and #a3a3a3). `None` while nothing overflows.
+fn classic_hbar(
+    view: &Entity<Terminal>,
+    scroll: &gpui::ScrollHandle,
+    inert: bool,
+    m: Metrics,
+    t: Theme,
+) -> Option<AnyElement> {
+    let max = scroll.max_offset().x;
+    let width = scroll.bounds().size.width;
+    if max <= px(0.5) || width <= px(0.0) {
+        return None;
+    }
+    let dark = t.name == ThemeName::Dark;
+    let (track, thumb, arrow) = if dark {
+        (0x2c2c2c, 0x9f9f9f, 0x9f9f9f)
+    } else {
+        (0xf1f1f1, 0xc1c1c1, 0xa3a3a3)
+    };
+    let button = m.px(15.0);
+    let inner = (width - button * 2.0).max(px(0.0));
+    let content = width + max;
+    let length = (inner * (width / content)).max(m.px(17.0)).min(inner);
+    let offset = -scroll.offset().x;
+    let at = button + (inner - length) * (offset / max).clamp(0.0, 1.0);
+    let step = move |scroll: &gpui::ScrollHandle, delta: Pixels| {
+        let max = scroll.max_offset().x;
+        let next = (-scroll.offset().x + delta).clamp(px(0.0), max);
+        scroll.set_offset(point(-next, scroll.offset().y));
+    };
+    // A triangle pointing out of the track, filling `bounds` (4px wide, 7px tall).
+    let triangle = |left: bool, bounds: Bounds<Pixels>| {
+        let (w, h) = (bounds.size.width, bounds.size.height);
+        let (x0, x1) = if left { (w, px(0.0)) } else { (px(0.0), w) };
+        let o = bounds.origin;
+        let mut path = gpui::PathBuilder::fill();
+        path.move_to(point(o.x + x0, o.y));
+        path.line_to(point(o.x + x1, o.y + h / 2.0));
+        path.line_to(point(o.x + x0, o.y + h));
+        path.close();
+        path
+    };
+    let arrow_button = |id: &'static str, left: bool| {
+        let scroll = scroll.clone();
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .when(left, |el| el.left_0())
+            .when(!left, |el| el.right_0())
+            .w(button)
+            .h(button)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        if let Ok(shape) = triangle(left, bounds).build() {
+                            window.paint_path(shape, gpui::rgb(arrow));
+                        }
+                    },
+                )
+                .w(m.px(4.0))
+                .h(m.px(7.0)),
+            )
+            .when(!inert, |el| {
+                el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    step(&scroll, px(if left { -40.0 } else { 40.0 }));
+                    cx.stop_propagation();
+                })
+            })
+    };
+    let drag_view = view.clone();
+    let drag_scroll = scroll.clone();
+    let probe = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let view = drag_view.clone();
+            let scroll = drag_scroll.clone();
+            let thumb_bounds = Bounds::new(
+                point(bounds.origin.x + at, bounds.origin.y),
+                size(length, bounds.size.height),
+            );
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture
+                    && e.button == MouseButton::Left
+                    && thumb_bounds.contains(&e.position)
+                {
+                    view.update(cx, |t, _| {
+                        t.toolbar_drag = Some((e.position.x, -scroll.offset().x));
+                    });
+                    cx.stop_propagation();
+                }
+            });
+            let view = drag_view.clone();
+            let scroll = drag_scroll.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let Some((start, origin)) = view.read(cx).toolbar_drag else {
+                    return;
+                };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    view.update(cx, |t, _| t.toolbar_drag = None);
+                    return;
+                }
+                let travel = (inner - length).max(px(1.0));
+                let next = (origin + (e.position.x - start) * (max / travel)).clamp(px(0.0), max);
+                scroll.set_offset(point(-next, scroll.offset().y));
+                view.update(cx, |_, cx| cx.notify());
+            });
+            let view = drag_view.clone();
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                    view.update(cx, |t, _| t.toolbar_drag = None);
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    Some(
+        div()
+            .id("terminal-toolbar-scrollbar")
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(button)
+            .bg(gpui::rgb(track))
+            .child(arrow_button("terminal-toolbar-scroll-left", true))
+            .child(arrow_button("terminal-toolbar-scroll-right", false))
+            .child(
+                div()
+                    .absolute()
+                    .left(at)
+                    .top(m.px(3.0))
+                    .w(length)
+                    .h(m.px(9.0))
+                    .rounded(m.px(4.5))
+                    .bg(gpui::rgb(thumb)),
+            )
+            .when(!inert, |el| el.child(probe))
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]

@@ -21,6 +21,10 @@
 //!   that owns them ([`active_window`]);
 //! - the terminal's pseudoconsole and shell process ([`Pty`]).
 //! - the Git process tree's kill-on-close job ([`adopt_suspended`], [`ProcessJob`]).
+//! - the SHA-256 of a remembered document's confirmed bytes ([`sha256`]): Windows CNG's
+//!   default SHA-256 provider (`BCryptOpenAlgorithmProvider`), one `BCryptHash` call over
+//!   the caller's slice into a 32-byte local, and `BCryptCloseAlgorithmProvider` by a guard.
+//!   Only bytes the host already read cross the boundary; nothing is kept between calls.
 //!
 //! User-derived input crosses the boundary only as paths and dialog text. A path is a
 //! folder the user picked or an entry the Explorer listed below it, in the verbatim
@@ -208,6 +212,27 @@ mod windows {
             radio: *mut i32,
             verification: *mut i32,
         ) -> i32;
+    }
+
+    // Windows CNG (`bcrypt.dll`, part of the OS): the SHA-256 of the remembered documents.
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            algorithm: *mut *mut c_void,
+            id: *const u16,
+            implementation: *const u16,
+            flags: u32,
+        ) -> i32;
+        fn BCryptHash(
+            algorithm: *mut c_void,
+            secret: *const u8,
+            secret_length: u32,
+            input: *const u8,
+            input_length: u32,
+            output: *mut u8,
+            output_length: u32,
+        ) -> i32;
+        fn BCryptCloseAlgorithmProvider(algorithm: *mut c_void, flags: u32) -> i32;
     }
 
     /// `FILETIME`: 100 ns intervals since 1601-01-01 UTC.
@@ -892,6 +917,51 @@ mod windows {
             minute: local.minute,
             second: local.second,
         })
+    }
+
+    /// See `super::sha256`.
+    pub fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+        // `BCryptHash` takes a 32-bit length; nothing the host hashes comes near it.
+        let length = u32::try_from(bytes.len()).ok()?;
+        // BCRYPT_SHA256_ALGORITHM, NUL-terminated.
+        let id: Vec<u16> = "SHA256".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut algorithm: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `algorithm` is a live, aligned local the call writes one handle to; `id` is
+        // a NUL-terminated UTF-16 buffer that outlives the call; a null implementation selects
+        // the default (Microsoft primitive) provider; no flag is set.
+        let status = unsafe {
+            BCryptOpenAlgorithmProvider(&mut algorithm, id.as_ptr(), std::ptr::null(), 0)
+        };
+        if status < 0 || algorithm.is_null() {
+            return None;
+        }
+        /// Closes the provider exactly once, on every path.
+        struct Provider(*mut c_void);
+        impl Drop for Provider {
+            fn drop(&mut self) {
+                // SAFETY: the handle came from a successful `BCryptOpenAlgorithmProvider` and is
+                // closed only here.
+                unsafe { BCryptCloseAlgorithmProvider(self.0, 0) };
+            }
+        }
+        let provider = Provider(algorithm);
+        let mut digest = [0u8; 32];
+        // SAFETY: the provider handle is open; no secret (a plain hash, not an HMAC); `bytes`
+        // is readable for `length` bytes (an empty slice's pointer is never read); `digest` is
+        // a live local of exactly the SHA-256 output length, which the call fills.
+        let status = unsafe {
+            BCryptHash(
+                provider.0,
+                std::ptr::null(),
+                0,
+                bytes.as_ptr(),
+                length,
+                digest.as_mut_ptr(),
+                digest.len() as u32,
+            )
+        };
+        drop(provider);
+        (status >= 0).then_some(digest)
     }
 
     pub fn portuguese_ui() -> bool {
@@ -1759,6 +1829,33 @@ pub fn choose(
     }
 }
 
+/// The SHA-256 of `bytes` through Windows CNG (`BCryptOpenAlgorithmProvider(SHA256)`,
+/// `BCryptHash`, `BCryptCloseAlgorithmProvider`): the confirmed fingerprint of a remembered
+/// document's saved bytes. `None` off Windows, for an input of 4 GiB or more, or when CNG
+/// refuses (the file is then simply not remembered).
+pub fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    #[cfg(windows)]
+    {
+        windows::sha256(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// [`sha256`] as lowercase hex (`digest('hex')`).
+pub fn sha256_hex(bytes: &[u8]) -> Option<String> {
+    use std::fmt::Write as _;
+    let digest = sha256(bytes)?;
+    let mut text = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(text, "{byte:02x}");
+    }
+    Some(text)
+}
+
 /// True when the Windows display language is Portuguese.
 pub fn portuguese_ui() -> bool {
     #[cfg(windows)]
@@ -2319,6 +2416,48 @@ mod job_tests {
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .is_ok(),
                 "the pipe closed: no member of the tree survived ({kill_on_close})"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sha256_tests {
+    use super::{sha256, sha256_hex};
+
+    /// FIPS 180-4 / NIST CSRC example values, and agreement with the project-owned
+    /// implementation (`geppio_core::digest`) on every block-boundary length.
+    #[test]
+    fn cng_sha256_matches_the_standard_vectors() {
+        let vectors: [(&[u8], &str); 3] = [
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(sha256_hex(input).as_deref(), Some(expected));
+        }
+        let million = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&million).as_deref(),
+            Some("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+        );
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+        for length in [1, 55, 56, 63, 64, 65, 119, 120, 128, 300] {
+            let slice = &bytes[..length];
+            assert_eq!(
+                sha256(slice),
+                Some(geppio_core::digest::sha256(slice)),
+                "length {length}"
             );
         }
     }

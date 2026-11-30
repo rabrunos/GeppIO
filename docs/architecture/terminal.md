@@ -111,8 +111,27 @@ per page), the shell paths, the fixed arguments, the environment filter and the 
   `tools/check-modules.ts` refuses them in first-party sources. OSC 52 is ignored.
 - **Drawing.** Consolas 13 px drawn with GPUI, the 16 ANSI colours plus 256 and truecolor, the
   reference's xterm theme for both themes, a block cursor (hollow when unfocused or ended), the
-  selection, Ctrl+Shift+C copy and Ctrl+V paste (bracketed paste strips ESC).
-- **Trace.** The test trace carries the phase, shell name, columns, rows and exit code only.
+  selection, Ctrl+Shift+C copy and Ctrl+V paste (bracketed paste strips ESC). The cell is xterm's:
+  the font's 'W' advance at 13 CSS px, unhinted (7.1475 px, Chromium's `measureText`), so the
+  columns and rows match xterm's for the same area at every zoom (123×7 at 1280×800, 213×7 at
+  1920×800).
+- **Scrollbar.** xterm 6's overlay scrollbar (VS Code's `ScrollbarState`): 14 px at the right
+  edge, a slider at least 20 px long in the foreground colour at 20 % (40 % under the pointer, 50 %
+  while dragged), shown while the pointer is over the terminal, while dragged and for 500 ms after
+  a scroll (100 ms fade in, 800 ms fade out). The slider drags and the track jumps it under the
+  pointer.
+- **Mouse reporting.** A program that enables X10, normal, button or any-event tracking receives
+  the pointer (press, release, drag, motion and wheel, xterm's filters) as SGR reports through the
+  input path; Shift keeps the selection. The protocol is followed in the output in one place,
+  as xterm does (the emulator ignores X10 and keeps normal tracking after a later `?9l`). The default (byte) encoding is swallowed, as the reference does: xterm hands it to
+  `onBinary`, which the reference does not wire.
+- **Keys.** Electron's zoom accelerators (Ctrl+0, Ctrl+Plus as Ctrl+Shift+=, Ctrl+-, exact
+  modifiers) win over the terminal, because xterm leaves them unhandled; F11, Ctrl+M and Ctrl+W
+  reach the shell (`ESC [ 23 ~`, CR, ETB), as in the reference.
+- **Toolbar.** It scrolls sideways when it overflows (`overflow-x: auto`): the phase label gives
+  way first, then Chromium's classic 15 px scrollbar shows below it.
+- **Trace.** The test trace carries the phase, shell name, columns, rows, exit code, the mouse
+  protocol a program asked for, the scrollback position and the scrollbar's state only.
 
 ## Dependencies and runtime
 

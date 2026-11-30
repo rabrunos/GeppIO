@@ -11,7 +11,11 @@
 //! use and tests.
 use std::ops::Range;
 
+use std::rc::Rc;
+
+use super::brackets::{BracketCache, BracketIndex};
 use super::buffer::{TextBuffer, utf16_len};
+use super::folding::{self, FoldRange, Folds};
 use super::history::{Edit, History};
 use super::syntax::{Highlighter, Language, Token};
 use super::words;
@@ -272,6 +276,10 @@ pub struct Document {
     pub(crate) syntax: Highlighter,
     /// Widest line in visible columns, for the version and tab size it was measured at.
     widest: Option<(u64, usize, usize)>,
+    /// Bracket pairs and Markdown headings per line, and the last version's index.
+    brackets: BracketCache,
+    /// The folding ranges of a version and tab size.
+    folds: Option<(u64, usize, Rc<Vec<FoldRange>>)>,
 }
 
 impl Default for Document {
@@ -292,6 +300,8 @@ impl Document {
             composition: None,
             syntax: Highlighter::default(),
             widest: None,
+            brackets: BracketCache::default(),
+            folds: None,
         }
     }
 
@@ -301,6 +311,8 @@ impl Document {
         self.history.clear();
         self.composition = None;
         self.syntax.reset();
+        self.brackets.reset();
+        self.folds = None;
         self.version += 1;
         self.alternative = self.version;
     }
@@ -362,7 +374,38 @@ impl Document {
     }
     /// Changes the highlighting language (the text and history stay).
     pub fn set_language(&mut self, language: Language) {
-        self.syntax.set_language(language);
+        if language != self.syntax.language() {
+            self.syntax.set_language(language);
+            self.brackets.reset();
+            self.folds = None;
+        }
+    }
+
+    /// The bracket pairs (and Markdown headings) of the current version.
+    pub fn bracket_index(&mut self) -> Rc<BracketIndex> {
+        self.brackets
+            .index(self.version, &self.buffer, &mut self.syntax)
+    }
+
+    /// The folding ranges of the current version.
+    pub fn fold_ranges(&mut self) -> Rc<Vec<FoldRange>> {
+        let tab = self.indent.size;
+        if let Some((v, t, ranges)) = &self.folds
+            && *v == self.version
+            && *t == tab
+        {
+            return ranges.clone();
+        }
+        let language = self.syntax.language();
+        let index = folding::uses_brackets(language).then(|| self.bracket_index());
+        let ranges = Rc::new(folding::compute_ranges(
+            language,
+            &self.buffer,
+            tab,
+            index.as_deref(),
+        ));
+        self.folds = Some((self.version, tab, ranges.clone()));
+        ranges
     }
 
     /// The displayed position of `offset`.
@@ -451,6 +494,7 @@ impl Document {
             let added = e.new.bytes().filter(|&b| b == b'\n').count();
             self.buffer.replace(e.range.clone(), &e.new);
             self.syntax.edited(line, removed, added);
+            self.brackets.edited(line, removed, added);
             out.push(TextEdit {
                 range: e.range.clone(),
                 text: e.new.clone(),
@@ -491,11 +535,13 @@ impl Document {
 }
 
 /// One view's selections: never empty, in insertion order with the primary one first,
-/// never overlapping (Monaco's merge rule), each with its sticky visible column.
+/// never overlapping (Monaco's merge rule), each with its sticky visible column; and the
+/// view's collapsed folding regions, which the caret motions skip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursors {
     sels: Vec<Selection>,
     goals: Vec<Option<usize>>,
+    pub(crate) folds: Folds,
 }
 
 impl Default for Cursors {
@@ -503,6 +549,7 @@ impl Default for Cursors {
         Self {
             sels: vec![Selection::caret(0)],
             goals: vec![None],
+            folds: Folds::default(),
         }
     }
 }
@@ -534,6 +581,10 @@ impl Cursors {
     pub(crate) fn goal(&self, index: usize) -> Option<usize> {
         self.goals.get(index).copied().flatten()
     }
+    /// The view's collapsed folding regions.
+    pub fn folds(&self) -> &Folds {
+        &self.folds
+    }
 
     /// Replaces the selections (clipped to `buffer`); overlapping ones merge.
     pub fn set(&mut self, sels: Vec<Selection>, buffer: &TextBuffer) {
@@ -548,7 +599,11 @@ impl Cursors {
         buffer: &TextBuffer,
     ) {
         if sels.is_empty() {
-            *self = Self::default();
+            let folds = std::mem::take(&mut self.folds);
+            *self = Self {
+                folds,
+                ..Self::default()
+            };
             return;
         }
         self.sels = sels
@@ -623,6 +678,7 @@ impl Cursors {
                 }
             })
             .collect();
+        self.folds.follow(edits);
         self.set(sels, buffer);
     }
 }

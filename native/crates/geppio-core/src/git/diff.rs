@@ -269,9 +269,112 @@ pub fn side_by_side(original: &str, modified: &str, deadline: Option<Instant>) -
     SideBySide { rows, changed }
 }
 
+/// Monaco's `renderSideBySideInlineBreakpoint`: under this diff editor width (CSS px) and
+/// with `useInlineViewWhenSpaceIsLimited`, the comparison shows one inline editor.
+pub const INLINE_BREAKPOINT: f32 = 900.0;
+
+/// One line of the inline view: an unchanged line with both numbers, a removed line (its
+/// original number) or an inserted line (its modified number).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineLine {
+    Same {
+        original: usize,
+        modified: usize,
+        line: DiffLine,
+    },
+    Removed(DiffLine),
+    Inserted(DiffLine),
+}
+
+/// The inline view of a comparison: each change's removed lines above its inserted ones,
+/// in order, with the unchanged lines between.
+pub fn inline(diff: &SideBySide) -> Vec<InlineLine> {
+    let mut out = Vec::with_capacity(diff.rows.len());
+    let mut removed = Vec::new();
+    let mut inserted = Vec::new();
+    let flush =
+        |out: &mut Vec<InlineLine>, removed: &mut Vec<DiffLine>, inserted: &mut Vec<DiffLine>| {
+            out.extend(removed.drain(..).map(InlineLine::Removed));
+            out.extend(inserted.drain(..).map(InlineLine::Inserted));
+        };
+    for row in &diff.rows {
+        let left = row.left.as_ref().filter(|l| l.changed);
+        let right = row.right.as_ref().filter(|r| r.changed);
+        if left.is_some() || right.is_some() || row.left.is_none() || row.right.is_none() {
+            removed.extend(left.cloned());
+            inserted.extend(right.cloned());
+            // An unchanged line beside a filler still shows once.
+            if let (Some(line), None) | (None, Some(line)) = (
+                row.left.as_ref().filter(|l| !l.changed),
+                row.right.as_ref().filter(|r| !r.changed),
+            ) {
+                flush(&mut out, &mut removed, &mut inserted);
+                out.push(InlineLine::Same {
+                    original: line.number,
+                    modified: line.number,
+                    line: line.clone(),
+                });
+            }
+            continue;
+        }
+        flush(&mut out, &mut removed, &mut inserted);
+        if let (Some(left), Some(right)) = (&row.left, &row.right) {
+            out.push(InlineLine::Same {
+                original: left.number,
+                modified: right.number,
+                line: right.clone(),
+            });
+        }
+    }
+    flush(&mut out, &mut removed, &mut inserted);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inline_view_puts_removals_above_insertions() {
+        let diff = side_by_side(
+            "export function main() {\n  return 1\n}\n",
+            "export function main() {\n  return 2\n}\n",
+            None,
+        );
+        let view = inline(&diff);
+        let shape: Vec<(char, Option<usize>, Option<usize>)> = view
+            .iter()
+            .map(|l| match l {
+                InlineLine::Same {
+                    original, modified, ..
+                } => ('=', Some(*original), Some(*modified)),
+                InlineLine::Removed(l) => ('-', Some(l.number), None),
+                InlineLine::Inserted(l) => ('+', None, Some(l.number)),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ('=', Some(1), Some(1)),
+                ('-', Some(2), None),
+                ('+', None, Some(2)),
+                ('=', Some(3), Some(3)),
+                ('=', Some(4), Some(4)),
+            ]
+        );
+        // Insertions only: the later lines keep both numbers.
+        let added = inline(&side_by_side("a\nb\n", "a\nx\ny\nb\n", None));
+        assert!(matches!(added[1], InlineLine::Inserted(ref l) if l.number == 2));
+        assert!(matches!(added[2], InlineLine::Inserted(ref l) if l.number == 3));
+        assert!(matches!(
+            added[3],
+            InlineLine::Same {
+                original: 2,
+                modified: 4,
+                ..
+            }
+        ));
+    }
 
     /// A byte range (written as a struct so a one-element list reads as data).
     fn r(start: usize, end: usize) -> Range<usize> {

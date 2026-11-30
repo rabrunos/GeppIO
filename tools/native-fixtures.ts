@@ -43,6 +43,9 @@ import { ExplorerSession, findExplorerChild } from '../src/geppio/src/renderer/s
 import type { ExplorerState } from '../src/geppio/src/renderer/src/files-editor/explorer-session.ts'
 import type { EditorSession } from '../src/geppio/src/renderer/src/files-editor/session.ts'
 import { parseWorkspaceRecord, WORKSPACE_RECOVERY_LIMIT, workspaceMetadataError } from '../src/geppio/src/main/workspace-recovery.ts'
+import type { WorkspaceRecord } from '../src/geppio/src/main/workspace-recovery.ts'
+import { mapTabArrangement } from '../src/geppio/src/shared/workspace.ts'
+import type { TabArrangement } from '../src/geppio/src/shared/workspace.ts'
 
 export const FIXTURE_DIR = 'native/crates/geppio-core/tests/fixtures'
 type Kind = 'move' | Direction
@@ -1761,16 +1764,121 @@ async function workspaceFixtures() {
       let expected: Record<string, unknown>
       try {
         const value = parseWorkspaceRecord(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)))
-        const record = { schemaVersion: 1, remember: value.remember, project: value.project && { path: value.project.path, chain: value.project.chain },
-          files: value.files.map(f => ({ names: f.names, hash: f.hash, dirty: f.dirty, language: f.language, selection: { start: f.selection.start, end: f.selection.end, top: f.selection.top, left: f.selection.left } })),
-          active: value.active, ...(value.arrangement ? { arrangement: { split: value.arrangement.split, active: value.arrangement.active, sides: value.arrangement.sides, selected: value.arrangement.selected, pinned: value.arrangement.pinned } } : {}) }
-        expected = { ok: true, json: JSON.stringify(record), name: value.project ? win32.basename(value.project.path).slice(0, 255) || 'Projeto' : null,
+        expected = { ok: true, json: workspaceJson(value), name: value.project ? win32.basename(value.project.path).slice(0, 255) || 'Projeto' : null,
           tabs: value.files.length, unsaved: value.files.filter(f => f.dirty).length }
       } catch { expected = { ok: false } }
       cases.push({ ...input, expected })
     }
   })
-  return document({ limit: WORKSPACE_RECOVERY_LIMIT, metadataError: workspaceMetadataError, cases })
+  return document({ limit: WORKSPACE_RECOVERY_LIMIT, metadataError: workspaceMetadataError, cases, records: await workspaceRecordFixtures(), restorations: workspaceRestorations() })
+}
+
+/** A record in one fixed field order (the native serializer's), whatever order built it. */
+function workspaceJson(value: WorkspaceRecord) {
+  return JSON.stringify({ schemaVersion: 1, remember: value.remember, project: value.project && { path: value.project.path, chain: value.project.chain },
+    files: value.files.map(f => ({ names: f.names, hash: f.hash, dirty: f.dirty, language: f.language, selection: { start: f.selection.start, end: f.selection.end, top: f.selection.top, left: f.selection.left } })),
+    active: value.active, ...(value.arrangement ? { arrangement: { split: value.arrangement.split, active: value.arrangement.active, sides: value.arrangement.sides, selected: value.arrangement.selected, pinned: value.arrangement.pinned } } : {}) })
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Remembered documents (native 119). main/workspace.ts WorkspaceOwner.record (with its
+ * private retainMissing) runs over stand-ins for the window's DirectoryStore, DocumentStore
+ * and WorkspaceRecovery that answer descriptor, snapshots, filePath, fingerprint and the
+ * remember preference; the views, the arrangement and missingFiles are the owner's own
+ * fields, set as remember() and restore() set them. node:path and process.platform behave as
+ * on Windows. Each case gives the documents in opening order (an untitled one has no path),
+ * the active id, the views, the arrangement over ids, the pending missing files and `clean`;
+ * the outcome is the record (or the refusal's message) and the indices still missing.
+ * ------------------------------------------------------------------------------------- */
+async function workspaceRecordFixtures() {
+  const { WorkspaceOwner } = await import('../src/geppio/src/main/workspace.ts')
+  const hash = (n: number) => n.toString(16).padStart(2, '0').repeat(32)
+  const project = { path: 'C:\\Projetos\\app', chain: '7:2:2000/7:1:1000' }
+  type Doc = { id: string; path: string | null; hash: string | null }
+  type View = { id: string; dirty: boolean; language: string | null; selection: { start: number; end: number; top: number; left: number } }
+  type Case = { documents: Doc[]; active: string | null; views: View[]; arrangement?: TabArrangement<string>; missing?: { source: WorkspaceRecord; indices: number[] }; clean?: boolean; project?: { path: string; chain: string } | null }
+  const doc = (id: string, path: string | null, n: number | null = 1): Doc => ({ id, path, hash: n === null ? null : hash(n) })
+  const view = (id: string, dirty = false, language: string | null = null, start = 0, end = 0, top = 0, left = 0): View => ({ id, dirty, language, selection: { start, end, top, left } })
+  const inside = (names: string) => project.path + '\\' + names
+  const file = (names: string[], n = 9, dirty = false) => ({ names, hash: hash(n), dirty, language: null, selection: { start: 1, end: 2, top: 30, left: 0 } })
+  const source = (files: ReturnType<typeof file>[], arrangement?: TabArrangement<number>): WorkspaceRecord => ({ schemaVersion: 1, remember: true, project, files, active: 0, ...(arrangement ? { arrangement } : {}) })
+  const abc = [file(['a.ts']), file(['src', 'b.md'], 10, true), file(['c.css'], 11)]
+  const saved = { split: true, active: 0 as const, sides: [[0, 1], [2]] as [number[], number[]], selected: [1, 2] as [number, number], pinned: [1] }
+  const many = Array.from({ length: 7 }, (_, i) => doc('m' + i, inside('m' + i + '.txt'), i + 20))
+  const cases: Case[] = [
+    { documents: [doc('a', inside('src\\a.ts')), doc('u', null, null), doc('o', 'C:\\Outro\\x.md'), doc('b', 'C:\\PROJETOS\\APP\\b.md', 2), doc('g', inside('.git\\c'), 3), doc('h', inside('sem-hash.txt'), null)],
+      active: 'b', views: [view('a', true, 'TypeScript', 4, 2, 120, 8), view('b', false, 'Markdown', 0, 5)],
+      arrangement: { split: true, active: 1, sides: [['a', 'u', 'o'], ['b', 'g', 'h']], selected: ['o', 'b'], pinned: ['b', 'a'] } },
+    { documents: [doc('a', inside('a.ts')), doc('b', inside('b.md'), 2)], active: 'a', views: [view('a', true), view('b', true, 'JSON')], clean: true },
+    { documents: [doc('a', inside('a.ts'))], active: null, views: [] },
+    { documents: [doc('d', inside(Array.from({ length: 32 }, () => 'd').join('\\') + '\\x')), doc('e', inside(Array.from({ length: 31 }, () => 'd').join('\\') + '\\x'), 4)], active: 'e', views: [],
+      arrangement: { split: false, active: 0, sides: [['d', 'e'], []], selected: ['d', null], pinned: ['d'] } },
+    { documents: [], active: null, views: [], arrangement: { split: true, active: 1, sides: [[], []], selected: [null, null], pinned: [] } },
+    { documents: [doc('a', inside('a.ts'), 9)], active: 'a', views: [view('a')], arrangement: { split: true, active: 0, sides: [['a'], []], selected: ['a', null], pinned: [] },
+      missing: { source: source(abc, saved), indices: [1, 2] } },
+    { documents: [doc('a', inside('a.ts'), 9), doc('c', inside('C.CSS'), 11)], active: 'c', views: [], arrangement: { split: false, active: 0, sides: [['c', 'a'], []], selected: ['c', null], pinned: [] },
+      missing: { source: source(abc, saved), indices: [1, 2] } },
+    { documents: [doc('a', inside('a.ts'), 9)], active: 'a', views: [], arrangement: { split: false, active: 0, sides: [['a'], []], selected: ['a', null], pinned: [] },
+      missing: { source: source(abc), indices: [1, 2] } },
+    { documents: [doc('a', inside('a.ts'), 9)], active: 'a', views: [], missing: { source: source(abc), indices: [2] } },
+    { documents: [doc('a', inside('a.ts'), 9)], active: 'a', views: [], arrangement: { split: false, active: 0, sides: [['a'], []], selected: ['a', null], pinned: [] },
+      missing: { source: { ...source(abc), project: { path: project.path, chain: '1:1:1' } }, indices: [1, 2] } },
+    { documents: many, active: 'm0', views: [], arrangement: { split: false, active: 0, sides: [many.map(d => d.id), []], selected: ['m0', null], pinned: [] },
+      missing: { source: source(abc, saved), indices: [1, 2] } },
+    { documents: many.slice(0, 6), active: 'm5', views: [], arrangement: { split: true, active: 1, sides: [['m0', 'm1', 'm2'], ['m3', 'm4', 'm5']], selected: ['m0', 'm5'], pinned: ['m4'] },
+      missing: { source: source(abc, saved), indices: [1, 2] } },
+    { documents: [doc('a', inside('a.ts'))], active: 'a', views: [view('a', true)], project: null }
+  ]
+  const out: unknown[] = []
+  await onFakeWindows(new FakeFs(), async () => {
+    for (const c of cases) {
+      const descriptor = c.project === undefined ? project : c.project
+      const directories = { descriptor, snapshot: descriptor ? { id: 'root' } : null }
+      const documents = { snapshots: c.documents.map(d => ({ id: d.id })), snapshot: c.active ? { id: c.active } : null,
+        filePath: (id: string) => c.documents.find(d => d.id === id)!.path, fingerprint: (id: string) => c.documents.find(d => d.id === id)!.hash }
+      const recovery = { snapshot: { record: { remember: true }, error: null } }
+      const owner = new WorkspaceOwner(directories as never, documents as never, recovery as never, () => undefined) as unknown as Record<string, unknown>
+      owner.views = new Map(c.views.map(v => [v.id, { ...v, revision: 'r' }]))
+      owner.arrangement = c.arrangement && structuredClone(c.arrangement)
+      const pending = c.missing && { source: structuredClone(c.missing.source), indices: new Set(c.missing.indices) }
+      owner.missingFiles = pending
+      let expected: Record<string, unknown>
+      try {
+        const record = (owner.record as (clean: boolean, remember: boolean) => WorkspaceRecord).call(owner, c.clean ?? false, true)
+        expected = { ok: true, json: workspaceJson(parseWorkspaceRecord(JSON.parse(JSON.stringify(record)))) }
+      } catch (error) { expected = { ok: false, error: (error as Error).message } }
+      out.push({ ...c, project: descriptor, expected: { ...expected, missing: pending ? [...pending.indices].sort((a, b) => a - b) : null } })
+    }
+  })
+  return out
+}
+
+/** The tail of WorkspaceOwner.restore, quoted (it runs inline after the reads): the
+ * remembered arrangement mapped to the restored files, the focus moving off an empty focused
+ * group, and the file to activate. `restored` is the restored file indices in order. */
+function workspaceRestorations() {
+  type Arrangement = TabArrangement<number>
+  const cases: [Arrangement | undefined, number, number[]][] = [
+    [{ split: true, active: 1, sides: [[0, 1], [2]], selected: [1, 2], pinned: [2, 0] }, 0, [0, 1, 2]],
+    [{ split: true, active: 1, sides: [[0, 1], [2]], selected: [1, 2], pinned: [2] }, 2, [0, 1]],
+    [{ split: true, active: 0, sides: [[0], [1, 2]], selected: [0, 2], pinned: [] }, 0, [1, 2]],
+    [{ split: false, active: 0, sides: [[2, 1, 0], []], selected: [1, null], pinned: [1] }, 0, [0, 2]],
+    [{ split: true, active: 0, sides: [[0], [1]], selected: [0, 1], pinned: [] }, 1, []],
+    [undefined, 1, [0, 1, 2]], [undefined, 2, [0, 1]], [undefined, -1, [1, 2]], [undefined, 0, []]
+  ]
+  return cases.map(([saved, active, indices]) => {
+    const restored = new Map(indices.map(index => [index, 'f' + index]))
+    let arrangement = saved && mapTabArrangement(saved, restored, [...restored.values()])
+    if (arrangement && arrangement.selected[arrangement.active] === null) {
+      const other = arrangement.active === 0 ? 1 : 0
+      if (arrangement.selected[other] !== null) arrangement.active = other
+    }
+    const chosen = (arrangement && arrangement.selected[arrangement.active]) ?? restored.get(active) ?? restored.values().next().value
+    const index = (id: string | null | undefined) => id == null ? null : Number(id.slice(1))
+    arrangement = arrangement && structuredClone(arrangement)
+    return { arrangement: saved ?? null, active, restored: indices,
+      output: { arrangement: arrangement ? { split: arrangement.split, active: arrangement.active, sides: arrangement.sides.map(side => side.map(index)), selected: arrangement.selected.map(index), pinned: arrangement.pinned.map(index) } : null, active: index(chosen) } }
+  })
 }
 const WORKSPACE_FIXTURE = await workspaceFixtures()
 

@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use super::buffer::{Point, TextBuffer, normalize};
+use super::folding::Hidden;
 use super::history::{Edit, EditKind, Step, new_ranges};
 use super::state::{
     ChangeKind, Clip, Commands, Composition, Cursors, Document, Editing, EditorChange, Motion,
@@ -79,8 +80,36 @@ pub(crate) fn keep(sel: Selection) -> (Pos, Pos) {
 }
 
 /// The target of `motion` from `sel` with sticky column `goal`, and the column to keep.
+/// Motions skip `hidden` lines: vertical ones count displayed rows, and a horizontal one
+/// that lands inside a fold goes to the fold's first line end (backward) or to the line
+/// after it (forward), as Monaco's view-coordinate motions do.
 fn target(
     b: &TextBuffer,
+    hidden: &Hidden,
+    sel: Selection,
+    goal: Option<usize>,
+    motion: Motion,
+    extend: bool,
+    tab: usize,
+) -> (usize, Option<usize>) {
+    let (at, goal) = raw_target(b, hidden, sel, goal, motion, extend, tab);
+    let Some((first, last)) = hidden.run(b.line_of(at)) else {
+        return (at, goal);
+    };
+    let backward = matches!(motion, Motion::Left | Motion::WordLeft);
+    let at = if backward {
+        b.line_end(first - 1)
+    } else if last + 1 < b.line_count() {
+        b.line_start(last + 1)
+    } else {
+        b.len()
+    };
+    (at, goal)
+}
+
+fn raw_target(
+    b: &TextBuffer,
+    hidden: &Hidden,
     sel: Selection,
     goal: Option<usize>,
     motion: Motion,
@@ -105,7 +134,7 @@ fn target(
             } else {
                 sel.head
             };
-            let (at, column) = vertical(b, from, goal, lines, tab);
+            let (at, column) = vertical(b, hidden, from, goal, lines, tab);
             (at, Some(column))
         }
         Motion::WordLeft => {
@@ -143,10 +172,12 @@ fn target(
     }
 }
 
-/// `lines` up or down from `from` at sticky column `goal`: the offset (the document's start
-/// or end past its first or last line) and the visible column kept.
+/// `lines` displayed rows up or down from `from` at sticky column `goal` (folded lines do
+/// not count): the offset (the document's start or end past its first or last row) and the
+/// visible column kept.
 pub(crate) fn vertical(
     b: &TextBuffer,
+    hidden: &Hidden,
     from: usize,
     goal: Option<usize>,
     lines: isize,
@@ -154,14 +185,15 @@ pub(crate) fn vertical(
 ) -> (usize, usize) {
     let p = b.point(from);
     let goal = goal.unwrap_or_else(|| words::visible_column(b.line(p.line), p.column, tab));
-    let target = p.line as isize + lines;
+    let target = hidden.row(p.line) as isize + lines;
     if target < 0 {
         return (0, goal);
     }
     let target = target as usize;
-    if target >= b.line_count() {
+    if target >= hidden.rows(b.line_count()) {
         return (b.len(), goal);
     }
+    let target = hidden.line(target);
     let column = words::column_for_visible(b.line(target), goal, tab);
     (b.line_start(target) + column, goal)
 }
@@ -220,10 +252,11 @@ impl Commands<'_> {
         self.finish_composition();
         let tab = self.doc.indent.size;
         let b = &self.doc.buffer;
+        let hidden = self.cur.folds.hidden(b);
         let mut sels = Vec::with_capacity(self.cur.len());
         let mut goals = Vec::with_capacity(self.cur.len());
         for (i, &sel) in self.cur.all().iter().enumerate() {
-            let (at, goal) = target(b, sel, self.cur.goal(i), motion, extend, tab);
+            let (at, goal) = target(b, &hidden, sel, self.cur.goal(i), motion, extend, tab);
             sels.push(if extend {
                 Selection::new(sel.anchor, at)
             } else {
@@ -289,6 +322,7 @@ impl Commands<'_> {
         let version_before = self.doc.alternative;
         let text_edits = self.doc.apply(&edits);
         self.doc.alternative = self.doc.version;
+        self.cur.folds.follow(&text_edits);
         self.cur.set(sels, &self.doc.buffer);
         self.doc.history.record(Step {
             edits,
@@ -698,6 +732,7 @@ impl Commands<'_> {
             })
             .collect();
         let edits = self.doc.apply(&inverse);
+        self.cur.folds.follow(&edits);
         self.doc.alternative = step.version_before;
         self.cur.set(step.before, &self.doc.buffer);
         Some(EditorChange {
@@ -716,6 +751,7 @@ impl Commands<'_> {
         self.finish_composition();
         let step = self.doc.history.redo()?;
         let edits = self.doc.apply(&step.edits);
+        self.cur.folds.follow(&edits);
         self.doc.alternative = step.version_after;
         self.cur.set(step.after, &self.doc.buffer);
         Some(EditorChange {
@@ -771,6 +807,7 @@ impl Commands<'_> {
         };
         let edits = self.doc.apply(std::slice::from_ref(&edit));
         self.doc.alternative = self.doc.version;
+        self.cur.folds.follow(&edits);
         self.cur.set(sels, &self.doc.buffer);
         let change = EditorChange {
             kind: ChangeKind::Edit,

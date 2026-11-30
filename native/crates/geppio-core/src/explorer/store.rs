@@ -401,6 +401,58 @@ pub struct MutationTarget {
 }
 
 impl DirectoryStore {
+    /// `resolveFile(root, names)`: a remembered file found again under the current root by
+    /// listing each folder through [`Self::list`] (so every listing check applies): 1 to
+    /// [`DEPTH`] safe names, none of them `.git`; at each level the child with the exact
+    /// name, else the only one whose case-folded name matches; every level but the last a
+    /// folder and the last a file. The node's id; anything else is refused (`invalid`,
+    /// `unavailable` for a listing that failed, `stale` for a name that no longer matches).
+    pub fn resolve_file(
+        &mut self,
+        root: NodeId,
+        names: &[String],
+        fs: &mut impl ExplorerFs,
+    ) -> Result<NodeId, ExplorerError> {
+        if names.is_empty()
+            || names.len() > DEPTH
+            || !names
+                .iter()
+                .all(|name| safe_name(name) && !super::names::is_git(name))
+        {
+            return Err(ExplorerError::Invalid);
+        }
+        let mut parent = root;
+        for (level, name) in names.iter().enumerate() {
+            let children = self
+                .list(root, parent, fs)
+                .map_err(|_| ExplorerError::Unavailable)?;
+            let exact = children.iter().find(|node| node.name == *name);
+            let folded: Vec<&ExplorerNode> = children
+                .iter()
+                .filter(|node| node.name.to_lowercase() == name.to_lowercase())
+                .collect();
+            let node = exact.or(if folded.len() == 1 {
+                folded.first().copied()
+            } else {
+                None
+            });
+            let last = level + 1 == names.len();
+            let expected = if last {
+                NodeKind::File
+            } else {
+                NodeKind::Directory
+            };
+            let Some(node) = node.filter(|node| node.kind == expected) else {
+                return Err(ExplorerError::Stale);
+            };
+            if last {
+                return Ok(node.id);
+            }
+            parent = node.id;
+        }
+        Err(ExplorerError::Stale)
+    }
+
     /// Resolves a write intent (`mutationTarget`): the node must be held by the current root;
     /// `name` and every component of the node's path must be allowed basenames; creation
     /// starts from a folder, a rename from a file whose parent folder is held with the chain

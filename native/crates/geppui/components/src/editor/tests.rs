@@ -604,3 +604,112 @@ fn edits_keep_the_highlighting_cache_in_step() {
     s.doc.highlight_line(3, &mut tokens);
     assert!(tokens.is_empty());
 }
+
+/// Folding in one view: the fold commands, caret motions over a folded region, opening a
+/// fold when a caret lands inside it, and folds following edits.
+#[test]
+fn folds_hide_lines_from_caret_motions() {
+    let text = "function f() {\n  a()\n  b()\n}\nlast\n";
+    let mut s = EditorState::new(text);
+    s.doc.set_language(Language::TypeScript);
+    // Ctrl+Shift+[ on line 0 folds lines 1..2; the caret stays on line 0.
+    s.set_selection(3, 3);
+    assert!(s.commands().fold_action(FoldAction::Fold));
+    assert_eq!(s.cursors.folds().lines(s.buffer()), vec![(0, 2)]);
+    let b = s.buffer().clone();
+    // Down from line 0 skips the hidden lines to "}" on line 3, keeping the column.
+    s.move_caret(Motion::Down, false);
+    assert_eq!(b.point(s.selection().head).line, 3);
+    s.move_caret(Motion::Up, false);
+    assert_eq!(
+        b.point(s.selection().head).line,
+        0,
+        "up lands on the fold's line"
+    );
+    // Right at the folded line's end goes to the line after the fold; Left comes back.
+    s.set_selection(b.line_end(0), b.line_end(0));
+    s.move_caret(Motion::Right, false);
+    assert_eq!(s.selection().head, b.line_start(3));
+    s.move_caret(Motion::Left, false);
+    assert_eq!(s.selection().head, b.line_end(0));
+    // A fold with the caret inside moves the caret to the fold's first line end.
+    s.commands().fold_action(FoldAction::UnfoldAll);
+    s.set_selection(20, 20);
+    assert_eq!(b.point(20).line, 1);
+    assert!(s.commands().fold_action(FoldAction::Fold));
+    assert_eq!(s.selection().head, b.line_end(0));
+    // A selection set inside the fold opens it (Monaco's revealCursor).
+    s.set_selection(b.line_start(2), b.line_start(2));
+    assert!(s.commands().reveal_folds());
+    assert!(s.cursors.folds().is_empty());
+    // Typing above a fold moves it; Ctrl+K Ctrl+0 folds every region, Ctrl+K Ctrl+J opens.
+    s.set_selection(b.line_start(1), b.line_start(1));
+    assert!(s.commands().fold_action(FoldAction::Fold));
+    s.set_selection(0, 0);
+    s.type_text("// top\n");
+    assert_eq!(s.cursors.folds().lines(s.buffer()), vec![(1, 3)]);
+    s.commands().sync_folds();
+    assert_eq!(
+        s.cursors.folds().lines(s.buffer()),
+        vec![(1, 3)],
+        "the range survived"
+    );
+    s.undo();
+    assert_eq!(s.cursors.folds().lines(s.buffer()), vec![(0, 2)]);
+    assert!(s.commands().fold_action(FoldAction::UnfoldAll));
+    assert!(
+        !s.commands().fold_action(FoldAction::UnfoldAll),
+        "nothing left to open"
+    );
+    // Page Down counts displayed rows; a box selection skips the folded lines.
+    s.set_selection(0, 0);
+    assert!(s.commands().fold_action(FoldAction::FoldAll));
+    s.move_caret(Motion::PageDown(2), false);
+    assert_eq!(b.point(s.selection().head).line, 4);
+}
+
+/// Box selection then typing: one caret per line types on every line as one step.
+#[test]
+fn column_selection_types_on_every_line() {
+    use super::column::{ColumnSelect, column_select};
+    let mut s = EditorState::new("alpha\n\nbeta\ngamma");
+    let data = ColumnSelect {
+        from_line: 0,
+        from_column: 2,
+        to_line: 3,
+        to_column: 4,
+    };
+    let sels = column_select(s.buffer(), &super::folding::Hidden::default(), 4, data);
+    s.set_selections(sels);
+    // Line 1 is empty: it ends before the box and gets no selection.
+    assert_eq!(s.selections().len(), 3);
+    let change = s.type_text("X").unwrap();
+    assert_eq!(s.text(), "alXa\n\nbeX\ngaXa");
+    assert_eq!(change.edits.len(), 3);
+    s.backspace(false);
+    assert_eq!(s.text(), "ala\n\nbe\ngaa");
+    s.undo();
+    s.undo();
+    assert_eq!(s.text(), "alpha\n\nbeta\ngamma");
+}
+
+/// A read-only document refuses every edit command but keeps navigation and copy; a
+/// history-only one still undoes.
+#[test]
+fn read_only_refuses_edits() {
+    let mut s = EditorState::new("abc");
+    s.set_selection(1, 1);
+    s.type_text("x");
+    s.set_editing(Editing::ReadOnly);
+    assert!(s.type_text("y").is_none());
+    assert!(s.backspace(false).is_none());
+    assert!(s.paste(&Clip::text("z")).is_none());
+    assert!(s.cut().1.is_none());
+    assert!(s.undo().is_none(), "read-only: no undo either");
+    assert!(s.move_caret(Motion::Right, false));
+    assert_eq!(s.copy().text, "axbc\n");
+    s.set_editing(Editing::HistoryOnly);
+    assert!(s.type_text("y").is_none());
+    assert!(s.undo().is_some(), "history-only keeps undo");
+    assert_eq!(s.text(), "abc");
+}

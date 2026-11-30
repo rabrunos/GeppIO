@@ -41,6 +41,7 @@ mod tools_view;
 mod widgets;
 mod workbench;
 mod workspace_fs;
+mod workspace_view;
 
 use std::borrow::Cow;
 

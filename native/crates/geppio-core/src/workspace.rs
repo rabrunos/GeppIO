@@ -4,12 +4,18 @@
 //! restore consent show.
 //!
 //! No file access happens here: the host reads the bounded bytes, writes the staging file
-//! and renames it, and hands the outcomes to [`WorkspaceState`]. The native host has no
-//! documents yet, so every record it writes holds the project root only ([`WorkspaceRecord::of_root`]);
-//! the validator still accepts the reference's full schema (remembered files and their tab
-//! arrangement), so a valid record is never reported as damaged.
+//! and renames it, and hands the outcomes to [`WorkspaceState`]. The record the host writes
+//! is built from the window's documents ([`WorkspaceRecord::of_tabs`], `WorkspaceOwner.record`):
+//! up to eight project files by their names below the root, the SHA-256 of their confirmed
+//! bytes, the active one, the dirty marks, the languages, the primary selection and scroll
+//! and the tab arrangement. Files a restoration could not open stay remembered for a later
+//! one within the same eight entries ([`Missing`], `retainMissing`); a restoration maps the
+//! remembered arrangement to the files it opened ([`restored_layout`]).
 
-use crate::document::groups::valid_tab_arrangement;
+use std::collections::BTreeSet;
+
+use crate::document::dialogs::MessageBox;
+use crate::document::groups::{Side, TabArrangement, map_tab_arrangement, valid_tab_arrangement};
 use crate::explorer::names::{is_git, safe_name, utf16_len};
 use crate::explorer::paths;
 use crate::json::{self, Json, JsonObject};
@@ -55,6 +61,53 @@ pub const RESTORE_TITLE: &str = "Restaurar projeto";
 /// The consent dialog's buttons; Cancel is the default and the cancel answer.
 pub const RESTORE_CONFIRM: &str = "Restaurar";
 pub const RESTORE_CANCEL: &str = "Cancelar";
+/// `retainMissing`: the open files and the ones a restoration could not open do not fit in
+/// the eight remembered files together; the previous record stays on disk.
+pub const BUDGET_KEPT: &str = "A lembrança anterior foi preservada porque inclui arquivos indisponíveis e atingiu o limite de abas.";
+/// The changed-file decision of a restoration (`decideChanged`): "Abrir versão atual",
+/// "Ignorar arquivo" or "Cancelar restauração" (the default and the cancel answer).
+pub const CHANGED_TITLE: &str = "Arquivo alterado";
+pub const CHANGED_DETAIL: &str = "Nenhum conteúdo será gravado. Escolha abrir a versão atual do disco sem restaurar a posição antiga, ignorar esta aba ou cancelar toda a restauração.";
+pub const CHANGED_BUTTONS: [&str; 3] = [
+    "Abrir versão atual",
+    "Ignorar arquivo",
+    "Cancelar restauração",
+];
+
+/// A changed file's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changed {
+    /// "Abrir versão atual": the disk version opens, without the remembered view.
+    Current,
+    /// "Ignorar arquivo": the file stays closed (and is no longer remembered).
+    Skip,
+    /// "Cancelar restauração": nothing opens; the new grants go and the record stays.
+    Cancel,
+}
+
+impl Changed {
+    /// The pressed button (`['current', 'skip', 'cancel'][response] ?? 'cancel'`).
+    pub fn from_button(index: usize) -> Self {
+        match index {
+            0 => Self::Current,
+            1 => Self::Skip,
+            _ => Self::Cancel,
+        }
+    }
+}
+
+/// The changed-file question for the file at `name` (its names joined by `/`, display-safe).
+pub fn changed_dialog(name: &str) -> MessageBox {
+    MessageBox {
+        title: CHANGED_TITLE,
+        message: format!("{} mudou desde a sessão anterior.", display_safe(name)),
+        detail: CHANGED_DETAIL.to_owned(),
+        buttons: &CHANGED_BUTTONS,
+        default: 2,
+        cancel: 2,
+        warning: false,
+    }
+}
 
 /// Whether `c` is a Unicode format control (general category `Cf`, Unicode 15.1), which
 /// includes the bidirectional embeddings, overrides, isolates and marks.
@@ -85,11 +138,18 @@ pub fn format_control(c: char) -> bool {
     )
 }
 
-/// Text for display only: every format control becomes U+FFFD, so a remembered name or
-/// path cannot reorder or hide what the consent shows. Stored data is never rewritten.
+/// Text for display only: every format control, C0 or C1 control and line or paragraph
+/// separator becomes U+FFFD, so a remembered name or path cannot reorder, hide or break
+/// what the consent shows. Stored data is never rewritten.
 pub fn display_safe(text: &str) -> String {
     text.chars()
-        .map(|c| if format_control(c) { '\u{FFFD}' } else { c })
+        .map(|c| {
+            if format_control(c) || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -306,6 +366,288 @@ impl WorkspaceRecord {
     pub fn serialize(&self) -> String {
         self.to_json().stringify()
     }
+
+    /// `WorkspaceOwner.record(clean, remember)`: with the preference and a project
+    /// (`descriptor`: its path and chain), every open file below the root whose names may be
+    /// remembered and whose fingerprint is known, in opening order, with its view (`clean`
+    /// clears every dirty mark: the window close resolved the drafts), the active file and
+    /// the arrangement mapped to the remembered files (`mapTabArrangement`). Otherwise the
+    /// empty record with the preference.
+    pub fn of_tabs(
+        remember: bool,
+        descriptor: Option<(&str, &str)>,
+        open: &OpenTabs,
+        clean: bool,
+    ) -> Self {
+        let Some((path, chain)) = descriptor.filter(|_| remember) else {
+            return Self::empty(remember);
+        };
+        let mut files = Vec::new();
+        let mut slots: Vec<Option<usize>> = vec![None; open.tabs.len()];
+        let mut active = -1;
+        for (index, tab) in open.tabs.iter().enumerate() {
+            let Some(tab) = tab else { continue };
+            let Some(names) = remembered_names(path, &tab.path) else {
+                continue;
+            };
+            let Some(hash) = tab.hash.as_ref().filter(|h| lowercase_hex(h)) else {
+                continue;
+            };
+            slots[index] = Some(files.len());
+            if open.active == Some(index) {
+                active = files.len() as i64;
+            }
+            files.push(RememberedFile {
+                names,
+                hash: hash.clone(),
+                dirty: !clean && tab.dirty,
+                language: tab
+                    .language
+                    .clone()
+                    .filter(|l| LANGUAGES.contains(&l.as_str())),
+                selection: tab.selection,
+            });
+        }
+        let all: Vec<usize> = (0..files.len()).collect();
+        let arrangement = open.arrangement.as_ref().map(|value| {
+            Arrangement::of_tabs(&map_tab_arrangement(
+                value,
+                |index| slots.get(*index).copied().flatten(),
+                &all,
+            ))
+        });
+        Self {
+            remember: true,
+            project: Some(Project {
+                path: path.to_owned(),
+                chain: chain.to_owned(),
+            }),
+            files,
+            active,
+            arrangement,
+        }
+    }
+}
+
+impl Arrangement {
+    /// The arrangement as the editor groups hold it.
+    pub fn tabs(&self) -> TabArrangement<usize> {
+        TabArrangement {
+            split: self.split,
+            active: if self.active == 1 {
+                Side::Right
+            } else {
+                Side::Left
+            },
+            sides: self.sides.clone(),
+            selected: self.selected,
+            pinned: self.pinned.clone(),
+        }
+    }
+
+    /// The remembered form of a groups arrangement over file indices.
+    pub fn of_tabs(value: &TabArrangement<usize>) -> Self {
+        Self {
+            split: value.split,
+            active: value.active.index() as u8,
+            sides: value.sides.clone(),
+            selected: value.selected,
+            pinned: value.pinned.clone(),
+        }
+    }
+}
+
+/// One open document as the remembered project sees it (`WorkspaceView`, plus what the
+/// reference's Main holds: the file's path and fingerprint). Host side only: the path never
+/// reaches the UI or a trace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenTab {
+    /// The file's drive path.
+    pub path: String,
+    /// The SHA-256 of its confirmed bytes (`fingerprint`), lowercase hex; `None` when it
+    /// could not be computed (the file is then not remembered).
+    pub hash: Option<String>,
+    pub dirty: bool,
+    /// The language the user chose (`null` follows the name).
+    pub language: Option<String>,
+    pub selection: Selection,
+}
+
+/// The window's documents (`WorkspaceEditor` as Main resolves it): every open document in
+/// opening order (`None` for one without a file), the active one, and the tab arrangement
+/// over those positions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenTabs {
+    pub tabs: Vec<Option<OpenTab>>,
+    pub active: Option<usize>,
+    pub arrangement: Option<TabArrangement<usize>>,
+}
+
+/// The names of `path` below `root` (`relative(root, path).split(sep)`, case-insensitive
+/// like Windows paths) when a remembered file may hold them: 1 to [`NAMES`] safe names, none
+/// of them `.git`.
+pub fn remembered_names(root: &str, path: &str) -> Option<Vec<String>> {
+    let root = root.trim_end_matches(paths::SEPARATOR);
+    // Compared on the same byte span (never sliced off a character boundary).
+    let head = path.get(..root.len())?;
+    if head.to_lowercase() != root.to_lowercase() {
+        return None;
+    }
+    let rest = path.get(root.len()..)?.strip_prefix(paths::SEPARATOR)?;
+    let names: Vec<String> = rest.split(paths::SEPARATOR).map(str::to_owned).collect();
+    (!names.is_empty()
+        && names.len() <= NAMES
+        && names.iter().all(|name| safe_name(name) && !is_git(name)))
+    .then_some(names)
+}
+
+/// A view's selection as the record may hold it: offsets within `[0, DOCUMENT_LIMIT]` and
+/// whole scroll pixels within `[0, 10,000,000]`.
+pub fn bounded_selection(start: usize, end: usize, top: f32, left: f32) -> Selection {
+    let offset = |n: usize| (n as f64).min(DOCUMENT_LIMIT);
+    let scroll = |n: f32| {
+        let n = f64::from(n);
+        if n.is_finite() {
+            n.round().clamp(0.0, 10_000_000.0)
+        } else {
+            0.0
+        }
+    };
+    Selection {
+        start: offset(start),
+        end: offset(end),
+        top: scroll(top),
+        left: scroll(left),
+    }
+}
+
+fn lowercase_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'))
+}
+
+/// Keeping the open and the missing remembered files would exceed [`FILES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget;
+
+/// The remembered files a restoration could not open (`missingFiles`): the record they came
+/// from and the indices still missing. They stay remembered until they open again, the
+/// preference is turned off or the memory is forgotten.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Missing {
+    pub source: WorkspaceRecord,
+    pub indices: BTreeSet<usize>,
+}
+
+impl Missing {
+    /// `retainMissing(candidate)`: for the same project (path and chain), a missing file that
+    /// is open again is no longer missing; every other missing one is appended to the
+    /// candidate's files and placed back in its group before the next remembered tab that is
+    /// still there (or at the end), pinned again when it was pinned; a group that gains a tab
+    /// without a selection selects its first. Without room for every missing file the
+    /// candidate is refused ([`BUDGET_KEPT`]); files found open again stay found.
+    pub fn retain(&mut self, candidate: &mut WorkspaceRecord) -> Result<(), Budget> {
+        let same = match (&candidate.project, &self.source.project) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            return Ok(());
+        }
+        let key = |names: &[String]| names.join("/").to_lowercase();
+        let live: std::collections::HashMap<String, usize> = candidate
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (key(&file.names), index))
+            .collect();
+        let mut historical = std::collections::HashMap::new();
+        let mut missing = BTreeSet::new();
+        for (index, file) in self.source.files.iter().enumerate() {
+            if let Some(&slot) = live.get(&key(&file.names)) {
+                historical.insert(index, slot);
+                self.indices.remove(&index);
+            } else if self.indices.contains(&index) {
+                if candidate.files.len() >= FILES {
+                    return Err(Budget);
+                }
+                missing.insert(index);
+                historical.insert(index, candidate.files.len());
+                candidate.files.push(file.clone());
+            }
+        }
+        let Some(layout) = candidate.arrangement.as_mut() else {
+            return Ok(());
+        };
+        let saved = self.source.arrangement.as_ref();
+        for side in 0..2 {
+            let before: Vec<usize> = match saved {
+                Some(saved) => saved.sides[side].clone(),
+                None if side == 0 => (0..self.source.files.len()).collect(),
+                None => Vec::new(),
+            };
+            let group = if layout.split { side } else { 0 };
+            for (position, index) in before.iter().enumerate() {
+                if !missing.contains(index) {
+                    continue;
+                }
+                let slot = historical[index];
+                let tabs = &mut layout.sides[group];
+                if !tabs.contains(&slot) {
+                    let following = before[position + 1..]
+                        .iter()
+                        .filter_map(|i| historical.get(i))
+                        .find(|i| tabs.contains(i))
+                        .copied();
+                    let at = following.map_or(tabs.len(), |i| {
+                        tabs.iter().position(|t| *t == i).unwrap_or(tabs.len())
+                    });
+                    tabs.insert(at, slot);
+                }
+                if saved.is_some_and(|saved| saved.pinned.contains(index))
+                    && !layout.pinned.contains(&slot)
+                {
+                    layout.pinned.push(slot);
+                }
+            }
+            if layout.selected[group].is_none() {
+                layout.selected[group] = layout.sides[group].first().copied();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a restoration that opened the remembered files `restored` (indices, in order)
+/// shows: the remembered arrangement mapped to them (`mapTabArrangement`; an empty focused
+/// group hands the focus to the other one when that one has a tab) and the file to activate
+/// (the focused group's selection, else the remembered active file, else the first).
+pub fn restored_layout(
+    record: &WorkspaceRecord,
+    restored: &[usize],
+) -> (Option<TabArrangement<usize>>, Option<usize>) {
+    let arrangement = record.arrangement.as_ref().map(|value| {
+        let mut mapped = map_tab_arrangement(
+            &value.tabs(),
+            |index| restored.contains(index).then_some(*index),
+            restored,
+        );
+        if mapped.selected[mapped.active.index()].is_none() {
+            let other = mapped.active.opposite();
+            if mapped.selected[other.index()].is_some() {
+                mapped.active = other;
+            }
+        }
+        mapped
+    });
+    let remembered = usize::try_from(record.active)
+        .ok()
+        .filter(|index| restored.contains(index));
+    let active = arrangement
+        .as_ref()
+        .and_then(|a| a.selected[a.active.index()])
+        .or(remembered)
+        .or_else(|| restored.first().copied());
+    (arrangement, active)
 }
 
 /// The record's bytes cannot be confirmed: damaged, from a newer schema, or invalid.
@@ -742,6 +1084,11 @@ mod tests {
                 .starts_with("Pasta: C:\\p\u{FFFD}x\u{FFFD}\u{FFFD}\u{FFFD}\n")
         );
         assert_eq!(display_safe("café 😀"), "café 😀");
+        // A C1 next-line or a line separator cannot fake a second line.
+        assert_eq!(
+            display_safe("a\u{85}Pasta: b\u{2028}c\u{7}"),
+            "a\u{FFFD}Pasta: b\u{FFFD}c\u{FFFD}"
+        );
         assert!(restore_detail("C:\\app", 0).starts_with("Pasta: C:\\app\n\nSomente"));
         assert!(
             restore_detail("C:\\app", 2)

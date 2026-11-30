@@ -419,9 +419,12 @@ impl RenderOnce for IconButton {
             .on_hover(hover_listener(state.clone()))
             .on_any_mouse_down(press_listener(state.clone()))
             .on_mouse_move(drag_over_listener(state.clone()))
-            .when_some(self.label.clone().filter(|_| !quiet), |el, label| {
-                el.tooltip(tooltip(label))
-            })
+            // `.ui-button:disabled { pointer-events: none }`: a disabled control shows no
+            // `title`.
+            .when_some(
+                self.label.clone().filter(|_| !quiet && !self.disabled),
+                |el, label| el.tooltip(tooltip(label)),
+            )
             .when_some(on_click.filter(|_| !self.disabled), |el, handler| {
                 el.on_click(move |event, window, cx| handler(event, window, cx))
             })
@@ -688,9 +691,12 @@ impl RenderOnce for Button {
             .on_hover(hover_listener(state.clone()))
             .on_any_mouse_down(press_listener(state.clone()))
             .on_mouse_move(drag_over_listener(state.clone()))
-            .when_some(self.tooltip.clone().filter(|_| !quiet), |el, text| {
-                el.tooltip(tooltip(text))
-            })
+            // `.ui-button:disabled { pointer-events: none }`: a disabled control shows no
+            // `title`.
+            .when_some(
+                self.tooltip.clone().filter(|_| !quiet && !self.disabled),
+                |el, text| el.tooltip(tooltip(text)),
+            )
             .when_some(on_click.filter(|_| !self.disabled), |el, handler| {
                 el.on_click(move |event, window, cx| handler(event, window, cx))
             })

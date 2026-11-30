@@ -9,7 +9,13 @@
 //! - [`syntax`]: project-owned line tokenizers per [`Language`] and the incremental
 //!   [`Highlighter`].
 //! - [`search`]: literal search (case, whole words) for the multi-cursor commands.
-//! - [`find`]: the find widget's search and replace (literal or regular expression).
+//! - [`find`]: the find widget's search and replace (literal or regular expression,
+//!   preserving case), and the session's find and replace history.
+//! - [`brackets`]: bracket pairs outside strings and comments (matching, colourization).
+//! - [`folding`]: folding ranges, each view's collapsed regions and the fold commands.
+//! - [`occurrences`]: the word and selection occurrence highlights.
+//! - [`column`]: box (column) selection.
+//! - [`guides`]: indentation guides and the active one.
 //! - [`style`]: font, metrics and colours (from the GeppUI theme by default).
 //! - [`view`]: the GPUI view [`CodeEditor`] and its [`CodeEditorEvent`]s.
 //!
@@ -52,11 +58,16 @@
 //! clipboard, motions and their Shift extension apply to every selection, and overlapping
 //! selections merge. IME composition applies to the primary selection only: the other
 //! selections follow its edits without receiving the composed text.
+pub mod brackets;
 pub mod buffer;
+pub mod column;
 mod commands;
 pub mod find;
+pub mod folding;
+pub mod guides;
 pub mod history;
 mod lines;
+pub mod occurrences;
 pub mod search;
 mod select;
 pub mod state;
@@ -67,6 +78,7 @@ pub mod words;
 
 pub use buffer::{Point, TextBuffer};
 pub use find::{FindOptions, Matcher};
+pub use folding::{FoldAction, FoldRange, Folds};
 pub use history::EditKind;
 pub use select::MAX_OCCURRENCES;
 pub use state::{

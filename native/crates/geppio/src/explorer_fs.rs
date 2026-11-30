@@ -19,6 +19,7 @@
 //! the name and a name like `COM1 .txt` is never mapped to a DOS device.
 use std::path::{Path, PathBuf};
 
+use geppio_core::document::groups::TabArrangement;
 use geppio_core::explorer::listing::{Stat, StatKind};
 use geppio_core::explorer::names::{RawName, valid_basename};
 use geppio_core::explorer::store::{self, Expect};
@@ -27,10 +28,23 @@ use geppio_core::explorer::{
     DirectoryStore, ExplorerBridge, ExplorerError, ExplorerFs, ExplorerNode, ExplorerSession,
     Mutation, NodeId, NodeKind, Receipt, WriteRefusal,
 };
-use geppio_core::workspace::{self, Project};
+use geppio_core::workspace::{
+    self, Missing, OpenTabs, Project, WorkspaceRecord, WorkspaceStatus, restored_layout,
+};
 
 use crate::platform::RenameOutcome;
 use crate::workspace_fs::Memory;
+
+/// The remembered project, shared by the Explorer's operations and the coalesced remember
+/// (`WorkspaceRecovery`'s queue): whoever holds the lock writes; the UI thread never takes it.
+pub type SharedMemory = std::sync::Arc<std::sync::Mutex<Memory>>;
+
+/// Locks the memory (a panic in an earlier holder leaves the state as it was).
+pub(crate) fn lock(memory: &SharedMemory) -> std::sync::MutexGuard<'_, Memory> {
+    memory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The verbatim form of a drive path (`C:\x` → `\\?\C:\x`). The core only hands out
 /// lexical drive paths; anything else is refused rather than guessed.
@@ -199,6 +213,9 @@ struct HostBridge<'a> {
     protected: &'a [String],
     /// The open documents' paths, lowercased (`workspace.hasFileBinding`).
     bound: &'a [String],
+    /// The remembered project files that no document holds, lowercased (the rest of
+    /// `hasFileBinding`): no write may touch them.
+    remembered: &'a [String],
     /// A confirmed rename of a bound file: its old and new drive paths.
     moved: Option<(String, String)>,
 }
@@ -230,7 +247,7 @@ impl ExplorerBridge for HostBridge<'_> {
             root,
             node,
             name,
-            self.bound,
+            (self.bound, self.remembered),
             &mut self.moved,
         )
     }
@@ -254,10 +271,10 @@ impl ExplorerBridge for MemoryBridge<'_> {
 }
 
 /// What travels with an operation: the navigation grant and the remembered project. Exactly
-/// one operation holds them at a time.
+/// one operation holds them at a time (a coalesced remember only locks the memory).
 pub struct Held {
     pub store: DirectoryStore,
-    pub memory: Memory,
+    pub memory: SharedMemory,
 }
 
 /// One Explorer or project operation that may touch the disk.
@@ -288,11 +305,15 @@ pub enum Op {
     /// "Esquecer recuperação local".
     Forget,
     /// "Restaurar projeto anterior", before the consent: the remembered root must be the
-    /// same folder.
+    /// same folder and no document may be open.
     RestoreCheck,
-    /// After the consent: the root is checked again and selected.
+    /// After the consent: the root is checked again and selected, and every remembered file
+    /// is resolved under it and read through the grant.
     RestoreCommit(Project),
-    /// The window is closing with a project open: remember it.
+    /// After the changed files' decisions: the kept files are checked once more and the
+    /// restoration is committed.
+    RestoreFinish(Box<Restoring>),
+    /// The window is closing with a project open: remember it with the drafts resolved.
     Persist,
     /// Open a listed file in the editor through the grant (`explorer:open`): its path is
     /// revalidated, the file is read as a document and the grant is checked once more.
@@ -316,12 +337,51 @@ pub struct Offer {
     pub project: Project,
 }
 
+/// One remembered file a restoration opened through the grant: its index in the record, the
+/// document read, its names below the root and whether its bytes differ from the remembered
+/// fingerprint (the user decides).
+#[derive(Clone, Debug)]
+pub struct Reopened {
+    pub index: usize,
+    pub opened: crate::document_fs::Opened,
+    pub names: Vec<String>,
+    pub changed: bool,
+}
+
+/// A restoration between its reads and its decisions: the record it restores, the files it
+/// opened (in remembered order) and the indices it could not open.
+#[derive(Clone, Debug)]
+pub struct Restoring {
+    pub record: WorkspaceRecord,
+    pub files: Vec<Reopened>,
+    pub missing: std::collections::BTreeSet<usize>,
+}
+
+/// A committed restoration: the files that open (in remembered order, with whether their
+/// remembered view applies: unchanged and clean), the arrangement over their indices and the
+/// file to activate.
+#[derive(Clone, Debug)]
+pub struct Restored {
+    pub record: WorkspaceRecord,
+    pub files: Vec<(Reopened, bool)>,
+    pub arrangement: Option<TabArrangement<usize>>,
+    pub active: Option<usize>,
+}
+
 /// What a finished operation hands back to the UI thread: the session as the operation
 /// left it, the grant and the memory, whether the open root holds a `.git` entry (`None`
 /// when the operation did not look), and a restore's consent request.
 pub struct Outcome {
     pub session: ExplorerSession,
     pub held: Held,
+    /// The remembered project as the operation left it (read under the lock).
+    pub status: WorkspaceStatus,
+    /// The window close's save: whether the project was remembered.
+    pub persisted: Option<bool>,
+    /// A restoration's reads (before the decisions).
+    pub restoring: Option<Restoring>,
+    /// A committed restoration.
+    pub restored: Option<Restored>,
     pub git: Option<bool>,
     pub offer: Option<Offer>,
     /// An [`Op::OpenFile`]'s node and result.
@@ -351,9 +411,15 @@ fn restore_check(
     store: &DirectoryStore,
     memory: &mut Memory,
     protected: &[String],
+    open: &OpenTabs,
 ) -> Option<Offer> {
     memory.load();
-    if memory.state.error || session.root().is_some() || store.snapshot().is_some() {
+    // "Já há trabalho aberto…": an open project or any open document refuses.
+    if memory.state.error
+        || session.root().is_some()
+        || store.snapshot().is_some()
+        || !open.tabs.is_empty()
+    {
         return None;
     }
     let record = &memory.state.record;
@@ -373,22 +439,26 @@ fn restore_check(
 /// `WorkspaceOwner.restore` after the consent: the dialog never makes an old authority
 /// valid again, so the chain is compared once more, the folder is selected like an open,
 /// and the selected root must carry the remembered chain; otherwise the grant is revoked.
+/// Then every remembered file is resolved under the fresh root with the Explorer's checks
+/// ([`DirectoryStore::resolve_file`]) and read through the grant like an Explorer open (the
+/// handle must be the listed object before a byte is read); a file that cannot be found or
+/// read is missing. Nothing is remembered or written here.
 fn restore_commit(
     session: &mut ExplorerSession,
     store: &mut DirectoryStore,
     memory: &mut Memory,
     project: &Project,
     protected: &[String],
-) -> bool {
+) -> Option<Restoring> {
     memory.load();
     let record = memory.state.record.clone();
     if memory.state.error || record.project.as_ref() != Some(project) || session.root().is_some() {
-        return false;
+        return None;
     }
     let same = store::inspect(&project.path, Expect::Directory, &mut HostFs)
         .is_ok_and(|evidence| evidence.chain == project.chain);
     if !same {
-        return false;
+        return None;
     }
     let mut bridge = HostBridge {
         store,
@@ -396,6 +466,7 @@ fn restore_commit(
         pick: Some(Ok(project.path.clone())),
         protected,
         bound: &[],
+        remembered: &[],
         moved: None,
     };
     session.select(&mut bridge);
@@ -403,35 +474,156 @@ fn restore_commit(
         && store
             .descriptor()
             .is_some_and(|(path, chain)| path == project.path && chain == project.chain);
-    if !committed {
+    let root = session.root().map(|root| root.id).filter(|_| committed);
+    let Some(root) = root else {
         store.revoke();
         *session = ExplorerSession::new();
-        return false;
+        return None;
+    };
+    let mut files = Vec::new();
+    let mut missing = std::collections::BTreeSet::new();
+    for (index, file) in record.files.iter().enumerate() {
+        let opened = store
+            .resolve_file(root, &file.names, &mut HostFs)
+            .ok()
+            .and_then(|node| open_file(session, store, node).ok());
+        match opened {
+            Some((opened, names)) => {
+                let changed = opened.evidence.fingerprint.as_deref() != Some(file.hash.as_str());
+                files.push(Reopened {
+                    index,
+                    opened,
+                    names,
+                    changed,
+                });
+            }
+            None => {
+                missing.insert(index);
+            }
+        }
     }
-    // Remembered files are not reopened yet (D1b-2): the project root only.
+    Some(Restoring {
+        record,
+        files,
+        missing,
+    })
+}
+
+/// The restoration's commit after the decisions (`kept`: the files to open, changed ones
+/// included when the user chose the current version): each one is read again through the
+/// grant and must be exactly what the first read saw (`documents.validate`), else it is
+/// missing. The missing files stay remembered for a later restoration, the arrangement is
+/// mapped to the files that open, and the notice reports the counts.
+fn restore_finish(
+    session: &ExplorerSession,
+    store: &DirectoryStore,
+    memory: &mut Memory,
+    restoring: Restoring,
+) -> Option<Restored> {
+    let Restoring {
+        record,
+        files,
+        mut missing,
+    } = restoring;
+    let root = session.root().map(|root| root.id)?;
+    let folder = store.folder(root, &mut HostFs).ok()?;
+    // The plan came back through the UI thread: it must still be this memory's record and
+    // name files below this root, each one once.
+    if memory.state.record != record {
+        return None;
+    }
+    // The record's names match case-insensitively, as `resolve_file` found them (a file
+    // renamed only in case is the same remembered file).
+    let mut seen = std::collections::BTreeSet::new();
+    for file in &files {
+        let names = crate::document_fs::names_below(&folder, &file.opened.evidence.path);
+        let remembered = record.files.get(file.index).map(|f| &f.names);
+        let same = match (remembered, names.as_ref()) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| x.to_lowercase() == y.to_lowercase())
+            }
+            _ => false,
+        };
+        if !same || names.as_ref() != Some(&file.names) || !seen.insert(file.index) {
+            return None;
+        }
+    }
+    let mut kept = Vec::new();
+    let mut changed = 0;
+    // The window's registry is empty during a restoration: its limits (eight documents,
+    // 8 MiB of confirmed bytes) are applied here, so a file that would not fit counts as
+    // missing and stays remembered.
+    let mut held_bytes = 0usize;
+    for file in files {
+        let evidence = &file.opened.evidence;
+        let same = crate::document_fs::read_granted(&evidence.path, &evidence.chain)
+            .is_ok_and(|(disk, _)| disk == *evidence);
+        let fits = geppio_core::document::session::admits_document(
+            kept.len(),
+            held_bytes,
+            evidence.bytes.len(),
+        )
+        .is_ok();
+        if !same || !fits {
+            missing.insert(file.index);
+            continue;
+        }
+        held_bytes += evidence.bytes.len();
+        if file.changed {
+            changed += 1;
+        }
+        let view = !file.changed && !record.files[file.index].dirty;
+        kept.push((file, view));
+    }
+    let restored: Vec<usize> = kept.iter().map(|(file, _)| file.index).collect();
+    let (arrangement, active) = restored_layout(&record, &restored);
+    memory.missing = (!missing.is_empty()).then(|| Missing {
+        source: record.clone(),
+        indices: missing.clone(),
+    });
     memory.state.message = Some(workspace::restored_message(
-        record.files.len(),
-        0,
+        missing.len(),
+        changed,
         record.unsaved() > 0,
     ));
-    true
+    Some(Restored {
+        record,
+        files: kept,
+        arrangement,
+        active,
+    })
 }
 
 /// Runs `op` to completion; called on a background thread with the session copy, the grant
-/// and the memory the UI handed over.
-pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBuf]) -> Outcome {
+/// and the memory the UI handed over, and the window's documents as they were when it
+/// started (`open`, for what the project remembers). The memory stays locked throughout.
+pub fn run(
+    op: Op,
+    mut session: ExplorerSession,
+    held: Held,
+    protected: &[PathBuf],
+    open: &OpenTabs,
+) -> Outcome {
     let Held {
         mut store,
-        mut memory,
+        memory: shared,
     } = held;
+    let mut guard = lock(&shared);
+    let memory: &mut Memory = &mut guard;
     let spellings = match op {
         Op::Select(_) | Op::RestoreCheck | Op::RestoreCommit(_) => protected_spellings(protected),
         _ => Vec::new(),
     };
-    let looks = matches!(op, Op::Select(_) | Op::Refresh | Op::RestoreCommit(_));
+    let looks = matches!(op, Op::Select(_) | Op::Refresh | Op::RestoreFinish(_));
     let mut offer = None;
     let mut opened = None;
     let mut renamed = None;
+    let mut persisted = None;
+    let mut restoring = None;
+    let mut restored = None;
     match op {
         Op::Load => memory.load(),
         Op::Select(pick) => {
@@ -442,6 +634,7 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
                 pick: Some(pick),
                 protected: &spellings,
                 bound: &[],
+                remembered: &[],
                 moved: None,
             };
             session.select(&mut bridge);
@@ -450,7 +643,7 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
             if after.is_some() && after != before {
                 memory.load();
                 memory.state.message = None;
-                memory.persist(store.descriptor());
+                memory.persist(store.descriptor(), open, false);
             }
         }
         Op::Toggle(id, kind) => session.toggle(
@@ -462,6 +655,7 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
                 pick: None,
                 protected: &spellings,
                 bound: &[],
+                remembered: &[],
                 moved: None,
             },
         ),
@@ -471,12 +665,13 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
             pick: None,
             protected: &spellings,
             bound: &[],
+            remembered: &[],
             moved: None,
         }),
         Op::Release => {
             // `WorkspaceOwner.close`: the project is remembered first (a failure reports
             // itself through the metadata error), then the grant drops.
-            memory.persist(store.descriptor());
+            memory.persist(store.descriptor(), open, false);
             session.release(&mut MemoryBridge(&mut store));
             if session.root().is_none() {
                 memory.state.message = Some(workspace::PROJECT_CLOSED.to_owned());
@@ -489,15 +684,19 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
             name,
             bound,
         } => {
+            // `hasFileBinding`: the remembered files of this project (and the ones a
+            // restoration could not open) are bound too, unless a document holds them.
+            let remembered = remembered_paths(&store, memory, &bound);
             let mut bridge = HostBridge {
                 store: &mut store,
                 fs: HostFs,
                 pick: None,
                 protected: &spellings,
                 bound: &bound,
+                remembered: &remembered,
                 moved: None,
             };
-            session.mutate(operation, node, parent, &name, &mut bridge);
+            let created = session.mutate(operation, node, parent, &name, &mut bridge);
             // The rename binding: the open document follows its file, reread at the new name.
             if let Some((from, to)) = bridge.moved.take() {
                 renamed = Some((
@@ -505,10 +704,15 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
                     crate::document_fs::read(&to).map(|(evidence, _)| evidence),
                 ));
             }
+            // A created file opens in the editor next (`mutate` → `bridge.open`), read through
+            // the grant like an Explorer open.
+            if let Some(created) = created {
+                opened = Some((created, open_file(&session, &store, created)));
+            }
         }
         Op::Configure(remember) => {
             session.set_error(None);
-            if !memory.configure(remember, store.descriptor()) {
+            if !memory.configure(remember, store.descriptor(), open) {
                 session.set_error(Some(workspace::REFUSED.to_owned()));
             }
         }
@@ -520,18 +724,29 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
         }
         Op::RestoreCheck => {
             session.set_error(None);
-            offer = restore_check(&session, &store, &mut memory, &spellings);
+            offer = restore_check(&session, &store, memory, &spellings, open);
             if offer.is_none() {
                 session.set_error(Some(workspace::REFUSED.to_owned()));
             }
         }
         Op::RestoreCommit(project) => {
-            if !restore_commit(&mut session, &mut store, &mut memory, &project, &spellings) {
+            restoring = restore_commit(&mut session, &mut store, memory, &project, &spellings);
+            if restoring.is_none() {
+                session.set_error(Some(workspace::REFUSED.to_owned()));
+            }
+        }
+        Op::RestoreFinish(reads) => {
+            restored = restore_finish(&session, &store, memory, *reads);
+            if restored.is_none() {
+                // "Restauração expirada": the new grant goes and the record stays.
+                store.revoke();
+                session = ExplorerSession::new();
                 session.set_error(Some(workspace::REFUSED.to_owned()));
             }
         }
         Op::Persist => {
-            memory.persist(store.descriptor());
+            // `persist(current, true)`: the drafts were resolved for the close.
+            persisted = Some(memory.persist(store.descriptor(), open, true));
         }
         Op::OpenFile(node) => opened = Some((node, open_file(&session, &store, node))),
     }
@@ -540,14 +755,93 @@ pub fn run(op: Op, mut session: ExplorerSession, held: Held, protected: &[PathBu
         .map(|root| root.id)
         .filter(|_| looks)
         .and_then(|root| root_has_git(&store, root));
+    memory.generation = store.generation();
+    let status = memory.state.status();
+    drop(guard);
     Outcome {
         session,
-        held: Held { store, memory },
+        held: Held {
+            store,
+            memory: shared,
+        },
+        status,
+        persisted,
+        restoring,
+        restored,
         git,
         offer,
         opened,
         renamed,
     }
+}
+
+/// "Cancelar restauração" (or an expired restoration): the grant the reads created is
+/// revoked, so none of its node ids opens anything again; the record is untouched.
+pub fn restore_canceled(held: &mut Held) -> ExplorerSession {
+    held.store.revoke();
+    ExplorerSession::new()
+}
+
+/// The remembered files of the selected project that no open document holds (`bound`), as
+/// lowercased drive paths: the record's files and the missing ones a restoration kept.
+fn remembered_paths(store: &DirectoryStore, memory: &Memory, bound: &[String]) -> Vec<String> {
+    let Some((root, chain)) = store.descriptor() else {
+        return Vec::new();
+    };
+    let same = |project: &Option<Project>| {
+        project
+            .as_ref()
+            .is_some_and(|p| p.path == root && p.chain == chain)
+    };
+    let mut files: Vec<&workspace::RememberedFile> = Vec::new();
+    if same(&memory.state.record.project) {
+        files.extend(memory.state.record.files.iter());
+    }
+    if let Some(missing) = memory.missing.as_ref().filter(|m| same(&m.source.project)) {
+        files.extend(
+            missing
+                .source
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| missing.indices.contains(index))
+                .map(|(_, file)| file),
+        );
+    }
+    let mut out = Vec::new();
+    for file in files {
+        let mut path = root.to_owned();
+        for name in &file.names {
+            path = geppio_core::explorer::paths::join(&path, name);
+        }
+        let path = path.to_lowercase();
+        if !bound.contains(&path) && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// `WorkspaceOwner.remember` (the coalesced update while documents change): the open
+/// documents `open` of the project `descriptor` are remembered when no Explorer operation
+/// changed the grant since they were captured (`generation`); otherwise nothing is written
+/// (`WorkspaceRecoveryCanceled`). Whether it was written and the status, or `None` when
+/// stale. Runs on a background thread; waits for an operation holding the memory.
+pub fn remember(
+    memory: &SharedMemory,
+    (generation, epoch, started): (u64, &std::sync::atomic::AtomicU64, u64),
+    descriptor: &(String, String),
+    open: &OpenTabs,
+) -> Option<(bool, WorkspaceStatus)> {
+    let mut memory = lock(memory);
+    // An Explorer operation started since the documents were captured (the window close's
+    // save among them) writes its own, newer record: this one is dropped.
+    if memory.generation != generation || epoch.load(std::sync::atomic::Ordering::SeqCst) != started
+    {
+        return None;
+    }
+    let ok = memory.persist(Some((&descriptor.0, &descriptor.1)), open, false);
+    Some((ok, memory.state.status()))
 }
 
 /// `explorer:open`: the grant's revalidated path and frozen chain, the document read bound
@@ -644,7 +938,7 @@ pub fn write(
     root: NodeId,
     node: NodeId,
     name: &str,
-    bound: &[String],
+    (bound, remembered): (&[String], &[String]),
     moved: &mut Option<(String, String)>,
 ) -> Receipt {
     if !valid_basename(name) {
@@ -659,7 +953,7 @@ pub fn write(
         root,
         node,
         name,
-        (bound, moved),
+        (bound, remembered, moved),
         &mut possible,
     ) {
         Ok(receipt) => receipt,
@@ -677,7 +971,7 @@ fn attempt(
     root: NodeId,
     node: NodeId,
     name: &str,
-    (bound, moved): (&[String], &mut Option<(String, String)>),
+    (bound, remembered, moved): (&[String], &[String], &mut Option<(String, String)>),
     possible: &mut bool,
 ) -> Result<Receipt, Fail> {
     let fs = &mut HostFs;
@@ -686,9 +980,16 @@ fn attempt(
         let path = path.to_lowercase();
         bound.contains(&path)
     };
+    let is_remembered = |path: &str| remembered.contains(&path.to_lowercase());
     let binding = target.source.as_ref().is_some_and(|s| is_bound(&s.path));
     if is_bound(&target.parent)
         || is_bound(&target.destination)
+        || is_remembered(&target.parent)
+        || is_remembered(&target.destination)
+        || target
+            .source
+            .as_ref()
+            .is_some_and(|s| is_remembered(&s.path))
         || (binding && operation != Mutation::RenameFile)
     {
         return Ok(Receipt::refused(write::BOUND));
@@ -817,7 +1118,7 @@ mod tests {
     fn held() -> Held {
         Held {
             store: DirectoryStore::new(),
-            memory: Memory::new(None),
+            memory: std::sync::Arc::new(std::sync::Mutex::new(Memory::new(None))),
         }
     }
 
@@ -889,6 +1190,7 @@ mod tests {
             ExplorerSession::new(),
             held(),
             &[],
+            &OpenTabs::default(),
         );
         assert!(refused.session.root().is_none());
         assert_eq!(
@@ -982,6 +1284,7 @@ mod tests {
             ExplorerSession::new(),
             held(),
             &[scratch.root.with_extension("profile")],
+            &OpenTabs::default(),
         )
     }
 
@@ -1011,6 +1314,7 @@ mod tests {
             ExplorerSession::new(),
             held(),
             &[PathBuf::from(r"Z:\geppio-explorer-test-profile")],
+            &OpenTabs::default(),
         );
         // The temp folder may sit under a link on some machines; either way the result is a
         // root or a typed message, never a panic or a write.
@@ -1027,6 +1331,7 @@ mod tests {
             ExplorerSession::new(),
             held(),
             &[std::env::temp_dir()],
+            &OpenTabs::default(),
         );
         assert!(refused.session.root().is_none());
         assert_eq!(
@@ -1102,6 +1407,7 @@ mod tests {
             outcome.session,
             outcome.held,
             &[scratch.root.with_extension("profile")],
+            &OpenTabs::default(),
         );
         let file = listed
             .session
@@ -1110,7 +1416,15 @@ mod tests {
             .map(|n| n.id)
             .expect("a.txt is listed");
         let profile = [scratch.root.with_extension("profile")];
-        let open = |o: Outcome| run(Op::OpenFile(file), o.session, o.held, &profile);
+        let open = |o: Outcome| {
+            run(
+                Op::OpenFile(file),
+                o.session,
+                o.held,
+                &profile,
+                &OpenTabs::default(),
+            )
+        };
         let first = open(listed);
         match &first.opened {
             Some((_, Ok((opened, _)))) => assert_eq!(opened.decoded.text, "valor"),
@@ -1178,6 +1492,7 @@ mod tests {
             ExplorerSession::new(),
             held(),
             &[profile],
+            &OpenTabs::default(),
         );
         assert!(refused.session.root().is_none());
         assert_eq!(
@@ -1218,6 +1533,7 @@ mod tests {
             outcome.session,
             outcome.held,
             &[scratch.root.with_extension("profile")],
+            &OpenTabs::default(),
         )
     }
 
@@ -1330,6 +1646,411 @@ mod tests {
         assert_eq!(
             std::fs::read(scratch.root.join("README.md")).ok(),
             Some(b"y".to_vec())
+        );
+    }
+
+    /// The remembered documents (D2c part B): a project with four files and an untitled
+    /// document is remembered with its arrangement; the next launch restores it with one file
+    /// changed (each of the three answers), one missing and one that had a draft.
+    #[cfg(windows)]
+    #[test]
+    fn remembered_documents_restore_with_their_decisions() {
+        use geppio_core::document::groups::Side;
+        use geppio_core::workspace::{OpenTab, Selection};
+        use std::sync::{Arc, Mutex};
+        let (Some(project), Some(profile)) = (
+            Scratch::new("restore-project"),
+            Scratch::new("restore-profile"),
+        ) else {
+            return;
+        };
+        project.dir("src");
+        std::fs::write(project.root.join("a.txt"), b"alpha\nbeta").unwrap();
+        std::fs::write(project.root.join("src").join("b.md"), b"# b").unwrap();
+        std::fs::write(project.root.join("c.css"), b"c{}").unwrap();
+        std::fs::write(project.root.join("d.json"), b"{}").unwrap();
+        let protected = [profile.root.clone()];
+        let shared = |memory: &SharedMemory| Held {
+            store: DirectoryStore::new(),
+            memory: memory.clone(),
+        };
+        let tab = |relative: &str, dirty: bool, language: Option<&str>| {
+            let path = project.text(relative);
+            let (evidence, _) = crate::document_fs::read(&path).expect("readable");
+            Some(OpenTab {
+                path,
+                hash: evidence.fingerprint,
+                dirty,
+                language: language.map(str::to_owned),
+                selection: Selection {
+                    start: 1.0,
+                    end: 3.0,
+                    top: 40.0,
+                    left: 0.0,
+                },
+            })
+        };
+        let open = OpenTabs {
+            tabs: vec![
+                tab("a.txt", false, Some("Markdown")),
+                None,
+                tab(r"src\b.md", true, None),
+                tab("c.css", false, None),
+                tab("d.json", false, None),
+            ],
+            active: Some(2),
+            arrangement: Some(TabArrangement {
+                split: true,
+                active: Side::Right,
+                sides: [vec![0, 1, 3], vec![2, 4]],
+                selected: [Some(0), Some(2)],
+                pinned: vec![4],
+            }),
+        };
+        let memory: SharedMemory = Arc::new(Mutex::new(Memory::new(Some(profile.root.clone()))));
+        let opened = run(
+            Op::Select(Ok(project.text(""))),
+            ExplorerSession::new(),
+            shared(&memory),
+            &protected,
+            &open,
+        );
+        assert!(opened.session.root().is_some());
+        let record = lock(&memory).state.record.clone();
+        let names: Vec<String> = record.files.iter().map(|f| f.names.join("/")).collect();
+        assert_eq!(names, ["a.txt", "src/b.md", "c.css", "d.json"]);
+        assert_eq!((record.active, record.unsaved()), (1, 1));
+        assert_eq!(
+            record
+                .arrangement
+                .as_ref()
+                .map(|a| (a.sides.clone(), a.selected, a.pinned.clone())),
+            Some(([vec![0, 2], vec![1, 3]], [Some(0), Some(1)], vec![3]))
+        );
+        // A remembered file no document holds is bound for Explorer writes too
+        // (`hasFileBinding`): renaming it is refused and nothing moves.
+        let root_id = opened.session.root().map(|r| r.id).expect("root");
+        let a_txt = opened
+            .session
+            .children(root_id)
+            .and_then(|c| c.iter().find(|n| n.name == "a.txt"))
+            .map(|n| n.id)
+            .expect("a.txt listed");
+        let opened = run(
+            Op::Mutate {
+                operation: Mutation::RenameFile,
+                node: a_txt,
+                parent: Some(root_id),
+                name: "z.txt".to_owned(),
+                bound: Vec::new(),
+            },
+            opened.session,
+            opened.held,
+            &protected,
+            &open,
+        );
+        assert_eq!(
+            opened.session.mutation_notice(),
+            Some(geppio_core::explorer::write::BOUND)
+        );
+        assert!(project.root.join("a.txt").exists());
+        // Nothing is ever written into the project.
+        let mut listed: Vec<String> = std::fs::read_dir(&project.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["a.txt", "c.css", "d.json", "src"]);
+
+        // The next launch: c.css changed, d.json is gone.
+        std::fs::write(project.root.join("c.css"), b"c{color:red}").unwrap();
+        std::fs::remove_file(project.root.join("d.json")).unwrap();
+        let reads = |memory: &SharedMemory, unsaved: usize| {
+            let busy = run(
+                Op::RestoreCheck,
+                ExplorerSession::new(),
+                shared(memory),
+                &protected,
+                &open,
+            );
+            // Open documents refuse the restoration ("Já há trabalho aberto…").
+            assert!(busy.offer.is_none());
+            let check = run(
+                Op::RestoreCheck,
+                busy.session,
+                busy.held,
+                &protected,
+                &OpenTabs::default(),
+            );
+            let offer = check.offer.expect("the consent");
+            assert_eq!(offer.unsaved, unsaved);
+            let commit = run(
+                Op::RestoreCommit(offer.project),
+                check.session,
+                check.held,
+                &protected,
+                &OpenTabs::default(),
+            );
+            assert!(commit.session.root().is_some());
+            commit
+        };
+        let fresh =
+            || -> SharedMemory { Arc::new(Mutex::new(Memory::new(Some(profile.root.clone())))) };
+        // "Cancelar restauração": nothing was remembered or written by the reads.
+        let canceled = fresh();
+        let commit = reads(&canceled, 1);
+        let restoring = commit.restoring.clone().expect("the reads");
+        let seen: Vec<(usize, bool)> = restoring
+            .files
+            .iter()
+            .map(|f| (f.index, f.changed))
+            .collect();
+        assert_eq!(seen, [(0, false), (1, false), (2, true)]);
+        assert_eq!(restoring.missing.iter().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(lock(&canceled).state.record, record);
+        assert_eq!(lock(&canceled).state.message, None);
+        assert!(lock(&canceled).missing.is_none());
+
+        // "Abrir versão atual": the changed file opens without its view.
+        let current = fresh();
+        let commit = reads(&current, 1);
+        let restoring = commit.restoring.clone().expect("the reads");
+        let done = run(
+            Op::RestoreFinish(Box::new(restoring)),
+            commit.session,
+            commit.held,
+            &protected,
+            &OpenTabs::default(),
+        );
+        let restored = done.restored.expect("committed");
+        let views: Vec<(usize, bool)> = restored.files.iter().map(|(f, v)| (f.index, *v)).collect();
+        assert_eq!(views, [(0, true), (1, false), (2, false)]);
+        let layout = restored.arrangement.expect("arrangement");
+        assert_eq!(layout.sides, [vec![0, 2], vec![1]]);
+        assert_eq!(
+            (layout.active, layout.selected),
+            (Side::Right, [Some(0), Some(1)])
+        );
+        assert_eq!(restored.active, Some(1));
+        assert_eq!(
+            done.status.notice.as_deref(),
+            Some(
+                "1 aba(s) indisponível(is) não foram abertas. 1 arquivo(s) alterado(s) foram abertos pela decisão explícita. Rascunhos não salvos não foram recuperados; apenas o conteúdo atual do disco foi aberto."
+            )
+        );
+        // The missing file stays remembered (and pinned) while the others are open again.
+        let reopened = OpenTabs {
+            tabs: vec![
+                tab("a.txt", false, None),
+                tab(r"src\b.md", false, None),
+                tab("c.css", false, None),
+            ],
+            active: Some(0),
+            arrangement: Some(TabArrangement {
+                split: true,
+                active: Side::Left,
+                sides: [vec![0, 2], vec![1]],
+                selected: [Some(0), Some(1)],
+                pinned: vec![],
+            }),
+        };
+        let generation = done.held.store.generation();
+        let descriptor = done
+            .held
+            .store
+            .descriptor()
+            .map(|(p, c)| (p.to_owned(), c.to_owned()))
+            .expect("root");
+        let epoch = std::sync::atomic::AtomicU64::new(3);
+        let (ok, status) =
+            remember(&current, (generation, &epoch, 3), &descriptor, &reopened).expect("current");
+        assert!(ok);
+        assert_eq!(status.recovery.map(|r| r.tabs), Some(4));
+        let kept = lock(&current).state.record.clone();
+        assert_eq!(kept.files[3].names, ["d.json"]);
+        assert_eq!(
+            kept.arrangement.map(|a| (a.sides, a.pinned)),
+            Some(([vec![0, 2], vec![1, 3]], vec![3]))
+        );
+        // A remember built for another grant is stale and writes nothing.
+        assert!(
+            remember(
+                &current,
+                (generation + 1, &epoch, 3),
+                &descriptor,
+                &reopened
+            )
+            .is_none()
+        );
+        // An Explorer operation started after the capture (the close's save): dropped too.
+        epoch.store(4, std::sync::atomic::Ordering::SeqCst);
+        assert!(remember(&current, (generation, &epoch, 3), &descriptor, &reopened).is_none());
+        // The window close remembers with the drafts resolved.
+        let closed = run(Op::Persist, done.session, done.held, &protected, &open);
+        assert_eq!(closed.persisted, Some(true));
+        assert_eq!(lock(&current).state.record.unsaved(), 0);
+
+        // "Ignorar arquivo": the changed file stays closed and is not counted as missing.
+        let skipped = fresh();
+        // The close above resolved the drafts: none is remembered now.
+        let commit = reads(&skipped, 0);
+        let mut restoring = commit.restoring.clone().expect("the reads");
+        restoring.files.retain(|f| f.index != 2);
+        let done = run(
+            Op::RestoreFinish(Box::new(restoring)),
+            commit.session,
+            commit.held,
+            &protected,
+            &OpenTabs::default(),
+        );
+        let restored = done.restored.expect("committed");
+        assert_eq!(restored.files.len(), 2);
+        assert_eq!(
+            done.status.notice.as_deref(),
+            Some(
+                "1 aba(s) indisponível(is) não foram abertas. Projeto e arquivos salvos restaurados. Undo e processos não são restaurados."
+            )
+        );
+    }
+
+    /// A remembered file renamed only in case is the same file; a folder swapped for a
+    /// junction is not followed; a file that changes between the reads and the commit is
+    /// missing; only the still-missing files stay bound; Cancel revokes the new grant.
+    #[cfg(windows)]
+    #[test]
+    fn restorations_follow_the_explorer_checks() {
+        use geppio_core::workspace::{OpenTab, Selection};
+        use std::sync::{Arc, Mutex};
+        let (Some(mut project), Some(profile)) = (
+            Scratch::new("restore-edges"),
+            Scratch::new("restore-edges-profile"),
+        ) else {
+            return;
+        };
+        project.dir("src");
+        project.dir("other");
+        std::fs::write(project.root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(project.root.join("src").join("b.md"), b"# b").unwrap();
+        std::fs::write(project.root.join("other").join("b.md"), b"# b").unwrap();
+        std::fs::write(project.root.join("c.css"), b"c{}").unwrap();
+        let protected = [profile.root.clone()];
+        let shared = |memory: &SharedMemory| Held {
+            store: DirectoryStore::new(),
+            memory: memory.clone(),
+        };
+        let tab = |relative: &str| {
+            let path = project.text(relative);
+            let (evidence, _) = crate::document_fs::read(&path).expect("readable");
+            Some(OpenTab {
+                path,
+                hash: evidence.fingerprint,
+                dirty: false,
+                language: None,
+                selection: Selection {
+                    start: 0.0,
+                    end: 0.0,
+                    top: 0.0,
+                    left: 0.0,
+                },
+            })
+        };
+        let open = OpenTabs {
+            tabs: vec![tab("a.txt"), tab(r"src\b.md"), tab("c.css")],
+            active: Some(0),
+            arrangement: None,
+        };
+        let memory: SharedMemory = Arc::new(Mutex::new(Memory::new(Some(profile.root.clone()))));
+        let opened = run(
+            Op::Select(Ok(project.text(""))),
+            ExplorerSession::new(),
+            shared(&memory),
+            &protected,
+            &open,
+        );
+        assert_eq!(lock(&memory).state.record.files.len(), 3);
+        drop(opened);
+        std::fs::rename(project.root.join("a.txt"), project.root.join("A.TXT")).unwrap();
+        std::fs::remove_dir_all(project.root.join("src")).unwrap();
+        if !project.junction("src", "other") {
+            return;
+        }
+        let reads = |memory: &SharedMemory| {
+            let check = run(
+                Op::RestoreCheck,
+                ExplorerSession::new(),
+                shared(memory),
+                &protected,
+                &OpenTabs::default(),
+            );
+            let offer = check.offer.expect("the consent");
+            run(
+                Op::RestoreCommit(offer.project),
+                check.session,
+                check.held,
+                &protected,
+                &OpenTabs::default(),
+            )
+        };
+        let fresh: SharedMemory = Arc::new(Mutex::new(Memory::new(Some(profile.root.clone()))));
+        let commit = reads(&fresh);
+        let restoring = commit.restoring.clone().expect("the reads");
+        let seen: Vec<(usize, Vec<String>)> = restoring
+            .files
+            .iter()
+            .map(|f| (f.index, f.names.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [(0, vec!["A.TXT".to_owned()]), (2, vec!["c.css".to_owned()])]
+        );
+        assert_eq!(restoring.missing.iter().copied().collect::<Vec<_>>(), [1]);
+        std::fs::write(project.root.join("c.css"), b"c{color:blue}").unwrap();
+        let done = run(
+            Op::RestoreFinish(Box::new(restoring)),
+            commit.session,
+            commit.held,
+            &protected,
+            &OpenTabs::default(),
+        );
+        let restored = done.restored.as_ref().expect("committed");
+        let kept: Vec<usize> = restored.files.iter().map(|(f, _)| f.index).collect();
+        assert_eq!(kept, [0]);
+        assert_eq!(
+            done.status.notice.as_deref(),
+            Some(
+                "2 aba(s) indisponível(is) não foram abertas. Projeto e arquivos salvos restaurados. Undo e processos não são restaurados."
+            )
+        );
+        {
+            let mut memory = lock(&fresh);
+            assert_eq!(
+                memory
+                    .missing
+                    .as_ref()
+                    .map(|m| m.indices.iter().copied().collect::<Vec<_>>()),
+                Some(vec![1, 2])
+            );
+            // Only the files still missing are bound by the missing record.
+            memory.state.record.files.clear();
+            let bound = remembered_paths(&done.held.store, &memory, &[]);
+            assert_eq!(bound.len(), 2);
+            assert!(
+                bound
+                    .iter()
+                    .all(|p| p.ends_with(r"src\b.md") || p.ends_with("c.css"))
+            );
+        }
+        // "Cancelar restauração": the grant the reads created opens nothing again.
+        let again: SharedMemory = Arc::new(Mutex::new(Memory::new(Some(profile.root.clone()))));
+        let commit = reads(&again);
+        let root = commit.session.root().map(|r| r.id).expect("root");
+        let mut held = commit.held;
+        assert!(held.store.folder(root, &mut HostFs).is_ok());
+        let session = restore_canceled(&mut held);
+        assert!(session.root().is_none() && held.store.descriptor().is_none());
+        assert_eq!(
+            held.store.folder(root, &mut HostFs),
+            Err(ExplorerError::Stale)
         );
     }
 }

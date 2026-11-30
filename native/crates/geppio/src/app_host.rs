@@ -272,6 +272,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locked = self.explorer_disabled();
+        // `editor.tabs.length`: a restoration never replaces open documents.
+        let tabs_open = !self.documents.registry.is_empty();
         let root = self.explorer.root_name().map(str::to_owned);
         let open = root.is_some();
         let workspace = self.explorer.workspace.clone();
@@ -399,11 +401,16 @@ impl Workbench {
                                 .child(
                                     button("workspace-restore")
                                         .label("Restaurar projeto anterior")
-                                        .disabled(locked)
+                                        .disabled(locked || tabs_open)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.workspace_restore(cx)),
                                         ),
-                                ),
+                                )
+                                .when(tabs_open, |el| {
+                                    el.child(note(
+                                        "A recuperação não substitui os arquivos já abertos. Abra uma pasta explicitamente para continuar com essas abas.",
+                                    ))
+                                }),
                         )
                     })
                     .when(forgettable, |el| {

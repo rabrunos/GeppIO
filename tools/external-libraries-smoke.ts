@@ -99,6 +99,8 @@ try {
       await page.keyboard.press('Control+End')
       await page.keyboard.insertText('é')
       await page.waitForFunction(() => document.getElementById('draft')?.textContent?.endsWith('é'))
+      // The second view renders on its next frame: wait for it rather than reading at once.
+      await page.waitForFunction(() => document.querySelector('#right .view-lines')?.textContent?.includes('é'))
       assert.match(await page.locator('#right .view-lines').innerText(), /é/)
       await page.getByRole('button', { name: 'Desfazer' }).click()
       await page.waitForFunction(() => document.getElementById('draft')?.textContent?.endsWith('}'))

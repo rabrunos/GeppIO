@@ -14,7 +14,9 @@ use gpui::{
 
 use super::*;
 use crate::editor::commands::Op;
-use crate::editor::find::{FindOptions, MATCHES_LIMIT, Matcher, escape, within};
+use crate::editor::find::{
+    FindOptions, HistoryCursor, InputHistory, MATCHES_LIMIT, Matcher, escape, within,
+};
 use crate::metrics::UI_FONT;
 use crate::{TextField, TextFieldEvent, titled};
 
@@ -46,7 +48,22 @@ const CLOSE: &str = "Close (Escape)";
 const TOGGLE_REPLACE: &str = "Toggle Replace";
 const REPLACE_ONE: &str = "Replace (Ctrl+Shift+1)";
 const REPLACE_ALL: &str = "Replace All (Ctrl+Alt+Enter)";
+const PRESERVE_CASE: &str = "Preserve Case (Alt+P)";
 const NO_RESULTS: &str = "No results";
+/// The placeholders' suffix once a history exists (Monaco's `HistoryInputBox` hint).
+const HISTORY_HINT: &str = " (\u{21c5} for history)";
+/// The inputs' values join the history this long after the search last changed.
+const HISTORY_DELAY_MS: u64 = 500;
+
+/// The find and replace histories every editor of the application shares this session
+/// (Monaco's `FindWidgetSearchHistory` and `ReplaceWidgetHistory` with in-memory storage).
+#[derive(Default)]
+pub(super) struct FindHistories {
+    find: InputHistory,
+    replace: InputHistory,
+}
+
+impl gpui::Global for FindHistories {}
 
 /// A find option toggled by its key or button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +72,7 @@ pub(super) enum FindToggle {
     WholeWord,
     Regex,
     InSelection,
+    PreserveCase,
 }
 
 /// The version, query, options and scope a match list belongs to.
@@ -69,6 +87,8 @@ pub(super) struct FindState {
     pub options: FindOptions,
     /// Find in Selection: the ranges searched (they follow edits).
     pub scope: Option<Vec<Range<usize>>>,
+    /// Preserve Case ("AB" in the replace input, Alt+P).
+    pub preserve_case: bool,
     fields: Option<(Entity<TextField>, Entity<TextField>)>,
     pub query: String,
     pub replacement: String,
@@ -80,6 +100,11 @@ pub(super) struct FindState {
     matcher: Option<Matcher>,
     /// What `matches` were computed for.
     key: Option<SearchKey>,
+    /// Each input's place in the shared histories.
+    find_cursor: HistoryCursor,
+    replace_cursor: HistoryCursor,
+    /// Counts search changes; a history update waits for 500 ms without one.
+    history_tick: u64,
 }
 
 impl FindState {
@@ -277,6 +302,15 @@ impl CodeEditor {
         self.find.visible
     }
 
+    /// The find widget's search text, replace text and Preserve Case toggle.
+    pub fn find_inputs(&self) -> (&str, &str, bool) {
+        (
+            &self.find.query,
+            &self.find.replacement,
+            self.find.preserve_case,
+        )
+    }
+
     /// The find and replace inputs, created on first use.
     fn find_fields(&mut self, cx: &mut Context<Self>) -> (Entity<TextField>, Entity<TextField>) {
         if let Some(fields) = &self.find.fields {
@@ -298,17 +332,80 @@ impl CodeEditor {
             if *event == TextFieldEvent::Changed {
                 editor.find.query = field.read(cx).text().to_owned();
                 editor.research(cx);
+                editor.history_soon(cx);
             }
         })
         .detach();
         cx.subscribe(&replace, |editor, field, event: &TextFieldEvent, cx| {
             if *event == TextFieldEvent::Changed {
                 editor.find.replacement = field.read(cx).text().to_owned();
+                editor.history_soon(cx);
             }
         })
         .detach();
         self.find.fields = Some((query.clone(), replace.clone()));
         (query, replace)
+    }
+
+    /// Adds the inputs' values to the shared histories 500 ms after the search last
+    /// changed (Monaco's `_delayedUpdateHistory`).
+    fn history_soon(&mut self, cx: &mut Context<Self>) {
+        self.find.history_tick += 1;
+        let tick = self.find.history_tick;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(HISTORY_DELAY_MS))
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                if editor.find.history_tick == tick {
+                    editor.update_history(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_history(&mut self, cx: &mut Context<Self>) {
+        let (query, replacement) = (self.find.query.clone(), self.find.replacement.clone());
+        let histories = cx.default_global::<FindHistories>();
+        histories
+            .find
+            .add_value(&mut self.find.find_cursor, &query, false);
+        histories
+            .replace
+            .add_value(&mut self.find.replace_cursor, &replacement, false);
+    }
+
+    /// Up or Down in the find or replace input: the previous or next history entry.
+    fn show_history(&mut self, replace: bool, previous: bool, cx: &mut Context<Self>) {
+        let Some((query, replace_field)) = self.find.fields.clone() else {
+            return;
+        };
+        let field = if replace { replace_field } else { query };
+        let value = field.read(cx).text().to_owned();
+        let histories = cx.default_global::<FindHistories>();
+        let (history, cursor) = if replace {
+            (&mut histories.replace, &mut self.find.replace_cursor)
+        } else {
+            (&mut histories.find, &mut self.find.find_cursor)
+        };
+        let next = if previous {
+            history.show_previous(cursor, &value)
+        } else {
+            Some(history.show_next(cursor, &value))
+        };
+        if let Some(next) = next
+            && next != value
+        {
+            field.update(cx, |f, cx| f.set_text(&next, cx));
+            if replace {
+                self.find.replacement = next;
+            } else {
+                self.find.query = next;
+                self.research(cx);
+            }
+            self.history_soon(cx);
+        }
     }
 
     /// Sets the zone above the first line, keeping the text where it was on screen.
@@ -327,8 +424,9 @@ impl CodeEditor {
     }
 
     /// Ctrl+F (`replace` false) or Ctrl+H: opens the widget, seeded with a one-line
-    /// selection or the word at the caret, and with `focus` focuses the find (or replace)
-    /// input and selects its text. Without `focus` (F3) only an empty search is seeded.
+    /// selection (Ctrl+F: or the word at the caret), and with `focus` focuses the find input
+    /// (Ctrl+H after a seed: the replace input) and selects its text. Without `focus` (F3)
+    /// only an empty search is seeded.
     pub fn open_find(
         &mut self,
         replace: bool,
@@ -338,8 +436,13 @@ impl CodeEditor {
     ) {
         let (query, replace_field) = self.find_fields(cx);
         let primary = self.cursors.primary();
-        // F3 with the widget closed seeds only an empty search (Monaco's `single` seed).
-        let wanted = focus || self.find.query.is_empty();
+        // F3 with the widget closed seeds only an empty search (Monaco's `single` seed);
+        // Ctrl+H seeds only from a non-empty one-line selection (`StartFindReplaceAction`).
+        let wanted = if replace {
+            focus && !primary.is_empty()
+        } else {
+            focus || self.find.query.is_empty()
+        };
         let seed = if !wanted {
             None
         } else {
@@ -366,7 +469,8 @@ impl CodeEditor {
         self.find.replace = self.find.replace || replace;
         self.set_zone(self.find.height());
         if focus {
-            let target = if replace && !self.find.query.is_empty() {
+            // Ctrl+H focuses the replace input only after seeding from the selection.
+            let target = if replace && seeded {
                 &replace_field
             } else {
                 &query
@@ -463,7 +567,7 @@ impl CodeEditor {
 
     /// Replace: the current match (when the selection is one) and on to the next.
     fn replace_one(&mut self, cx: &mut Context<Self>) {
-        if self.editing() != Editing::Enabled {
+        if !self.writable() {
             return;
         }
         self.refresh_find();
@@ -476,7 +580,12 @@ impl CodeEditor {
                     .map(|found| {
                         (
                             found.clone(),
-                            m.replacement(&text, found, &self.find.replacement),
+                            m.replacement(
+                                &text,
+                                found,
+                                &self.find.replacement,
+                                self.find.preserve_case,
+                            ),
                         )
                     })
             })
@@ -490,7 +599,7 @@ impl CodeEditor {
 
     /// Replace All: every match (beyond the listed ones too) as one change and one step.
     fn replace_all(&mut self, cx: &mut Context<Self>) {
-        if self.editing() != Editing::Enabled {
+        if !self.writable() {
             return;
         }
         self.refresh_find();
@@ -503,8 +612,12 @@ impl CodeEditor {
             all.into_iter()
                 .filter(|found| self.find.matches_in(found))
                 .map(|found| {
-                    let replacement =
-                        matcher.replacement(&text, found.clone(), &self.find.replacement);
+                    let replacement = matcher.replacement(
+                        &text,
+                        found.clone(),
+                        &self.find.replacement,
+                        self.find.preserve_case,
+                    );
                     Op::new(found, replacement)
                 })
                 .collect()
@@ -546,13 +659,14 @@ impl CodeEditor {
         window.focus(&self.focus, cx);
     }
 
-    /// Alt+C, Alt+W, Alt+R, Alt+L and the toggles.
+    /// Alt+C, Alt+W, Alt+R, Alt+L, Alt+P and the toggles.
     pub(super) fn toggle_find(&mut self, toggle: FindToggle, cx: &mut Context<Self>) {
         let options = &mut self.find.options;
         match toggle {
             FindToggle::MatchCase => options.match_case = !options.match_case,
             FindToggle::WholeWord => options.whole_word = !options.whole_word,
             FindToggle::Regex => options.regex = !options.regex,
+            FindToggle::PreserveCase => self.find.preserve_case = !self.find.preserve_case,
             FindToggle::InSelection => {
                 if self.find.scope.is_some() {
                     self.find.scope = None;
@@ -581,6 +695,9 @@ impl CodeEditor {
             }
         }
         self.refresh_find();
+        if toggle != FindToggle::InSelection {
+            self.history_soon(cx);
+        }
         cx.notify();
     }
 
@@ -598,9 +715,14 @@ impl CodeEditor {
         let control = k.modifiers.control || k.modifiers.platform;
         let (shift, alt) = (k.modifiers.shift, k.modifiers.alt);
         let in_replace = replace.focus_handle(cx).is_focused(window);
+        let in_query = query.focus_handle(cx).is_focused(window);
         let handled = match k.key.as_str() {
             "escape" => {
                 self.close_find(window, cx);
+                true
+            }
+            "up" | "down" if !control && !alt && !shift && (in_query || in_replace) => {
+                self.show_history(in_replace, k.key == "up", cx);
                 true
             }
             "enter" if control && alt => {
@@ -639,11 +761,12 @@ impl CodeEditor {
                 window.focus(&replace.focus_handle(cx), cx);
                 true
             }
-            "c" | "w" | "r" | "l" if alt && !control => {
+            "c" | "w" | "r" | "l" | "p" if alt && !control => {
                 let toggle = match k.key.as_str() {
                     "c" => FindToggle::MatchCase,
                     "w" => FindToggle::WholeWord,
                     "r" => FindToggle::Regex,
+                    "p" => FindToggle::PreserveCase,
                     _ => FindToggle::InSelection,
                 };
                 self.toggle_find(toggle, cx);
@@ -680,6 +803,23 @@ impl CodeEditor {
         let no_results = !find.query.is_empty() && !has_matches;
         let query_focused = query.focus_handle(cx).is_focused(window);
         let replace_focused = replace.focus_handle(cx).is_focused(window);
+        // A focused input's placeholder mentions the history once it has entries.
+        let (find_history, replace_history) = {
+            let histories = cx.default_global::<FindHistories>();
+            (!histories.find.is_empty(), !histories.replace.is_empty())
+        };
+        let hint = |label: &str, on: bool| {
+            if on {
+                format!("{label}{HISTORY_HINT}")
+            } else {
+                label.to_owned()
+            }
+        };
+        let find_placeholder = hint(FIND_LABEL, query_focused && find_history);
+        let replace_placeholder = hint(REPLACE_LABEL, replace_focused && replace_history);
+        query.update(cx, |f, _| f.set_placeholder(find_placeholder));
+        replace.update(cx, |f, _| f.set_placeholder(replace_placeholder));
+        let find = &self.find;
         let entity = cx.entity();
 
         let button =
@@ -724,12 +864,13 @@ impl CodeEditor {
                       text: &'static str,
                       checked: bool,
                       x: f32,
+                      top: f32,
                       which: FindToggle| {
             let entity = entity.clone();
-            let field = if which == FindToggle::InSelection {
-                None
-            } else {
-                Some(query.clone())
+            let field = match which {
+                FindToggle::InSelection => None,
+                FindToggle::PreserveCase => Some(replace.clone()),
+                _ => Some(query.clone()),
             };
             let color = if checked {
                 w.option_active_foreground
@@ -741,7 +882,7 @@ impl CodeEditor {
                     .id(id)
                     .absolute()
                     .left(m.px(x))
-                    .top(m.px(FIND_TOP + 3.0))
+                    .top(m.px(top + 3.0))
                     .size(m.px(TOGGLE))
                     .flex()
                     .items_center()
@@ -809,7 +950,7 @@ impl CodeEditor {
                     .pr(m.px(if id == "geppui-find-input" {
                         TOGGLES_WIDTH
                     } else {
-                        4.0
+                        TOGGLE + 6.0
                     }))
                     .pt(m.px(2.0))
                     .text_color(w.input_foreground)
@@ -820,6 +961,7 @@ impl CodeEditor {
         let height = find.height();
         let replace_open = find.replace;
         let options = find.options;
+        let preserve_case = find.preserve_case;
         let in_selection = find.scope.is_some();
         let invalid = find.invalid;
 
@@ -895,6 +1037,7 @@ impl CodeEditor {
                 "Aa",
                 options.match_case,
                 toggle_x,
+                FIND_TOP,
                 FindToggle::MatchCase,
             ))
             .child(toggle(
@@ -903,6 +1046,7 @@ impl CodeEditor {
                 "ab",
                 options.whole_word,
                 toggle_x + TOGGLE + 2.0,
+                FIND_TOP,
                 FindToggle::WholeWord,
             ))
             .child(toggle(
@@ -911,6 +1055,7 @@ impl CodeEditor {
                 ".*",
                 options.regex,
                 toggle_x + 2.0 * (TOGGLE + 2.0),
+                FIND_TOP,
                 FindToggle::Regex,
             ))
             .child(
@@ -1009,7 +1154,7 @@ impl CodeEditor {
                 |editor, window, cx| editor.close_find(window, cx),
             ));
         if replace_open {
-            let editable = self.editing() == Editing::Enabled;
+            let editable = self.writable();
             widget = widget
                 .child(input(
                     "geppui-replace-input",
@@ -1017,6 +1162,15 @@ impl CodeEditor {
                     replace.clone(),
                     replace_focused,
                     false,
+                ))
+                .child(toggle(
+                    "geppui-replace-preserve-case",
+                    PRESERVE_CASE,
+                    "AB",
+                    preserve_case,
+                    toggle_x + 2.0 * (TOGGLE + 2.0),
+                    REPLACE_TOP,
+                    FindToggle::PreserveCase,
                 ))
                 .child(button(
                     "geppui-replace-one",

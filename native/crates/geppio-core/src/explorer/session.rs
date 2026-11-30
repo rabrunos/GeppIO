@@ -299,8 +299,9 @@ impl ExplorerSession {
     /// refused, the receiving folder is listed again and expanded (its refusal appends
     /// [`write::TREE_NOT_UPDATED`]). A confirmed folder or rename moves the focus to the new
     /// name (or the folder). A confirmed file takes the focus when the new listing shows the
-    /// very node the write registered, else [`write::NOT_OPENED`] is appended; the reference
-    /// opens that file in the editor, which the native host does not have yet.
+    /// very node the write registered, else [`write::NOT_OPENED`] is appended. That file is
+    /// returned: the reference opens it in the editor next ([`Self::open_failed`] when it
+    /// cannot).
     pub fn mutate(
         &mut self,
         operation: Mutation,
@@ -308,10 +309,8 @@ impl ExplorerSession {
         parent: Option<NodeId>,
         name: &str,
         bridge: &mut impl ExplorerBridge,
-    ) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
+    ) -> Option<NodeId> {
+        let root = self.root.clone()?;
         let target = if node == root.id {
             Some(root.clone())
         } else {
@@ -331,7 +330,7 @@ impl ExplorerSession {
         };
         if refused {
             self.mutation_notice = Some(write::CHECK_NAME.to_owned());
-            return;
+            return None;
         }
         let directory = if rename {
             parent.unwrap_or(root.id)
@@ -343,17 +342,17 @@ impl ExplorerSession {
         let receipt = bridge.mutate(operation, root.id, node, name);
         self.mutation_notice = Some(receipt.message.clone());
         if receipt.outcome == Outcome::Refused {
-            return;
+            return None;
         }
         self.disk_version += 1;
         self.load(directory, bridge);
         if self.errors.contains_key(&directory) {
             self.notice_append(write::TREE_NOT_UPDATED);
-            return;
+            return None;
         }
         self.expanded.insert(directory);
         let Outcome::Confirmed { created } = receipt.outcome else {
-            return;
+            return None;
         };
         let child = self
             .children
@@ -362,13 +361,26 @@ impl ExplorerSession {
             .cloned();
         if operation != Mutation::CreateFile {
             self.focus = Some(child.map_or(directory, |child| child.id));
-            return;
+            return None;
         }
         match child {
             Some(child) if child.kind == NodeKind::File && Some(child.id) == created => {
                 self.focus = Some(child.id);
+                Some(child.id)
             }
-            _ => self.notice_append(write::NOT_OPENED),
+            _ => {
+                self.notice_append(write::NOT_OPENED);
+                None
+            }
+        }
+    }
+
+    /// The created file did not open (`O arquivo não foi aberto.` and why: the editor's
+    /// message, or [`write::NOT_OPENED`]'s advice when the editor was busy).
+    pub fn open_failed(&mut self, reason: Option<&str>) {
+        match reason {
+            Some(reason) => self.notice_append(&format!(" O arquivo não foi aberto. {reason}")),
+            None => self.notice_append(write::NOT_OPENED),
         }
     }
 

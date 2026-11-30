@@ -2931,6 +2931,52 @@ mod explorer {
         }
     }
 
+    /// `resolveFile`: exact names first, else a unique case-folded match; folders, then a
+    /// file; a link is never traversed; invalid names refuse before any listing.
+    #[test]
+    fn remembered_files_resolve_through_the_listing() {
+        let mut fs = FakeFs::new();
+        for (path, kind) in [
+            (r"C:\p", FakeKind::Directory),
+            (r"C:\p\src", FakeKind::Directory),
+            (r"C:\p\src\a.ts", FakeKind::File),
+            (r"C:\p\Dup.md", FakeKind::File),
+            (r"C:\p\dup.md", FakeKind::File),
+            (r"C:\p\Only.TXT", FakeKind::File),
+            (r"C:\p\folder.md", FakeKind::Directory),
+            (r"C:\p\link", FakeKind::Link),
+            (r"C:\p\link\x", FakeKind::File),
+        ] {
+            fs.create(units(path), kind, 1);
+        }
+        let mut store = DirectoryStore::new();
+        let root = store.select(r"C:\p", &mut fs).expect("root").id;
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut path_of = |n: &[&str]| {
+            store
+                .resolve_file(root, &names(n), &mut fs)
+                .and_then(|id| store.file(root, id, &mut fs))
+        };
+        assert_eq!(path_of(&["src", "a.ts"]).as_deref(), Ok(r"C:\p\src\a.ts"));
+        assert_eq!(path_of(&["SRC", "A.TS"]).as_deref(), Ok(r"C:\p\src\a.ts"));
+        assert_eq!(path_of(&["only.txt"]).as_deref(), Ok(r"C:\p\Only.TXT"));
+        // The exact name wins over a case-folded twin; an ambiguous fold refuses.
+        assert_eq!(path_of(&["dup.md"]).as_deref(), Ok(r"C:\p\dup.md"));
+        assert_eq!(path_of(&["Dup.md"]).as_deref(), Ok(r"C:\p\Dup.md"));
+        assert_eq!(path_of(&["DUP.MD"]), Err(ExplorerError::Stale));
+        // Kinds: a folder is not a file, a file is not a folder, a link is not traversed.
+        assert_eq!(path_of(&["folder.md"]), Err(ExplorerError::Stale));
+        assert_eq!(path_of(&["src"]), Err(ExplorerError::Stale));
+        assert_eq!(path_of(&["src", "a.ts", "x"]), Err(ExplorerError::Stale));
+        assert_eq!(path_of(&["link", "x"]), Err(ExplorerError::Stale));
+        assert_eq!(path_of(&["missing.txt"]), Err(ExplorerError::Stale));
+        // Invalid names never list.
+        assert_eq!(path_of(&[]), Err(ExplorerError::Invalid));
+        assert_eq!(path_of(&[".git", "config"]), Err(ExplorerError::Invalid));
+        assert_eq!(path_of(&["a\\b"]), Err(ExplorerError::Invalid));
+        assert_eq!(path_of(&[".."]), Err(ExplorerError::Invalid));
+    }
+
     /// The generator's `OpenFs`: every path is a directory (ino 1); calls are recorded.
     struct OpenFs {
         calls: Vec<(&'static str, String)>,
@@ -3502,8 +3548,11 @@ mod explorer {
 /// verdict and, for an accepted record, the record serialized in the reference's field order
 /// and the name the popover shows.
 mod workspace {
+    use geppio_core::document::groups::{TabArrangement, valid_tab_arrangement};
     use geppio_core::json::Json;
-    use geppio_core::workspace::{self, METADATA_ERROR};
+    use geppio_core::workspace::{
+        self, METADATA_ERROR, Missing, OpenTab, OpenTabs, WorkspaceRecord,
+    };
 
     use super::{array, fixture, flag, get, num, text};
 
@@ -3554,6 +3603,204 @@ mod workspace {
                 get(expected, "name").as_str().map(str::to_owned),
                 "{context}: name"
             );
+        }
+    }
+
+    fn selection(value: &Json) -> workspace::Selection {
+        workspace::Selection {
+            start: num(value, "start"),
+            end: num(value, "end"),
+            top: num(value, "top"),
+            left: num(value, "left"),
+        }
+    }
+
+    /// An arrangement over `ids` (strings or indices) as positions in `ids`.
+    fn arrangement_over(value: &Json, ids: &[Json]) -> TabArrangement<usize> {
+        let available: Vec<usize> = (0..ids.len()).collect();
+        valid_tab_arrangement(value, &available, |item| {
+            ids.iter().position(|id| id == item)
+        })
+        .expect("a valid arrangement")
+    }
+
+    /// `WorkspaceOwner.record` with `retainMissing` (`records`): the window's documents in
+    /// opening order, the views, the arrangement and the pending missing files give the
+    /// reference's record or its refusal, and the same files stay missing.
+    #[test]
+    fn remembered_documents_match_the_reference() {
+        let f = fixture("workspace.json");
+        for (index, case) in array(&f, "records").iter().enumerate() {
+            let context = format!("record {index}");
+            let documents = array(case, "documents");
+            let ids: Vec<Json> = documents.iter().map(|d| get(d, "id").clone()).collect();
+            let views = array(case, "views");
+            let tabs = documents
+                .iter()
+                .map(|document| {
+                    let path = get(document, "path").as_str()?;
+                    let view = views.iter().find(|v| get(v, "id") == get(document, "id"));
+                    Some(OpenTab {
+                        path: path.to_owned(),
+                        hash: get(document, "hash").as_str().map(str::to_owned),
+                        dirty: view.is_some_and(|v| flag(v, "dirty")),
+                        language: view.and_then(|v| get(v, "language").as_str().map(str::to_owned)),
+                        selection: view.map_or(
+                            workspace::Selection {
+                                start: 0.0,
+                                end: 0.0,
+                                top: 0.0,
+                                left: 0.0,
+                            },
+                            |v| selection(get(v, "selection")),
+                        ),
+                    })
+                })
+                .collect();
+            let open = OpenTabs {
+                tabs,
+                active: ids.iter().position(|id| id == get(case, "active")),
+                arrangement: case.get("arrangement").map(|a| arrangement_over(a, &ids)),
+            };
+            let project = get(case, "project");
+            let descriptor = project
+                .as_object()
+                .map(|_| (text(project, "path"), text(project, "chain")));
+            let clean = case.get("clean").is_some_and(|c| c.as_bool() == Some(true));
+            let mut missing = case.get("missing").map(|m| Missing {
+                source: workspace::validate(get(m, "source")).expect("a valid source"),
+                indices: array(m, "indices")
+                    .iter()
+                    .map(|i| i.as_f64().expect("index") as usize)
+                    .collect(),
+            });
+            let mut record = WorkspaceRecord::of_tabs(true, descriptor, &open, clean);
+            let kept = match missing.as_mut() {
+                Some(missing) => missing.retain(&mut record),
+                None => Ok(()),
+            };
+            let expected = get(case, "expected");
+            if flag(expected, "ok") {
+                assert_eq!(kept, Ok(()), "{context}");
+                assert_eq!(record.serialize(), text(expected, "json"), "{context}");
+                assert_eq!(
+                    workspace::parse(record.serialize().as_bytes()),
+                    Ok(record),
+                    "{context}"
+                );
+            } else {
+                assert_eq!(kept, Err(workspace::Budget), "{context}");
+                assert_eq!(text(expected, "error"), workspace::BUDGET_KEPT, "{context}");
+            }
+            let still: Option<Vec<usize>> = match get(expected, "missing") {
+                Json::Null => None,
+                list => Some(
+                    list.as_array()
+                        .expect("indices")
+                        .iter()
+                        .map(|i| i.as_f64().expect("index") as usize)
+                        .collect(),
+                ),
+            };
+            assert_eq!(
+                missing.map(|m| m.indices.into_iter().collect::<Vec<_>>()),
+                still,
+                "{context}: missing"
+            );
+        }
+    }
+
+    /// The tail of `WorkspaceOwner.restore` (`restorations`): the arrangement mapped to the
+    /// restored files, the focus off an empty focused group and the file to activate.
+    #[test]
+    fn restorations_map_the_arrangement_like_the_reference() {
+        let f = fixture("workspace.json");
+        for (index, case) in array(&f, "restorations").iter().enumerate() {
+            let context = format!("restoration {index}");
+            let file = workspace::RememberedFile {
+                names: vec!["x".to_owned()],
+                hash: "0".repeat(64),
+                dirty: false,
+                language: None,
+                selection: workspace::Selection {
+                    start: 0.0,
+                    end: 0.0,
+                    top: 0.0,
+                    left: 0.0,
+                },
+            };
+            let saved = get(case, "arrangement");
+            let arrangement = saved.as_object().map(|_| {
+                let mut ids: Vec<Json> = Vec::new();
+                for side in array(saved, "sides") {
+                    for id in side.as_array().expect("side") {
+                        ids.push(id.clone());
+                    }
+                }
+                ids.sort_by(|a, b| a.as_f64().partial_cmp(&b.as_f64()).expect("order"));
+                let positions = arrangement_over(saved, &ids);
+                let at = |p: usize| ids[p].as_f64().expect("index") as usize;
+                workspace::Arrangement::of_tabs(&TabArrangement {
+                    split: positions.split,
+                    active: positions.active,
+                    sides: positions
+                        .sides
+                        .clone()
+                        .map(|side| side.into_iter().map(at).collect()),
+                    selected: positions.selected.map(|s| s.map(at)),
+                    pinned: positions.pinned.iter().map(|&p| at(p)).collect(),
+                })
+            });
+            let record = WorkspaceRecord {
+                remember: true,
+                project: Some(workspace::Project {
+                    path: r"C:\p".to_owned(),
+                    chain: "1".to_owned(),
+                }),
+                files: vec![file; 3],
+                active: num(case, "active") as i64,
+                arrangement,
+            };
+            let restored: Vec<usize> = array(case, "restored")
+                .iter()
+                .map(|i| i.as_f64().expect("index") as usize)
+                .collect();
+            let (layout, active) = workspace::restored_layout(&record, &restored);
+            let output = get(case, "output");
+            let index_of = |v: &Json| v.as_f64().map(|n| n as usize);
+            assert_eq!(active, index_of(get(output, "active")), "{context}: active");
+            let expected = get(output, "arrangement");
+            match layout {
+                None => assert_eq!(*expected, Json::Null, "{context}"),
+                Some(layout) => {
+                    assert_eq!(layout.split, flag(expected, "split"), "{context}");
+                    assert_eq!(
+                        layout.active.index() as f64,
+                        num(expected, "active"),
+                        "{context}"
+                    );
+                    let list = |v: &Json| -> Vec<usize> {
+                        v.as_array()
+                            .expect("list")
+                            .iter()
+                            .filter_map(index_of)
+                            .collect()
+                    };
+                    let sides = array(expected, "sides");
+                    assert_eq!(
+                        layout.sides,
+                        [list(&sides[0]), list(&sides[1])],
+                        "{context}"
+                    );
+                    let selected = array(expected, "selected");
+                    assert_eq!(
+                        layout.selected,
+                        [index_of(&selected[0]), index_of(&selected[1])],
+                        "{context}"
+                    );
+                    assert_eq!(layout.pinned, list(get(expected, "pinned")), "{context}");
+                }
+            }
         }
     }
 }

@@ -75,7 +75,37 @@ pub enum DiskChange {
 pub struct Shown {
     pub comparison: GitComparison,
     pub diff: Rc<SideBySide>,
+    /// The same comparison as one inline editor (under Monaco's breakpoint).
+    pub inline: Rc<Vec<diff::InlineLine>>,
+    /// The widest line, in columns after tab expansion (the horizontal scroll's extent).
+    pub widest: usize,
 }
+
+impl Shown {
+    pub fn new(comparison: GitComparison, diff: SideBySide) -> Self {
+        let columns = |line: &DiffLine| expand_tabs(&line.text, 0).1;
+        let widest = diff
+            .rows
+            .iter()
+            .flat_map(|row| row.left.iter().chain(row.right.iter()))
+            .map(columns)
+            .max()
+            .unwrap_or(0);
+        Self {
+            inline: Rc::new(diff::inline(&diff)),
+            diff: Rc::new(diff),
+            comparison,
+            widest,
+        }
+    }
+}
+
+/// Consolas' advance at the comparison's 14px (1126/2048 em), CSS px.
+const DIFF_ADVANCE: f32 = 14.0 * 1126.0 / 2048.0;
+/// Monaco's `scrollBeyondLastColumn`.
+const DIFF_BEYOND: usize = 4;
+/// Monaco's `horizontalScrollbarSize`.
+const DIFF_HSCROLL: f32 = 12.0;
 
 /// The session (`GitSession`) and its host-side store.
 pub struct GitUi {
@@ -107,6 +137,12 @@ pub struct GitUi {
     scrolls: [ScrollHandle; 3],
     /// The comparison's rows (a fresh handle per comparison).
     diff_scroll: gpui::UniformListScrollHandle,
+    /// The comparison's horizontal scroll (CSS px, both editors in sync as Monaco's), whether
+    /// the pointer is over it, and a slider drag (the side, the pointer's x and the offset when
+    /// it began).
+    diff_left: f32,
+    diff_hover: bool,
+    diff_drag: Option<(usize, f32, f32)>,
 }
 
 impl Drop for GitUi {
@@ -152,6 +188,9 @@ impl GitUi {
             trigger: None,
             scrolls: Default::default(),
             diff_scroll: gpui::UniformListScrollHandle::new(),
+            diff_left: 0.0,
+            diff_hover: false,
+            diff_drag: None,
         }
     }
 
@@ -612,10 +651,7 @@ impl Workbench {
                 Ok(reply) if generation == git.generation => match reply {
                     Reply::Status(status) => git.status = Some(status.clone()),
                     Reply::Comparison(comparison) => {
-                        git.comparison = diff.map(|diff| Shown {
-                            comparison: comparison.clone(),
-                            diff: Rc::new(diff),
-                        });
+                        git.comparison = diff.map(|diff| Shown::new(comparison.clone(), diff));
                     }
                     _ => git.comparison = None,
                 },
@@ -644,6 +680,8 @@ impl Workbench {
             self.git.trigger = None;
         } else {
             self.git.diff_scroll = gpui::UniformListScrollHandle::new();
+            self.git.diff_left = 0.0;
+            self.git.diff_drag = None;
         }
         // A window close that waited for the index write goes on.
         self.explorer_resume_close(cx);
@@ -749,11 +787,10 @@ impl Workbench {
                                 .to_owned(),
                         );
                     } else if let Some(diff) = diff {
-                        git.comparison = Some(Shown {
-                            comparison,
-                            diff: Rc::new(diff),
-                        });
+                        git.comparison = Some(Shown::new(comparison, diff));
                         git.diff_scroll = gpui::UniformListScrollHandle::new();
+                        git.diff_left = 0.0;
+                        git.diff_drag = None;
                     }
                 }
                 Ok(_) => {}
@@ -1349,22 +1386,65 @@ impl Workbench {
         };
         let title = format!("Comparação Git · {}", shown.comparison.name);
         let rows = shown.diff.clone();
-        let count = rows.rows.len();
+        let inline_rows = shown.inline.clone();
         // The host fills the dialog (1054px at its 1100px): the original editor, the
         // modified editor and Monaco's 13px overview column on the right, split as the
-        // reference measures them (514 + 527 + 13).
+        // reference measures them (514 + 527 + 13). Under Monaco's 900px breakpoint the
+        // comparison is one inline editor (`useInlineViewWhenSpaceIsLimited`).
         let line_h = 19.0;
-        let inner = 1100f32.min(self.viewport.0 as f32 - 22.0) - 46.0;
+        // `.git-dialog { width: min(1100px, 92vw) }`.
+        let dialog_w = 1100f32.min(self.viewport.0 as f32 * 0.92);
+        let inner = dialog_w - 46.0;
+        let inline = inner < diff::INLINE_BREAKPOINT;
         let left_w = ((inner - 13.0) / 2.0).floor() - 6.0;
         let right_w = inner - 13.0 - left_w;
+        // Each editor's text area (x, width), CSS px, and how far it scrolls sideways.
+        let areas: Vec<(f32, f32)> = if inline {
+            vec![(INLINE_TEXT, inner - 14.0 - INLINE_TEXT)]
+        } else {
+            vec![
+                (67.0, left_w - 1.0 - 67.0),
+                (left_w + 61.0, right_w - 1.0 - 61.0),
+            ]
+        };
+        let extent = (shown.widest + DIFF_BEYOND) as f32 * DIFF_ADVANCE;
+        let max_left = areas
+            .iter()
+            .map(|(_, width)| (extent - width).max(0.0))
+            .fold(0.0f32, f32::max);
+        let offset = self.git.diff_left.clamp(0.0, max_left);
+        let offsets: Vec<f32> = areas
+            .iter()
+            .map(|(_, width)| offset.min((extent - width).max(0.0)))
+            .collect();
+        let count = if inline {
+            inline_rows.len()
+        } else {
+            rows.rows.len()
+        };
         let render = {
             let rows = rows.clone();
+            let inline_rows = inline_rows.clone();
+            let offsets = offsets.clone();
             move |range: std::ops::Range<usize>, window: &mut Window, cx: &mut gpui::App| {
                 let m = geppui::metrics(window, cx);
                 let colors = DiffColors::of(geppui::theme(cx).name);
                 range
                     .map(|i| {
-                        diff_row(&rows.rows[i], i, (left_w, right_w), &colors, m).into_any_element()
+                        if inline {
+                            inline_row(&inline_rows[i], i, inner, offsets[0], &colors, m)
+                                .into_any_element()
+                        } else {
+                            diff_row(
+                                &rows.rows[i],
+                                i,
+                                (left_w, right_w),
+                                (offsets[0], offsets[1]),
+                                &colors,
+                                m,
+                            )
+                            .into_any_element()
+                        }
                     })
                     .collect::<Vec<_>>()
             }
@@ -1372,13 +1452,139 @@ impl Workbench {
         let list = uniform_list("git-diff-rows", count, render)
             .size_full()
             .track_scroll(&self.git.diff_scroll);
+        let host_h = 520.0_f32.min(self.viewport.1 as f32 * 0.65).max(180.0);
+        // Monaco's horizontal sliders while the pointer is over the comparison and a line is
+        // wider than its editor (VS Code's `ScrollbarState`: 12px tall, at least 20px long).
+        let sliders: Vec<(f32, f32, f32, f32)> = areas
+            .iter()
+            .zip(&offsets)
+            .filter_map(|(&(x, width), &left)| {
+                let (at, length) = geppio_core::terminal::scrollbar::slider(width, extent, left)?;
+                Some((x, width, at, length))
+            })
+            .collect();
+        let slider_color: Hsla = if t.name == ThemeName::Dark {
+            gpui::rgba(0x79797966).into()
+        } else {
+            gpui::rgba(0x64646466).into()
+        };
+        let probe = {
+            let view = cx.entity().downgrade();
+            let areas = areas.clone();
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let m_scale = f32::from(bounds.size.height) / host_h;
+                    let css_x = move |x: gpui::Pixels| f32::from(x - bounds.origin.x) / m_scale;
+                    let view_wheel = view.clone();
+                    window.on_mouse_event(move |e: &gpui::ScrollEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Capture || !bounds.contains(&e.position) {
+                            return;
+                        }
+                        let delta = e.delta.pixel_delta(px(line_h * m_scale));
+                        let dx = if f32::from(delta.x) != 0.0 {
+                            -f32::from(delta.x)
+                        } else if e.modifiers.shift {
+                            -f32::from(delta.y)
+                        } else {
+                            return;
+                        };
+                        let _ = view_wheel.update(cx, |this, cx| {
+                            this.git.diff_left = (this.git.diff_left.min(max_left) + dx / m_scale)
+                                .clamp(0.0, max_left);
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    });
+                    let view_move = view.clone();
+                    let areas_move = areas.clone();
+                    window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Bubble {
+                            return;
+                        }
+                        let hovered = bounds.contains(&e.position);
+                        let _ = view_move.update(cx, |this, cx| {
+                            if let Some((side, start, left)) = this.git.diff_drag {
+                                if e.pressed_button != Some(gpui::MouseButton::Left) {
+                                    this.git.diff_drag = None;
+                                } else if let Some(&(_, width)) = areas_move.get(side) {
+                                    let size = geppio_core::terminal::scrollbar::slider(
+                                        width, extent, 0.0,
+                                    )
+                                    .map_or(width, |(_, size)| size);
+                                    let ratio = (extent - width) / (width - size).max(1.0);
+                                    this.git.diff_left = (left
+                                        + (css_x(e.position.x) - start) * ratio)
+                                        .clamp(0.0, max_left);
+                                }
+                                cx.notify();
+                            } else if hovered != this.git.diff_hover {
+                                this.git.diff_hover = hovered;
+                                cx.notify();
+                            }
+                        });
+                    });
+                    let view_down = view.clone();
+                    let areas_down = areas.clone();
+                    window.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Capture
+                            || e.button != gpui::MouseButton::Left
+                            || !bounds.contains(&e.position)
+                        {
+                            return;
+                        }
+                        let y = f32::from(e.position.y - bounds.origin.y) / m_scale;
+                        if y < host_h - DIFF_HSCROLL {
+                            return;
+                        }
+                        let x = css_x(e.position.x);
+                        let Some(side) = areas_down
+                            .iter()
+                            .position(|&(ax, width)| (ax..ax + width).contains(&x))
+                        else {
+                            return;
+                        };
+                        let _ = view_down.update(cx, |this, cx| {
+                            this.git.diff_drag = Some((side, x, this.git.diff_left.min(max_left)));
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    });
+                    let view_up = view.clone();
+                    window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble
+                            && e.button == gpui::MouseButton::Left
+                        {
+                            let _ = view_up.update(cx, |this, cx| {
+                                if this.git.diff_drag.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        let edge = |x: f32| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(m.px(x))
+                .w(m.px(1.0))
+                .bg(colors.edge)
+        };
         let host = div()
             .id("git-diff")
             .role(gpui::Role::Group)
             .aria_label("Comparação Git somente leitura")
             .relative()
             .w_full()
-            .h(m.px(520.0_f32.min(self.viewport.1 as f32 * 0.65).max(180.0)))
+            .h(m.px(host_h))
             .bg(colors.background)
             .text_color(colors.text)
             .font_family("Consolas")
@@ -1386,41 +1592,38 @@ impl Workbench {
             .line_height(m.px(line_h))
             .overflow_hidden()
             .child(list)
-            // The two editors' right edges and the modified editor's left shadow.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(m.px(left_w - 1.0))
-                    .w(m.px(1.0))
-                    .bg(colors.edge),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(m.px(left_w + 7.0))
-                    .w(m.px(6.0))
-                    .bg(gpui::linear_gradient(
-                        90.0,
-                        gpui::linear_color_stop(colors.background, 0.0),
-                        gpui::linear_color_stop(colors.shadow, 1.0),
-                    )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(m.px(left_w + right_w - 1.0))
-                    .w(m.px(1.0))
-                    .bg(colors.edge),
-            );
+            // The editors' right edges and the modified editor's left shadow.
+            .when(!inline, |el| {
+                el.child(edge(left_w - 1.0)).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(m.px(left_w + 7.0))
+                        .w(m.px(6.0))
+                        .bg(gpui::linear_gradient(
+                            90.0,
+                            gpui::linear_color_stop(colors.background, 0.0),
+                            gpui::linear_color_stop(colors.shadow, 1.0),
+                        )),
+                )
+            })
+            .child(edge(inner - 14.0))
+            .when(self.git.diff_hover || self.git.diff_drag.is_some(), |el| {
+                el.children(sliders.iter().map(|&(x, _, at, length)| {
+                    div()
+                        .absolute()
+                        .left(m.px(x + at))
+                        .top(m.px(host_h - DIFF_HSCROLL))
+                        .w(m.px(length))
+                        .h(m.px(DIFF_HSCROLL))
+                        .bg(slider_color)
+                }))
+            })
+            .child(probe);
         Some(
             dialog("git-comparison", title)
-                .width(1100.0)
+                .width(dialog_w)
                 .close_label(crate::i18n::t("Fechar"))
                 .on_dismiss(dismiss)
                 .child(
@@ -1489,6 +1692,11 @@ impl Workbench {
             "busy": git.busy,
             "error": git.code.map(GitError::code),
             "comparison": git.comparison.as_ref().map(|c| c.comparison.name.clone()),
+            // The comparison's view: inline under Monaco's breakpoint, and its sideways scroll.
+            "comparisonInline": git.comparison.as_ref().map(|_| {
+                1100f32.min(self.viewport.0 as f32 * 0.92) - 46.0 < diff::INLINE_BREAKPOINT
+            }),
+            "comparisonLeft": git.comparison.as_ref().map(|_| git.diff_left.round()),
             "history": git.history.as_ref().map(|h| h.commits.iter().map(|c| c.hash.clone()).collect::<Vec<_>>()),
             "commit": git.commit.as_ref().map(|c| c.hash.clone()),
             "window": window.map(|w| serde_json::json!({
@@ -1550,120 +1758,129 @@ fn diff_row(
     row: &diff::DiffRow,
     index: usize,
     (left_w, right_w): (f32, f32),
+    (left_offset, right_offset): (f32, f32),
     colors: &DiffColors,
     m: Metrics,
 ) -> Div {
     // Gutter widths of the reference's original and modified editors.
-    let side = |line: Option<&DiffLine>, gutter: f32, number_end: f32, removed: bool| {
-        let (line_bg, text_bg, sign) = if removed {
-            (colors.removed_line, colors.removed_text, "−")
-        } else {
-            (colors.inserted_line, colors.inserted_text, "+")
-        };
-        let mut cell = div()
-            .relative()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_hidden();
-        // The first line carries the current-line frame (the caret's line in Monaco).
-        if index == 0 {
-            cell = cell.child(
-                div()
-                    .absolute()
-                    .left(m.px(gutter))
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .border_t(m.px(2.0))
-                    .border_b(m.px(2.0))
-                    .border_color(colors.current_line),
-            );
-        }
-        let Some(line) = line else {
-            return cell;
-        };
-        let number_color = if index == 0 {
-            colors.active_number
-        } else {
-            colors.number
-        };
-        let gutter_el = div()
-            .relative()
-            .flex_none()
-            .w(m.px(gutter))
-            .h_full()
-            .child(
-                div()
-                    .absolute()
-                    .right(m.px(gutter - number_end))
-                    .text_color(number_color)
-                    .child(SharedString::from(line.number.to_string())),
-            )
-            .when(line.changed, |el| {
-                el.child(
+    let side =
+        |line: Option<&DiffLine>, gutter: f32, number_end: f32, removed: bool, offset: f32| {
+            let (line_bg, text_bg, sign) = if removed {
+                (colors.removed_line, colors.removed_text, "−")
+            } else {
+                (colors.inserted_line, colors.inserted_text, "+")
+            };
+            let mut cell = div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden();
+            // The first line carries the current-line frame (the caret's line in Monaco).
+            if index == 0 {
+                cell = cell.child(
                     div()
                         .absolute()
-                        .left(m.px(number_end + 2.0))
-                        .text_color(colors.indicator)
-                        .child(sign),
-                )
-            });
-        let mut text = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .when(line.changed, |el| el.bg(line_bg));
-        let mut at = 0;
-        let mut column = 0;
-        let mut spans: Vec<(String, bool)> = Vec::new();
-        for range in &line.highlights {
-            if range.start > at {
-                spans.push((line.text[at..range.start].to_owned(), false));
-            }
-            spans.push((line.text[range.clone()].to_owned(), true));
-            at = range.end;
-        }
-        if at < line.text.len() {
-            spans.push((line.text[at..].to_owned(), false));
-        }
-        for (part, highlighted) in spans {
-            // Bidi controls, zero-width, format and C1 characters are never painted raw:
-            // each is a boxed `U+XXXX` (the text itself is unchanged).
-            for piece in diff::pieces(&part) {
-                let el = match piece {
-                    diff::Piece::Text(run) => {
-                        let (shown, next) = expand_tabs(run, column);
-                        column = next;
-                        div().child(SharedString::from(shown))
-                    }
-                    diff::Piece::Escape(c) => {
-                        column += 1;
-                        div().flex().items_center().h_full().child(
-                            div()
-                                .px(m.px(2.0))
-                                .rounded(m.px(2.0))
-                                .border(m.border(1.0))
-                                .border_color(colors.escape)
-                                .text_size(m.px(10.0))
-                                .line_height(m.px(13.0))
-                                .child(SharedString::from(diff::Piece::label(c))),
-                        )
-                    }
-                };
-                text = text.child(
-                    el.flex_none()
-                        .whitespace_nowrap()
-                        .when(highlighted, |el| el.bg(text_bg)),
+                        .left(m.px(gutter))
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .border_t(m.px(2.0))
+                        .border_b(m.px(2.0))
+                        .border_color(colors.current_line),
                 );
             }
-        }
-        cell.child(gutter_el).child(text)
-    };
+            let Some(line) = line else {
+                return cell;
+            };
+            let number_color = if index == 0 {
+                colors.active_number
+            } else {
+                colors.number
+            };
+            let gutter_el = div()
+                .relative()
+                .flex_none()
+                .w(m.px(gutter))
+                .h_full()
+                .child(
+                    div()
+                        .absolute()
+                        .right(m.px(gutter - number_end))
+                        .text_color(number_color)
+                        .child(SharedString::from(line.number.to_string())),
+                )
+                .when(line.changed, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(m.px(number_end + 2.0))
+                            .text_color(colors.indicator)
+                            .child(sign),
+                    )
+                });
+            let mut text = div()
+                .flex()
+                .flex_none()
+                .h_full()
+                .whitespace_nowrap()
+                .ml(m.px(-offset));
+            let mut at = 0;
+            let mut column = 0;
+            let mut spans: Vec<(String, bool)> = Vec::new();
+            for range in &line.highlights {
+                if range.start > at {
+                    spans.push((line.text[at..range.start].to_owned(), false));
+                }
+                spans.push((line.text[range.clone()].to_owned(), true));
+                at = range.end;
+            }
+            if at < line.text.len() {
+                spans.push((line.text[at..].to_owned(), false));
+            }
+            for (part, highlighted) in spans {
+                // Bidi controls, zero-width, format and C1 characters are never painted raw:
+                // each is a boxed `U+XXXX` (the text itself is unchanged).
+                for piece in diff::pieces(&part) {
+                    let el = match piece {
+                        diff::Piece::Text(run) => {
+                            let (shown, next) = expand_tabs(run, column);
+                            column = next;
+                            div().child(SharedString::from(shown))
+                        }
+                        diff::Piece::Escape(c) => {
+                            column += 1;
+                            div().flex().items_center().h_full().child(
+                                div()
+                                    .px(m.px(2.0))
+                                    .rounded(m.px(2.0))
+                                    .border(m.border(1.0))
+                                    .border_color(colors.escape)
+                                    .text_size(m.px(10.0))
+                                    .line_height(m.px(13.0))
+                                    .child(SharedString::from(diff::Piece::label(c))),
+                            )
+                        }
+                    };
+                    text = text.child(
+                        el.flex_none()
+                            .whitespace_nowrap()
+                            .when(highlighted, |el| el.bg(text_bg)),
+                    );
+                }
+            }
+            cell.child(gutter_el).child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .when(line.changed, |el| el.bg(line_bg))
+                    .child(text),
+            )
+        };
     div()
         .flex()
         .w_full()
@@ -1676,7 +1893,7 @@ fn diff_row(
                 .w(m.px(left_w))
                 .h_full()
                 .pr(m.px(1.0))
-                .child(side(row.left.as_ref(), 67.0, 57.0, true)),
+                .child(side(row.left.as_ref(), 67.0, 57.0, true, left_offset)),
         )
         .child(
             div()
@@ -1685,7 +1902,150 @@ fn diff_row(
                 .w(m.px(right_w))
                 .h_full()
                 .pr(m.px(1.0))
-                .child(side(row.right.as_ref(), 61.0, 51.0, false)),
+                .child(side(row.right.as_ref(), 61.0, 51.0, false, right_offset)),
+        )
+}
+
+/// The inline editor's text start, CSS px from its left (after the original and modified
+/// line numbers and the indicator), as the reference measures it (S104).
+const INLINE_TEXT: f32 = 86.0;
+
+/// One inline line: the original number (ending 38px in), the modified number (ending 76px
+/// in), the −/+ indicator, then the text with the line and character backgrounds, scrolled
+/// `offset` CSS px sideways.
+fn inline_row(
+    line: &diff::InlineLine,
+    index: usize,
+    inner: f32,
+    offset: f32,
+    colors: &DiffColors,
+    m: Metrics,
+) -> Div {
+    let (text_line, original, modified, kind) = match line {
+        diff::InlineLine::Same {
+            original,
+            modified,
+            line,
+        } => (line, Some(*original), Some(*modified), None),
+        diff::InlineLine::Removed(line) => (line, Some(line.number), None, Some(true)),
+        diff::InlineLine::Inserted(line) => (line, None, Some(line.number), Some(false)),
+    };
+    let number_color = if index == 0 {
+        colors.active_number
+    } else {
+        colors.number
+    };
+    let number = |value: Option<usize>, end: f32| {
+        value.map(|n| {
+            div()
+                .absolute()
+                .right(m.px(INLINE_TEXT - end))
+                .text_color(number_color)
+                .child(SharedString::from(n.to_string()))
+        })
+    };
+    let (line_bg, text_bg) = match kind {
+        Some(true) => (Some(colors.removed_line), colors.removed_text),
+        Some(false) => (Some(colors.inserted_line), colors.inserted_text),
+        None => (None, colors.inserted_text),
+    };
+    let gutter = div()
+        .relative()
+        .flex_none()
+        .w(m.px(INLINE_TEXT))
+        .h_full()
+        .children(number(original, 38.0))
+        .children(number(modified, 76.0))
+        .when_some(kind, |el, removed| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(m.px(78.0))
+                    .text_color(colors.indicator)
+                    .child(if removed { "−" } else { "+" }),
+            )
+        });
+    let mut text = div()
+        .flex()
+        .flex_none()
+        .h_full()
+        .whitespace_nowrap()
+        .ml(m.px(-offset));
+    let mut at = 0;
+    let mut column = 0;
+    let mut spans: Vec<(String, bool)> = Vec::new();
+    let highlights: &[std::ops::Range<usize>] = if kind.is_some() {
+        &text_line.highlights
+    } else {
+        &[]
+    };
+    for range in highlights {
+        if range.start > at {
+            spans.push((text_line.text[at..range.start].to_owned(), false));
+        }
+        spans.push((text_line.text[range.clone()].to_owned(), true));
+        at = range.end;
+    }
+    if at < text_line.text.len() {
+        spans.push((text_line.text[at..].to_owned(), false));
+    }
+    for (part, highlighted) in spans {
+        for piece in diff::pieces(&part) {
+            let el = match piece {
+                diff::Piece::Text(run) => {
+                    let (shown, next) = expand_tabs(run, column);
+                    column = next;
+                    div().child(SharedString::from(shown))
+                }
+                diff::Piece::Escape(c) => {
+                    column += 1;
+                    div().flex().items_center().h_full().child(
+                        div()
+                            .px(m.px(2.0))
+                            .rounded(m.px(2.0))
+                            .border(m.border(1.0))
+                            .border_color(colors.escape)
+                            .text_size(m.px(10.0))
+                            .line_height(m.px(13.0))
+                            .child(SharedString::from(diff::Piece::label(c))),
+                    )
+                }
+            };
+            text = text.child(
+                el.flex_none()
+                    .whitespace_nowrap()
+                    .when(highlighted, |el| el.bg(text_bg)),
+            );
+        }
+    }
+    div()
+        .relative()
+        .flex()
+        .w(m.px(inner - 14.0))
+        .h(m.px(19.0))
+        .when(index == 0, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(m.px(INLINE_TEXT))
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .border_t(m.px(2.0))
+                    .border_b(m.px(2.0))
+                    .border_color(colors.current_line),
+            )
+        })
+        .child(gutter)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .when_some(line_bg, |el, bg| el.bg(bg))
+                .child(text),
         )
 }
 

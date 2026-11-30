@@ -664,15 +664,29 @@ pub mod keys {
         }
     }
 
-    /// Whether the keystroke is one of the window's menu accelerators (Ctrl+0, Ctrl+=,
-    /// Ctrl+-, F11, Ctrl+M, Ctrl+W), which win over the terminal as Electron's menu does.
+    /// Whether the keystroke is one of the window's zoom accelerators that win over the
+    /// terminal: Electron's default menu handles a key xterm leaves unhandled, which are its
+    /// zoom keys (Ctrl+0, Ctrl+Plus as Ctrl+Shift+=, Ctrl+-; exact modifiers). F11, Ctrl+M
+    /// and Ctrl+W are xterm's (`ESC [ 23 ~`, CR, ETB), so they reach the shell instead.
     pub fn app_accelerator(key: &str, m: Mods) -> bool {
+        zoom_accelerator(key, m).is_some()
+    }
+
+    /// Electron's zoom accelerators with their exact modifiers: `Some(0)` resets
+    /// (Ctrl+0), `Some(1)` zooms in (Ctrl+Plus, which is Ctrl+Shift+= on the keyboard),
+    /// `Some(-1)` zooms out (Ctrl+-). Ctrl+= alone and Ctrl+Shift+- are not accelerators.
+    pub fn zoom_accelerator(key: &str, m: Mods) -> Option<i8> {
         let ctrl = (m.ctrl || m.meta) && !m.alt;
+        if !ctrl {
+            return None;
+        }
         match key {
-            "0" | "=" | "+" | "-" => ctrl,
-            "m" | "w" => ctrl && !m.shift,
-            "f11" => !ctrl && !m.shift,
-            _ => false,
+            "0" if !m.shift => Some(0),
+            "-" if !m.shift => Some(-1),
+            // The shifted key may arrive as "+" without the Shift flag.
+            "+" => Some(1),
+            "=" if m.shift => Some(1),
+            _ => None,
         }
     }
 
@@ -801,10 +815,464 @@ pub mod keys {
     }
 }
 
+/// xterm 6's mouse reporting (`CoreMouseService`, `Terminal.bindMouse`) as the reference
+/// delivers it: a program that enables a protocol (X10 `?9`, normal `?1000`, button `?1002`,
+/// any-event `?1003`) receives the pointer instead of the selection (Shift forces the
+/// selection); the reports travel through the terminal's `onData` input, which carries the
+/// SGR encoding (`?1006`) only. xterm hands the default (X10 byte) encoding to `onBinary`,
+/// which the reference does not wire, so those reports are swallowed without being sent.
+pub mod mouse {
+    /// `CoreMouseProtocol`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Protocol {
+        None,
+        /// `?9`: presses only, without modifiers.
+        X10,
+        /// `?1000` (`VT200`): presses, releases and the wheel.
+        Normal,
+        /// `?1002` (`DRAG`): also moves with a button held.
+        Button,
+        /// `?1003` (`ANY`): also moves without a button.
+        Any,
+    }
+
+    impl Protocol {
+        /// Whether the wheel is reported (every protocol but X10).
+        pub fn wheel(self) -> bool {
+            matches!(self, Self::Normal | Self::Button | Self::Any)
+        }
+    }
+
+    /// `CoreMouseButton` (the left, middle and right buttons, none and the wheel).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Button {
+        Left,
+        Middle,
+        Right,
+        None,
+        Wheel,
+    }
+
+    /// `CoreMouseAction`; the wheel reports `Up` (away from the user) or `Down`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Action {
+        Up,
+        Down,
+        Move,
+    }
+
+    /// One pointer event on the grid: 1-based cell, button, action and modifiers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Event {
+        pub col: u16,
+        pub row: u16,
+        pub button: Button,
+        pub action: Action,
+        pub ctrl: bool,
+        pub alt: bool,
+        pub shift: bool,
+    }
+
+    /// `getCoords` for a report: the 1-based cell of a point `x`, `y` (CSS px from the
+    /// grid's origin) for a `cell` size, clamped to the grid (`Math.ceil`, so the left and
+    /// top edges belong to the first cell).
+    pub fn cell(x: f32, y: f32, cell: (f32, f32), size: (u16, u16)) -> (u16, u16) {
+        let at = |v: f32, step: f32, count: u16| {
+            let n = if step > 0.0 && v.is_finite() {
+                (v / step).ceil()
+            } else {
+                1.0
+            };
+            n.clamp(1.0, f32::from(count.max(1))) as u16
+        };
+        (at(x, cell.0, size.0), at(y, cell.1, size.1))
+    }
+
+    /// `_eventCode`.
+    fn code(e: &Event, sgr: bool) -> u32 {
+        let mut code = (if e.ctrl { 16 } else { 0 })
+            | (if e.shift { 4 } else { 0 })
+            | (if e.alt { 8 } else { 0 });
+        match e.button {
+            Button::Wheel => code |= 64 | u32::from(e.action == Action::Down),
+            button => {
+                code |= match button {
+                    Button::Left => 0,
+                    Button::Middle => 1,
+                    Button::Right => 2,
+                    _ => 3,
+                };
+                if e.action == Action::Move {
+                    code |= 32;
+                } else if e.action == Action::Up && !sgr {
+                    code |= 3;
+                }
+            }
+        }
+        code
+    }
+
+    /// `triggerMouseEvent`: the event filtered as xterm does (no wheel move, no button-less
+    /// press or release, a move repeated in the same cell with the same state is dropped,
+    /// then the protocol's restriction) and encoded. `Some(report)` when the event counts
+    /// (and becomes `last`): the SGR report to send, or an empty string under the default
+    /// encoding (swallowed, see the module documentation). `None` when it is filtered out.
+    pub fn report(
+        protocol: Protocol,
+        sgr: bool,
+        mut e: Event,
+        last: &mut Option<Event>,
+    ) -> Option<String> {
+        if (e.button == Button::Wheel && e.action == Action::Move)
+            || (e.button == Button::None && e.action != Action::Move)
+        {
+            return None;
+        }
+        if e.action == Action::Move && last.as_ref() == Some(&e) {
+            return None;
+        }
+        let allowed = match protocol {
+            Protocol::None => false,
+            Protocol::X10 => {
+                let ok = e.button != Button::Wheel && e.action == Action::Down;
+                e.ctrl = false;
+                e.alt = false;
+                e.shift = false;
+                ok
+            }
+            Protocol::Normal => e.action != Action::Move,
+            Protocol::Button => !(e.action == Action::Move && e.button == Button::None),
+            Protocol::Any => true,
+        };
+        if !allowed {
+            return None;
+        }
+        *last = Some(e);
+        if !sgr {
+            return Some(String::new());
+        }
+        let release = e.action == Action::Up && e.button != Button::Wheel;
+        Some(format!(
+            "\u{1b}[<{};{};{}{}",
+            code(&e, true),
+            e.col,
+            e.row,
+            if release { 'm' } else { 'M' }
+        ))
+    }
+
+    /// The mouse protocol the shell's output selects, followed in one place as xterm's
+    /// `InputHandler` does (the emulator ignores `?9` and keeps `?1000` set after a later
+    /// `?9l`): setting `?9`, `?1000`, `?1002` or `?1003` selects X10, normal, button or
+    /// any-event; resetting any of them turns reporting off; `ESC c` resets it. Parameters
+    /// apply in order. Sequences may span outputs; parameters are bounded.
+    #[derive(Clone, Debug)]
+    pub struct MouseModes {
+        state: ScanState,
+        params: Vec<u32>,
+        current: Option<u32>,
+        pub protocol: Protocol,
+    }
+
+    impl Default for MouseModes {
+        fn default() -> Self {
+            Self {
+                state: ScanState::Ground,
+                params: Vec::new(),
+                current: None,
+                protocol: Protocol::None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum ScanState {
+        #[default]
+        Ground,
+        Escape,
+        Csi,
+        Private,
+    }
+
+    impl MouseModes {
+        pub fn feed(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.state = match (self.state, byte) {
+                    (_, 0x1b) => ScanState::Escape,
+                    (ScanState::Escape, b'[') => ScanState::Csi,
+                    (ScanState::Escape, b'c') => {
+                        self.protocol = Protocol::None;
+                        ScanState::Ground
+                    }
+                    (ScanState::Csi, b'?') => {
+                        self.params.clear();
+                        self.current = None;
+                        ScanState::Private
+                    }
+                    (ScanState::Private, b'0'..=b'9') => {
+                        let digit = u32::from(byte - b'0');
+                        self.current = Some(
+                            self.current
+                                .unwrap_or(0)
+                                .saturating_mul(10)
+                                .saturating_add(digit),
+                        );
+                        ScanState::Private
+                    }
+                    (ScanState::Private, b';') => {
+                        if self.params.len() < 32 {
+                            self.params.push(self.current.take().unwrap_or(0));
+                        }
+                        ScanState::Private
+                    }
+                    (ScanState::Private, b'h' | b'l') => {
+                        if self.params.len() < 32 {
+                            self.params.push(self.current.take().unwrap_or(0));
+                        }
+                        for &mode in &self.params {
+                            let selected = match mode {
+                                9 => Protocol::X10,
+                                1000 => Protocol::Normal,
+                                1002 => Protocol::Button,
+                                1003 => Protocol::Any,
+                                _ => continue,
+                            };
+                            self.protocol = if byte == b'h' {
+                                selected
+                            } else {
+                                Protocol::None
+                            };
+                        }
+                        ScanState::Ground
+                    }
+                    _ => ScanState::Ground,
+                };
+            }
+        }
+    }
+}
+
+/// xterm 6's overlay scrollbar (VS Code's `ScrollbarState` and `ScrollableElement` as xterm
+/// configures them): 14 CSS px at the right edge of the viewport, a slider at least 20 px
+/// tall, shown while the pointer is over the terminal, while it is dragged and for 500 ms
+/// after a scroll (fading in over 100 ms and out over 800 ms), coloured with the foreground
+/// at 20 % (40 % under the pointer, 50 % while dragged).
+pub mod scrollbar {
+    /// `DEFAULT_SCROLL_BAR_WIDTH`, CSS px.
+    pub const WIDTH: f32 = 14.0;
+    /// `MINIMUM_SLIDER_SIZE`, CSS px.
+    pub const MINIMUM: f32 = 20.0;
+    /// `HIDE_TIMEOUT`.
+    pub const HIDE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+    /// The `.visible` and `.invisible.fade` transitions.
+    pub const FADE_IN: f32 = 0.1;
+    pub const FADE_OUT: f32 = 0.8;
+    /// The slider's foreground opacity at rest, under the pointer and while dragged.
+    pub const ALPHA: f32 = 0.2;
+    pub const ALPHA_HOVER: f32 = 0.4;
+    pub const ALPHA_ACTIVE: f32 = 0.5;
+
+    /// The slider for a viewport `visible` px tall over `total` px of content scrolled to
+    /// `position` px: `(top, size)` in px from the track's top, `None` while nothing scrolls.
+    pub fn slider(visible: f32, total: f32, position: f32) -> Option<(f32, f32)> {
+        if !(visible > 0.0 && total > visible) {
+            return None;
+        }
+        let size = (visible * visible / total).floor().max(MINIMUM).round();
+        let size = size.min(visible);
+        let ratio = (visible - size) / (total - visible);
+        Some(((position.clamp(0.0, total - visible) * ratio).round(), size))
+    }
+
+    /// The scroll position, px, that puts the slider's top at `top` (a drag or a click on
+    /// the track, `getDesiredScrollPositionFromOffset`).
+    pub fn position(visible: f32, total: f32, top: f32) -> f32 {
+        let Some((_, size)) = slider(visible, total, 0.0) else {
+            return 0.0;
+        };
+        let ratio = (visible - size) / (total - visible);
+        if ratio <= 0.0 {
+            return 0.0;
+        }
+        (top.clamp(0.0, visible - size) / ratio).round()
+    }
+
+    /// The opacity `elapsed` seconds after the visibility changed from `from` towards
+    /// `shown`.
+    pub fn opacity(from: f32, shown: bool, elapsed: f32) -> f32 {
+        if shown {
+            (from + elapsed / FADE_IN).min(1.0)
+        } else {
+            (from - elapsed / FADE_OUT).max(0.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::keys::{Key, Mods, encode};
     use super::*;
+
+    #[test]
+    fn the_scrollbar_follows_vs_code() {
+        use super::scrollbar::{opacity, position, slider};
+        // Seven rows of 15 px over 67 lines: the minimum slider, at the bottom.
+        let (visible, total) = (105.0, 67.0 * 15.0);
+        assert_eq!(slider(visible, total, total - visible), Some((85.0, 20.0)));
+        assert_eq!(slider(visible, total, 0.0), Some((0.0, 20.0)));
+        assert_eq!(slider(visible, visible, 0.0), None);
+        // A longer viewport: the proportional size.
+        assert_eq!(slider(300.0, 600.0, 150.0), Some((75.0, 150.0)));
+        assert_eq!(position(300.0, 600.0, 75.0), 150.0);
+        assert_eq!(position(visible, total, 1000.0), total - visible);
+        assert_eq!(position(visible, total, -5.0), 0.0);
+        assert_eq!(opacity(0.0, true, 0.05), 0.5);
+        assert_eq!(opacity(1.0, false, 0.4), 0.5);
+        assert_eq!(opacity(1.0, false, 2.0), 0.0);
+    }
+
+    #[test]
+    fn mouse_reports_follow_xterm() {
+        use super::mouse::{Action, Button, Event, MouseModes, Protocol, cell, report};
+        let event = |button, action| Event {
+            col: 3,
+            row: 2,
+            button,
+            action,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let mut last = None;
+        let send = |p, e, last: &mut Option<Event>| report(p, true, e, last);
+        assert_eq!(
+            send(
+                Protocol::Normal,
+                event(Button::Left, Action::Down),
+                &mut last
+            )
+            .as_deref(),
+            Some("\u{1b}[<0;3;2M")
+        );
+        assert_eq!(
+            send(Protocol::Normal, event(Button::Left, Action::Up), &mut last).as_deref(),
+            Some("\u{1b}[<0;3;2m")
+        );
+        assert_eq!(
+            send(
+                Protocol::Normal,
+                event(Button::Right, Action::Down),
+                &mut last
+            )
+            .as_deref(),
+            Some("\u{1b}[<2;3;2M")
+        );
+        // Moves: never in normal mode, with a button in button mode, always in any-event mode.
+        assert_eq!(
+            send(
+                Protocol::Normal,
+                event(Button::Left, Action::Move),
+                &mut last
+            ),
+            None
+        );
+        assert_eq!(
+            send(
+                Protocol::Button,
+                event(Button::Left, Action::Move),
+                &mut last
+            )
+            .as_deref(),
+            Some("\u{1b}[<32;3;2M")
+        );
+        assert_eq!(
+            send(
+                Protocol::Button,
+                event(Button::None, Action::Move),
+                &mut last
+            ),
+            None
+        );
+        assert_eq!(
+            send(Protocol::Any, event(Button::None, Action::Move), &mut last).as_deref(),
+            Some("\u{1b}[<35;3;2M")
+        );
+        // The same move in the same cell is reported once.
+        assert_eq!(
+            send(Protocol::Any, event(Button::None, Action::Move), &mut last),
+            None
+        );
+        // The wheel and the modifiers.
+        let mut wheel = event(Button::Wheel, Action::Down);
+        wheel.ctrl = true;
+        wheel.shift = true;
+        assert_eq!(
+            send(Protocol::Any, wheel, &mut last).as_deref(),
+            Some("\u{1b}[<85;3;2M")
+        );
+        assert_eq!(
+            send(
+                Protocol::Normal,
+                event(Button::Wheel, Action::Up),
+                &mut last
+            )
+            .as_deref(),
+            Some("\u{1b}[<64;3;2M")
+        );
+        // X10: presses only, without modifiers; no wheel.
+        let mut press = event(Button::Middle, Action::Down);
+        press.alt = true;
+        assert_eq!(
+            send(Protocol::X10, press, &mut last).as_deref(),
+            Some("\u{1b}[<1;3;2M")
+        );
+        assert_eq!(
+            send(Protocol::X10, event(Button::Middle, Action::Up), &mut last),
+            None
+        );
+        assert_eq!(
+            send(Protocol::X10, event(Button::Wheel, Action::Up), &mut last),
+            None
+        );
+        assert!(!Protocol::X10.wheel() && Protocol::Normal.wheel());
+        // No protocol, no report; the default encoding counts the event but sends nothing.
+        assert_eq!(
+            send(Protocol::None, event(Button::Left, Action::Down), &mut last),
+            None
+        );
+        assert_eq!(
+            report(
+                Protocol::Normal,
+                false,
+                event(Button::Left, Action::Down),
+                &mut last
+            )
+            .as_deref(),
+            Some("")
+        );
+        // Cells are 1-based and clamped to the grid.
+        assert_eq!(cell(0.0, 0.0, (7.0, 15.0), (80, 24)), (1, 1));
+        assert_eq!(cell(7.5, 15.5, (7.0, 15.0), (80, 24)), (2, 2));
+        assert_eq!(cell(10_000.0, -5.0, (7.0, 15.0), (80, 24)), (80, 1));
+        // The protocol in the output, across chunks; the last set or reset wins.
+        let mut modes = MouseModes::default();
+        modes.feed(b"text\x1b[?");
+        modes.feed(b"9h");
+        assert_eq!(modes.protocol, Protocol::X10);
+        modes.feed(b"\x1b[?1000;1006h");
+        assert_eq!(modes.protocol, Protocol::Normal);
+        modes.feed(b"\x1b[?9;1006h\x1bc");
+        assert_eq!(modes.protocol, Protocol::None);
+        modes.feed(b"\x1b[?1006;1003h");
+        assert_eq!(modes.protocol, Protocol::Any);
+        // `?1000h`, `?9h`, `?9l`: xterm turns reporting off (the emulator would keep 1000).
+        modes.feed(b"\x1b[?1000h\x1b[?9h\x1b[?9l");
+        assert_eq!(modes.protocol, Protocol::None);
+        modes.feed(b"\x1b[?1002h");
+        assert_eq!(modes.protocol, Protocol::Button);
+        modes.feed(b"\x1b[?1000l");
+        assert_eq!(modes.protocol, Protocol::None);
+    }
 
     fn state(phase: Phase, exit_code: Option<i32>) -> TerminalState {
         TerminalState {
@@ -1213,17 +1681,31 @@ mod tests {
             encode("q", Some("@"), m(false, true, true), false),
             Key::Text
         );
-        // The window's accelerators win.
+        // Only Electron's zoom accelerators win over the terminal (evidence S100: window
+        // messages to the reference with the terminal focused): Ctrl+0, Ctrl+Shift+= and
+        // Ctrl+-, with their exact modifiers.
         for (key, mods) in [
-            ("w", m(false, true, false)),
-            ("m", m(false, true, false)),
             ("0", m(false, true, false)),
-            ("=", m(false, true, false)),
+            ("=", m(true, true, false)),
+            ("+", m(true, true, false)),
             ("-", m(false, true, false)),
-            ("f11", none),
         ] {
             assert_eq!(encode(key, None, mods, false), Key::App, "{key}");
         }
+        assert_eq!(keys::zoom_accelerator("=", m(false, true, false)), None);
+        assert_eq!(keys::zoom_accelerator("-", m(true, true, false)), None);
+        assert_eq!(keys::zoom_accelerator("+", m(true, true, false)), Some(1));
+        assert_eq!(keys::zoom_accelerator("+", m(false, true, false)), Some(1));
+        // xterm takes F11, Ctrl+M and Ctrl+W before the menu.
+        assert_eq!(encode("f11", None, none, false), send("\u{1b}[23~"));
+        assert_eq!(
+            encode("m", Some("m"), m(false, true, false), false),
+            send("\r")
+        );
+        assert_eq!(
+            encode("w", Some("w"), m(false, true, false), false),
+            send("\u{17}")
+        );
         assert_eq!(encode("unknown", None, none, false), Key::Ignore);
     }
 }

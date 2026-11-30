@@ -9,7 +9,7 @@
 //!   leaf before a byte is read (the reference's `authorize`), one read sized from that
 //!   handle, strict decoding ([`codec::decode`]), the handle's stamp again, and the path's
 //!   stamp before and after the final chain check. The evidence keeps the chain, the stamp
-//!   (identity, attributes, change time), the size and the exact bytes. A read bound to a
+//!   (identity, attributes, change time), the size, the exact bytes and their SHA-256. A read bound to a
 //!   grant's frozen chain ([`read_frozen`]: the Explorer, project search and Quick Open) also
 //!   requires that chain, refuses a file that is not local (a reparse point, offline or
 //!   recall-on-access content) and opens the object at the path as itself.
@@ -41,8 +41,10 @@ use crate::platform::{self, CreateOutcome, RenameOutcome, Stamp};
 /// `FILE_ATTRIBUTE_READONLY`.
 const READ_ONLY: u32 = 0x1;
 
-/// What the host froze when it read a document's file: the reference's evidence.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the host froze when it read a document's file: the reference's evidence. Two
+/// evidences are equal when the path, chain, stamp, size and bytes are; the fingerprint is
+/// derived from the bytes and never decides (a CNG refusal is not a conflict).
+#[derive(Clone, Debug, Eq)]
 pub struct Evidence {
     /// The drive path (`C:\x\a.txt`).
     pub path: String,
@@ -51,6 +53,19 @@ pub struct Evidence {
     pub stamp: Stamp,
     pub size: u64,
     pub bytes: Vec<u8>,
+    /// The SHA-256 of `bytes` (lowercase hex, Windows CNG: [`platform::sha256_hex`]), the
+    /// fingerprint a remembered project keeps; `None` when CNG refused.
+    pub fingerprint: Option<String>,
+}
+
+impl PartialEq for Evidence {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.chain == other.chain
+            && self.stamp == other.stamp
+            && self.size == other.size
+            && self.bytes == other.bytes
+    }
 }
 
 impl Evidence {
@@ -260,6 +275,7 @@ fn checked_read(
     {
         return Err(DocumentError::Conflict);
     }
+    let fingerprint = platform::sha256_hex(&bytes);
     Ok((
         Evidence {
             path: path.to_owned(),
@@ -267,6 +283,7 @@ fn checked_read(
             stamp: after,
             size: length,
             bytes,
+            fingerprint,
         },
         decoded,
     ))

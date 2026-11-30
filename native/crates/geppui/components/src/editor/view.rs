@@ -6,6 +6,20 @@
 //! documents and minified lines scroll smoothly. Keyboard input follows Monaco's default
 //! Windows bindings; text and IME composition arrive through GPUI's platform input handler.
 //!
+//! Monaco's defaults as the reference shows them:
+//! - bracket pair colours, and the pair at (or around) an empty caret boxed 50 ms after a
+//!   move while the view has the focus (`matchBrackets: 'always'`);
+//! - folding: chevrons in the line decorations strip, shown while the gutter is hovered (the
+//!   folded ones always), a `⋯` after a folded line, click and key commands, and motions
+//!   that skip folded lines;
+//! - the word at the caret and the selection's other occurrences highlighted, indentation
+//!   guides, rounded selections with their whitespace shown;
+//! - the overview ruler inside the vertical scrollbar (carets, bracket match, occurrences,
+//!   find matches);
+//! - box selection (Shift+Alt+drag, Ctrl+Shift+Alt+arrows);
+//! - a per-view read-only mode ([`CodeEditor::set_read_only`]) and Monaco's "Cannot edit in
+//!   read-only editor" message when typing into a read-only view or document.
+//!
 //! The host sizes the editor (it fills its parent), draws any frame or focus ring around it
 //! and subscribes to [`CodeEditorEvent`].
 use std::{
@@ -20,12 +34,16 @@ use gpui::{
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement, Style, Styled,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, div, fill, outline,
-    point, prelude::FluentBuilder, px, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
+    Point, Render, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement, Style,
+    Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, div, fill,
+    outline, point, prelude::FluentBuilder, px, relative, size,
 };
 
+use super::brackets;
+use super::column::{self, ColumnSelect, ColumnStep};
+use super::folding::{FoldAction, Hidden};
+use super::occurrences::{self, FindSearch};
 use super::state::{
     Clip, Commands, Cursors, Document, Editing, EditorChange, Indent, Motion, Position, Selection,
     TextEdit,
@@ -52,6 +70,21 @@ const LINE_CLIP: &str = "geppui-editor:whole-line";
 const MIN_THUMB: f32 = 20.0;
 /// Selection sets kept for cursor undo (Ctrl+U), as Monaco.
 const CURSOR_UNDO: usize = 50;
+/// Bracket matching and word occurrences follow the caret after this many milliseconds
+/// (Monaco's 50 ms schedulers; `occurrencesHighlightDelay` adds 0).
+const HIGHLIGHT_DELAY_MS: f64 = 50.0;
+/// The folding chevrons fade in and out over this long (`transition: opacity 0.5s`).
+const CHEVRON_FADE_MS: f64 = 500.0;
+/// The read-only message fades in and out (`fadeIn 150ms`, `fadeOut 100ms`).
+const MESSAGE_IN_MS: f64 = 150.0;
+const MESSAGE_OUT_MS: f64 = 100.0;
+/// Monaco's message when typing into a read-only editor (the editor stays in English).
+pub const READ_ONLY_MESSAGE: &str = "Cannot edit in read-only editor";
+/// Bracket matching runs for at most this many carets (Monaco's limit).
+const BRACKET_CARETS: usize = 100;
+/// The overview ruler's smallest mark and its caret marks, CSS pixels.
+const RULER_MIN_MARK: f32 = 6.0;
+const RULER_CARET: f32 = 2.0;
 
 /// What the editor reports to its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +124,60 @@ enum Drag {
     },
     /// A scrollbar thumb, grabbed this far from its start (window pixels).
     Thumb { vertical: bool, grab: Pixels },
+    /// A box selection (Shift+Alt+drag) from a line and visible column.
+    Column {
+        from_line: usize,
+        from_column: usize,
+    },
+}
+
+/// Word occurrences: the version and word they were found for, and the matches.
+type WordMatches = (u64, Range<usize>, Rc<Vec<Range<usize>>>);
+/// Selection occurrences: what they were found for (version, selection, options and the
+/// find widget's search) and the matches.
+type SelectionMatches = (String, Rc<Vec<Range<usize>>>);
+
+/// What a key does in a view that refuses edits (Monaco's read-only editor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadOnlyKey {
+    /// Not an edit attempt (navigation, copy), or a command Monaco disables without a
+    /// message (its precondition is a writable editor: line moves, indentation, comments).
+    Pass,
+    /// Typing, Enter, Backspace, Delete and paste: "Cannot edit in read-only editor".
+    Refuse,
+    /// A cut: copies, then shows the message.
+    CopyRefuse,
+}
+
+fn read_only_key(key: &str, control: bool, shift: bool, alt: bool) -> ReadOnlyKey {
+    let ctrl = control && !alt;
+    match key {
+        "x" if ctrl && !shift => ReadOnlyKey::CopyRefuse,
+        "delete" if shift && !control && !alt => ReadOnlyKey::CopyRefuse,
+        "v" if ctrl && !shift => ReadOnlyKey::Refuse,
+        "insert" if shift && !control && !alt => ReadOnlyKey::Refuse,
+        // deleteLeft and deleteRight have no writable precondition; the word deletions do.
+        "backspace" | "delete" if !alt && !control => ReadOnlyKey::Refuse,
+        "enter" if !control && !alt => ReadOnlyKey::Refuse,
+        _ => ReadOnlyKey::Pass,
+    }
+}
+
+/// The read-only message: where it points and when it appeared (or began to fade out).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Message {
+    at: usize,
+    line: usize,
+    shown: f64,
+    closing: Option<f64>,
+}
+
+/// A fold toggle waiting for the mouse up on the same line: from the gutter chevron, or from
+/// a click at the end of a folded line (its `⋯`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoldClick {
+    line: usize,
+    chevron: bool,
 }
 
 /// A displayed substitute: a tab as spaces, a control character as its picture.
@@ -176,11 +263,13 @@ struct RunStyle {
     underline: bool,
 }
 
-/// The styled segments of a row's window (line bytes): the tokens' colours and the IME
+/// The styled segments of a row's window (line bytes): the tokens' colours, the bracket
+/// pair colours (`brackets`: one-byte brackets as line bytes, sorted) and the IME
 /// composition's underline, as `(window byte start, window byte end, style)`.
 fn row_segments(
     window: &Range<usize>,
     tokens: &[Token],
+    brackets: &[(usize, gpui::Hsla)],
     marked: Option<Range<usize>>,
     color: impl Fn(TokenKind) -> gpui::Hsla,
     text: gpui::Hsla,
@@ -188,6 +277,13 @@ fn row_segments(
     let mut cuts = vec![window.start, window.end];
     for t in tokens {
         for at in [t.start as usize, t.end as usize] {
+            if at > window.start && at < window.end {
+                cuts.push(at);
+            }
+        }
+    }
+    for &(at, _) in brackets {
+        for at in [at, at + 1] {
             if at > window.start && at < window.end {
                 cuts.push(at);
             }
@@ -213,8 +309,13 @@ fn row_segments(
             .get(token)
             .filter(|t| (t.start as usize) <= a)
             .map(|t| t.kind);
+        let bracket = brackets
+            .binary_search_by_key(&a, |b| b.0)
+            .ok()
+            .filter(|_| z == a + 1)
+            .map(|i| brackets[i].1);
         let style = RunStyle {
-            color: kind.map_or(text, &color),
+            color: bracket.unwrap_or_else(|| kind.map_or(text, &color)),
             bold: kind == Some(TokenKind::Strong),
             italic: kind == Some(TokenKind::Emphasis),
             underline: marked.as_ref().is_some_and(|m| m.start <= a && z <= m.end),
@@ -232,6 +333,8 @@ fn row_segments(
 #[derive(Clone)]
 struct Row {
     line: usize,
+    /// The displayed row (lines minus the folded ones above).
+    row: usize,
     /// The shaped byte range of the line.
     window: Range<usize>,
     /// X of the window start from the text origin.
@@ -254,6 +357,12 @@ struct Bar {
 #[derive(Clone)]
 struct Frame {
     gutter: Bounds<Pixels>,
+    /// The gutter's line decorations strip (the folding chevrons), right of the numbers.
+    decorations: Bounds<Pixels>,
+    /// Folded lines.
+    hidden: Hidden,
+    /// The `⋯` of each visible folded line (window bounds).
+    placeholders: Vec<(usize, Bounds<Pixels>)>,
     /// The visible text area (scrollbars overlay its edges).
     text: Bounds<Pixels>,
     /// Where column 0 of line 0 lands.
@@ -268,8 +377,22 @@ struct Frame {
 
 impl Frame {
     fn row(&self, line: usize) -> Option<&Row> {
-        let first = self.rows.first()?.line;
-        self.rows.get(line.checked_sub(first)?)
+        let first = self.rows.first()?.row;
+        let row = self.rows.get(self.hidden.row(line).checked_sub(first)?)?;
+        (row.line == line).then_some(row)
+    }
+    /// The top of `line`'s row (a folded line: its fold's first row).
+    fn top(&self, line: usize) -> Pixels {
+        self.origin.y + self.line_height * self.hidden.row(line) as f32
+    }
+    /// The line under window y `y` (clamped to the text's rows).
+    fn line_at(&self, y: Pixels, lines: usize) -> Option<usize> {
+        let dy = y - self.origin.y;
+        if dy < px(0.0) {
+            return None;
+        }
+        let row = (dy / self.line_height).floor() as usize;
+        (row < self.hidden.rows(lines)).then(|| self.hidden.line(row))
     }
 }
 
@@ -309,6 +432,33 @@ pub struct CodeEditor {
     /// Space above the first line in CSS pixels (the find widget's zone).
     zone: f32,
     find: FindState,
+    /// This view refuses edits (Monaco's `readOnly` of an inactive editor group); the
+    /// document's own mode applies as well.
+    read_only: bool,
+    /// "Cannot edit in read-only editor", while shown.
+    message: Option<Message>,
+    /// When the selections or the text last changed (bracket matching follows 50 ms later).
+    changed_at: f64,
+    /// When the caret last moved by navigation (word occurrences follow 50 ms later); `None`
+    /// after typing, which clears them as Monaco does.
+    explicit_at: Option<f64>,
+    /// The last word occurrences: the version and word they were found for.
+    occurrences: Option<WordMatches>,
+    /// The last selection occurrences: version, text, match case and whole word.
+    selection_matches: Option<SelectionMatches>,
+    /// Ctrl+K was pressed: the next key completes the chord.
+    chord: bool,
+    /// The box selection the keyboard extends (cleared by other selection changes).
+    column: Option<ColumnSelect>,
+    /// The gutter is hovered, since when, and the chevrons' opacity at that moment.
+    gutter_hover: (bool, f64, f32),
+    fold_click: Option<FoldClick>,
+    /// The focus is inside this view (its text or its find widget).
+    focus_within: bool,
+    /// The appearance's reduced motion, as last rendered.
+    reduced_motion: bool,
+    /// A pending repaint (clock milliseconds).
+    wake: Option<f64>,
 }
 
 impl EventEmitter<CodeEditorEvent> for CodeEditor {}
@@ -390,6 +540,19 @@ impl CodeEditor {
             word_occurrences: false,
             zone: 0.0,
             find: FindState::default(),
+            read_only: false,
+            message: None,
+            changed_at: 0.0,
+            explicit_at: None,
+            occurrences: None,
+            selection_matches: None,
+            chord: false,
+            column: None,
+            gutter_hover: (false, 0.0, 0.0),
+            fold_click: None,
+            focus_within: false,
+            reduced_motion: false,
+            wake: None,
         }
     }
 
@@ -445,6 +608,10 @@ impl CodeEditor {
     fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.cursors = Cursors::default();
         self.find.scope = None;
+        self.message = None;
+        self.column = None;
+        self.explicit_at = None;
+        self.chord = false;
         self.scroll = (0.0, 0.0);
         self.reveal = Reveal::None;
         self.drag = None;
@@ -500,6 +667,51 @@ impl CodeEditor {
     }
     pub fn editing(&self) -> Editing {
         self.model.borrow().doc.editing()
+    }
+    /// Whether this view refuses edits on its own (see [`CodeEditor::set_read_only`]).
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+    /// Makes this view read-only (or not) without touching the shared document: the other
+    /// views of the document keep editing (Monaco's `readOnly` option of one editor, as for
+    /// an inactive editor group). The view stays selectable, scrollable and copyable; typing
+    /// shows "Cannot edit in read-only editor" and undo and redo do nothing.
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        if self.read_only != read_only {
+            self.read_only = read_only;
+            if read_only {
+                let after = self.cursors.all().to_vec();
+                self.model.borrow_mut().doc.finish_composition(Some(after));
+            }
+            cx.notify();
+        }
+    }
+    /// Whether edits are accepted here (the document's mode and this view's).
+    fn writable(&self) -> bool {
+        !self.read_only && self.editing() == Editing::Enabled
+    }
+    /// Whether undo and redo run here.
+    fn can_history(&self) -> bool {
+        !self.read_only && self.editing() != Editing::ReadOnly
+    }
+    /// Whether the read-only message is showing (not fading out).
+    pub fn is_read_only_message_shown(&self) -> bool {
+        self.message.is_some_and(|m| m.closing.is_none())
+    }
+    /// Runs a fold command at the selections (Ctrl+Shift+[, Ctrl+Shift+], Ctrl+K chords).
+    pub fn fold(&mut self, action: FoldAction, cx: &mut Context<Self>) {
+        let before = self.cursors.all().to_vec();
+        if self.run(|c| c.fold_action(action)) {
+            if self.cursors.all() != before.as_slice() {
+                self.moved(true, cx);
+            }
+            cx.notify();
+        }
+    }
+    /// The collapsed regions of this view as `(first, last)` 0-based lines.
+    pub fn folded_lines(&self) -> Vec<(usize, usize)> {
+        let shared = self.model.borrow();
+        self.cursors.folds().lines(shared.doc.buffer())
     }
     /// Locks or unlocks editing of the document in every view ([`Editing::HistoryOnly`]
     /// keeps undo and redo).
@@ -625,10 +837,60 @@ impl CodeEditor {
             self.model.borrow().doc.version(),
             self.cursors.all().to_vec(),
         );
+        let now = appearance(cx).clock.now();
+        self.changed_at = now;
+        self.explicit_at = None;
         if self.cursors.all() != before.as_slice() {
+            self.close_message(now);
+            self.column = None;
             cx.emit(CodeEditorEvent::SelectionChanged);
         }
         cx.notify();
+    }
+
+    /// Shows "Cannot edit in read-only editor" above the primary caret (Monaco's
+    /// `ReadOnlyMessageController`), after a refused edit.
+    fn refuse_edit(&mut self, cx: &mut Context<Self>) {
+        let head = self.cursors.primary().head;
+        let line = self.model.borrow().doc.buffer().line_of(head);
+        self.message = Some(Message {
+            at: head,
+            line,
+            shown: appearance(cx).clock.now(),
+            closing: None,
+        });
+        self.reveal = Reveal::Center(head, head);
+        cx.notify();
+    }
+
+    /// Starts the read-only message's fade-out.
+    fn close_message(&mut self, now: f64) {
+        if let Some(m) = &mut self.message
+            && m.closing.is_none()
+        {
+            m.closing = Some(now);
+        }
+    }
+
+    /// Repaints at clock time `at` (a delayed highlight); one timer per pending time.
+    fn wake_at(&mut self, at: f64, cx: &mut Context<Self>) {
+        if self.wake.is_some_and(|w| w <= at) {
+            return;
+        }
+        self.wake = Some(at);
+        let delay = (at - appearance(cx).clock.now()).max(1.0);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay.ceil() as u64))
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                if editor.wake == Some(at) {
+                    editor.wake = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn touch(&mut self, cx: &mut Context<Self>) {
@@ -636,12 +898,19 @@ impl CodeEditor {
         cx.notify();
     }
 
-    /// After a caret or selection move (or a change).
+    /// After a caret or selection move (or a change): folds hiding a caret open, the
+    /// read-only message closes and the highlights restart their delay.
     fn moved(&mut self, reveal: bool, cx: &mut Context<Self>) {
         if reveal {
             self.reveal = Reveal::Caret;
         }
         self.word_occurrences = false;
+        self.run(|c| c.reveal_folds());
+        let now = appearance(cx).clock.now();
+        self.changed_at = now;
+        self.explicit_at = Some(now);
+        self.column = None;
+        self.close_message(now);
         self.record_cursors();
         self.touch(cx);
         cx.emit(CodeEditorEvent::SelectionChanged);
@@ -679,6 +948,8 @@ impl CodeEditor {
                 self.for_other_views(cx, |view, cx| view.follow(&edits, cx));
                 cx.emit(CodeEditorEvent::Changed(change));
                 self.moved(true, cx);
+                // Typing is not navigation: the word occurrences clear until the next move.
+                self.explicit_at = None;
             }
             None if self.cursors.all() != before.as_slice() => self.moved(true, cx),
             None => {
@@ -798,11 +1069,77 @@ impl CodeEditor {
         let control = k.modifiers.control || k.modifiers.platform;
         let (shift, alt) = (k.modifiers.shift, k.modifiers.alt);
         let ctrl = control && !alt;
-        let editing = self.editing();
-        let editable = editing == Editing::Enabled;
-        let history = editing != Editing::ReadOnly;
+        let editable = self.writable();
+        let history = self.can_history();
         let page = self.frame.as_ref().map_or(1, |f| f.page_rows);
-        let handled = match k.key.as_str() {
+        let key = k.key.as_str();
+        // The second key of a Ctrl+K chord; any other key ends the chord.
+        if self.chord {
+            self.chord = false;
+            let action = match key {
+                "0" if ctrl => Some(FoldAction::FoldAll),
+                "j" if ctrl => Some(FoldAction::UnfoldAll),
+                "l" if ctrl => Some(FoldAction::Toggle),
+                "[" if ctrl => Some(FoldAction::FoldRecursively),
+                "]" if ctrl => Some(FoldAction::UnfoldRecursively),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.fold(action, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if !editable {
+            let outcome = read_only_key(key, control, shift, alt);
+            if outcome == ReadOnlyKey::CopyRefuse {
+                self.copy(cx);
+            }
+            if outcome != ReadOnlyKey::Pass {
+                self.refuse_edit(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let handled = match key {
+            "escape" if self.is_read_only_message_shown() => {
+                self.close_message(appearance(cx).clock.now());
+                cx.notify();
+                true
+            }
+            "k" if ctrl && !shift => {
+                self.chord = true;
+                true
+            }
+            // Ctrl+Shift+[ and Ctrl+Shift+] (GPUI reports the shifted characters).
+            "{" if ctrl => {
+                self.fold(FoldAction::Fold, cx);
+                true
+            }
+            "[" if ctrl && shift => {
+                self.fold(FoldAction::Fold, cx);
+                true
+            }
+            "}" if ctrl => {
+                self.fold(FoldAction::Unfold, cx);
+                true
+            }
+            "]" if ctrl && shift => {
+                self.fold(FoldAction::Unfold, cx);
+                true
+            }
+            "left" | "right" | "up" | "down" | "pageup" | "pagedown" if control && shift && alt => {
+                let step = match key {
+                    "left" => ColumnStep::Left,
+                    "right" => ColumnStep::Right,
+                    "up" => ColumnStep::Up(1),
+                    "down" => ColumnStep::Down(1),
+                    "pageup" => ColumnStep::Up(page),
+                    _ => ColumnStep::Down(page),
+                };
+                self.column_step(step, cx);
+                true
+            }
             "left" if !alt => {
                 let motion = if ctrl { Motion::WordLeft } else { Motion::Left };
                 self.select(cx, true, |c| c.move_caret(motion, shift));
@@ -986,11 +1323,12 @@ impl CodeEditor {
                 self.select_all_matches(window, cx);
                 true
             }
-            "c" | "w" | "r" | "l" if alt && !control && self.find.visible => {
+            "c" | "w" | "r" | "l" | "p" if alt && !control && self.find.visible => {
                 let toggle = match k.key.as_str() {
                     "c" => FindToggle::MatchCase,
                     "w" => FindToggle::WholeWord,
                     "r" => FindToggle::Regex,
+                    "p" => FindToggle::PreserveCase,
                     _ => FindToggle::InSelection,
                 };
                 self.toggle_find(toggle, cx);
@@ -1032,17 +1370,58 @@ impl CodeEditor {
         }
     }
 
+    /// The line and visible column of `offset`.
+    fn line_column(doc: &Document, offset: usize) -> (usize, usize) {
+        let b = doc.buffer();
+        let p = b.point(offset);
+        (
+            p.line,
+            words::visible_column(b.line(p.line), p.column, doc.indent().size),
+        )
+    }
+
+    /// Ctrl+Shift+Alt+arrows: extends the box selection, starting from the primary
+    /// selection's anchor and caret (Monaco's `getCursorColumnSelectData`).
+    fn column_step(&mut self, step: ColumnStep, cx: &mut Context<Self>) {
+        let (next, sels, reveal) = {
+            let shared = self.model.borrow();
+            let doc = &shared.doc;
+            let primary = self.cursors.primary();
+            let data = self.column.unwrap_or_else(|| {
+                let (from_line, from_column) = Self::line_column(doc, primary.anchor);
+                let (to_line, to_column) = Self::line_column(doc, primary.head);
+                ColumnSelect {
+                    from_line,
+                    from_column,
+                    to_line,
+                    to_column,
+                }
+            });
+            let b = doc.buffer();
+            let tab = doc.indent().size;
+            let hidden = self.cursors.folds().hidden(b);
+            let next = column::step(b, &hidden, tab, data, step);
+            let sels = column::column_select(b, &hidden, tab, next);
+            let reveal = sels.last().map(|s| s.head);
+            (next, sels, reveal)
+        };
+        self.run(|c| c.set_selections(sels));
+        self.moved(false, cx);
+        if let Some(at) = reveal {
+            self.reveal = Reveal::Offset(at);
+        }
+        self.column = Some(next);
+    }
+
     /// The offset under a window position (clamped to the text).
     fn offset_at(&self, doc: &Document, frame: &Frame, position: Point<Pixels>) -> usize {
         let b = doc.buffer();
-        let y = position.y - frame.origin.y;
-        if y < px(0.0) {
+        if position.y < frame.origin.y {
             return 0;
         }
-        let line = (y / frame.line_height).floor() as usize;
-        if line >= b.line_count() {
+        let Some(line) = frame.line_at(position.y, b.line_count()) else {
             return b.len();
-        }
+        };
         let x = position.x - frame.origin.x;
         let text = b.line(line);
         let start = b.line_start(line);
@@ -1057,6 +1436,21 @@ impl CodeEditor {
         }
         let visible = (x / frame.advance).round().max(0.0) as usize;
         start + words::column_for_visible(text, visible, tab)
+    }
+
+    /// The line and pointer column under a window position (Monaco's `mouseColumn`: whole
+    /// advances from the text origin, past the line end too) for a box selection.
+    fn column_at(doc: &Document, frame: &Frame, position: Point<Pixels>) -> (usize, usize) {
+        let b = doc.buffer();
+        let line = if position.y < frame.origin.y {
+            0
+        } else {
+            frame
+                .line_at(position.y, b.line_count())
+                .unwrap_or_else(|| frame.hidden.line(frame.hidden.rows(b.line_count()) - 1))
+        };
+        let x = position.x - frame.origin.x;
+        (line, (x / frame.advance).round().max(0.0) as usize)
     }
 
     /// X of `offset` from the text origin.
@@ -1078,6 +1472,24 @@ impl CodeEditor {
         let Some(frame) = self.frame.clone() else {
             return;
         };
+        // The line decorations strip holds the folding chevrons: a click there neither moves
+        // the caret nor takes the focus (Monaco's gutter), it toggles a fold on mouse up.
+        if frame.decorations.contains(&e.position) {
+            let line = {
+                let shared = self.model.borrow();
+                frame.line_at(e.position.y, shared.doc.buffer().line_count())
+            };
+            let inset = e.position.x - frame.decorations.left();
+            if let Some(line) = line
+                && inset >= frame.metrics.px(4.0)
+            {
+                self.fold_click = Some(FoldClick {
+                    line,
+                    chevron: true,
+                });
+            }
+            return;
+        }
         window.focus(&self.focus, cx);
         let after = self.cursors.all().to_vec();
         self.model.borrow_mut().doc.finish_composition(Some(after));
@@ -1105,17 +1517,41 @@ impl CodeEditor {
         if !frame.text.contains(&e.position) && !frame.gutter.contains(&e.position) {
             return;
         }
-        let (at, line_range, word_range) = {
+        let in_gutter = frame.gutter.contains(&e.position);
+        if e.modifiers.alt && e.modifiers.shift && !in_gutter && e.click_count <= 1 {
+            // Shift+Alt+drag: a box selection from the primary selection's anchor (or the
+            // last box's start) to the pointer (Monaco's `_columnSelect`).
+            let (from_line, from_column) = match self.column {
+                Some(c) => (c.from_line, c.from_column),
+                None => {
+                    let shared = self.model.borrow();
+                    Self::line_column(&shared.doc, self.cursors.primary().anchor)
+                }
+            };
+            self.drag = Some(Drag::Column {
+                from_line,
+                from_column,
+            });
+            self.pointer = Some(e.position);
+            self.select_to(&frame, e.position, cx);
+            return;
+        }
+        let (at, line_range, word_range, fold_end) = {
             let shared = self.model.borrow();
             let doc = &shared.doc;
             let at = self.offset_at(doc, &frame, e.position);
-            (
-                at,
-                doc.line_range(doc.buffer().line_of(at)),
-                doc.word_range(at),
-            )
+            let line = doc.buffer().line_of(at);
+            // A click on a folded line's end or its `⋯` unfolds it on mouse up.
+            let fold_end = frame
+                .placeholders
+                .iter()
+                .find(|(l, _)| *l == line)
+                .filter(|(_, bounds)| {
+                    at == doc.buffer().line_end(line) && e.position.x <= bounds.right()
+                })
+                .map(|(l, _)| *l);
+            (at, doc.line_range(line), doc.word_range(at), fold_end)
         };
-        let in_gutter = frame.gutter.contains(&e.position);
         if e.modifiers.alt && !e.modifiers.shift && !in_gutter && e.click_count <= 1 {
             // Alt+Click adds a caret (or removes the one there); a drag extends the new one.
             let added = self.run(|c| c.toggle_caret(at));
@@ -1146,6 +1582,14 @@ impl CodeEditor {
                 _ => (Granularity::Line, line_range),
             }
         };
+        if granularity == Granularity::Character
+            && let Some(line) = fold_end
+        {
+            self.fold_click = Some(FoldClick {
+                line,
+                chevron: false,
+            });
+        }
         if granularity == Granularity::Character && e.modifiers.shift {
             let anchor = self.cursors.primary().anchor;
             self.run(|c| c.set_selection(anchor, at));
@@ -1204,6 +1648,36 @@ impl CodeEditor {
     }
 
     fn select_to(&mut self, frame: &Frame, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(Drag::Column {
+            from_line,
+            from_column,
+        }) = self.drag
+        {
+            let (data, sels) = {
+                let shared = self.model.borrow();
+                let doc = &shared.doc;
+                let (to_line, to_column) = Self::column_at(doc, frame, position);
+                let data = ColumnSelect {
+                    from_line,
+                    from_column,
+                    to_line,
+                    to_column,
+                };
+                let b = doc.buffer();
+                let hidden = self.cursors.folds().hidden(b);
+                let sels = column::column_select(b, &hidden, doc.indent().size, data);
+                (data, sels)
+            };
+            let reveal = sels.last().map(|s| s.head);
+            if self.run(|c| c.set_selections(sels)) {
+                self.moved(false, cx);
+                if let Some(at) = reveal {
+                    self.reveal = Reveal::Offset(at);
+                }
+            }
+            self.column = Some(data);
+            return;
+        }
         let Some(Drag::Select {
             granularity,
             origin,
@@ -1254,7 +1728,7 @@ impl CodeEditor {
             Some(Drag::Thumb { vertical, grab }) => {
                 self.drag_thumb(&frame, vertical, grab, e.position, cx)
             }
-            Some(Drag::Select { .. }) => {
+            Some(Drag::Select { .. } | Drag::Column { .. }) => {
                 self.pointer = Some(e.position);
                 self.select_to(&frame, e.position, cx);
             }
@@ -1262,7 +1736,70 @@ impl CodeEditor {
         }
     }
 
-    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+    /// The pointer moved anywhere in the window: the gutter hover (folding chevrons) and the
+    /// read-only message, which closes once the pointer leaves the lines around it.
+    fn pointer_moved(&mut self, position: Point<Pixels>, gutter: bool, cx: &mut Context<Self>) {
+        if gutter != self.gutter_hover.0 {
+            let now = appearance(cx).clock.now();
+            let opacity = self.chevron_opacity(now);
+            self.gutter_hover = (gutter, now, opacity);
+            cx.notify();
+        }
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        if let Some(message) = self.message
+            && message.closing.is_none()
+            && frame.text.contains(&position)
+        {
+            let lines = self.model.borrow().doc.buffer().line_count();
+            if let Some(line) = frame.line_at(position.y, lines)
+                && line.abs_diff(message.line) > 3
+            {
+                self.close_message(appearance(cx).clock.now());
+                cx.notify();
+            }
+        }
+    }
+
+    /// The expanded chevrons' opacity at `now` (they fade with the gutter hover).
+    fn chevron_opacity(&self, now: f64) -> f32 {
+        let (hovered, since, from) = self.gutter_hover;
+        let target = if hovered { 1.0 } else { 0.0 };
+        if self.reduced_motion {
+            return target;
+        }
+        let t = ((now - since) / CHEVRON_FADE_MS).clamp(0.0, 1.0) as f32;
+        from + (target - from) * t
+    }
+
+    fn mouse_up(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(click) = self.fold_click.take()
+            && let Some(frame) = self.frame.clone()
+        {
+            let lines = self.model.borrow().doc.buffer().line_count();
+            let same_line = frame.line_at(e.position.y, lines) == Some(click.line);
+            let target = if click.chevron {
+                frame.decorations.contains(&e.position)
+            } else {
+                frame.text.contains(&e.position)
+            };
+            if same_line && target {
+                let line = click.line;
+                let before = self.cursors.all().to_vec();
+                let toggled = if click.chevron {
+                    self.run(|c| c.toggle_fold_at(line))
+                } else {
+                    self.run(|c| c.fold_at(line) == Some(true) && c.toggle_fold_at(line))
+                };
+                if toggled {
+                    if self.cursors.all() != before.as_slice() {
+                        self.moved(false, cx);
+                    }
+                    cx.notify();
+                }
+            }
+        }
         if self.drag.take().is_some() {
             self.pointer = None;
             cx.notify();
@@ -1362,7 +1899,10 @@ impl EntityInputHandler for CodeEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editing() != Editing::Enabled {
+        if !self.writable() {
+            if !text.is_empty() {
+                self.refuse_edit(cx);
+            }
             return;
         }
         let range = {
@@ -1381,7 +1921,8 @@ impl EntityInputHandler for CodeEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editing() != Editing::Enabled {
+        if !self.writable() {
+            self.refuse_edit(cx);
             return;
         }
         let range = {
@@ -1406,7 +1947,7 @@ impl EntityInputHandler for CodeEditor {
         let b = doc.buffer();
         let (start, end) = (b.from_utf16(range.start), b.from_utf16(range.end));
         let line = b.line_of(start);
-        let top = frame.origin.y + frame.line_height * line as f32;
+        let top = frame.top(line);
         let x0 = frame.origin.x + Self::x_for(doc, frame, start);
         let x1 = if b.line_of(end) == line {
             frame.origin.x + Self::x_for(doc, frame, end)
@@ -1436,7 +1977,7 @@ impl EntityInputHandler for CodeEditor {
     }
 
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.editing() == Editing::Enabled
+        self.writable()
     }
 }
 
@@ -1447,7 +1988,14 @@ impl Render for CodeEditor {
             // Gaining focus restarts the blink with a visible caret.
             self.blink_from = appearance(cx).clock.now();
         }
+        if !focused && self.focused {
+            // The read-only message closes when the text loses the focus.
+            self.close_message(appearance(cx).clock.now());
+        }
         self.focused = focused;
+        self.focus_within = self.focus.contains_focused(window, cx);
+        // A frozen clock (deterministic captures) shows every transition at its end.
+        self.reduced_motion = appearance(cx).reduced_motion || appearance(cx).clock.frozen();
         let find = if self.find.visible {
             Some(self.render_find(window, cx))
         } else {
@@ -1480,19 +2028,103 @@ struct Prepared {
     colors: EditorColors,
     hitbox: Hitbox,
     text_hitbox: Hitbox,
+    gutter_hitbox: Hitbox,
     /// Scrollbar tracks over the text: an arrow, not an I-beam.
     bar_hitboxes: Vec<Hitbox>,
     /// Paint rectangles.
     current_lines: Vec<Bounds<Pixels>>,
     selections: Vec<Bounds<Pixels>>,
+    /// Each selection rectangle's corner radii (`roundedSelection`).
+    selection_corners: Vec<gpui::Corners<Pixels>>,
+    /// Spaces and tabs inside the selections (`renderWhitespace: selection`).
+    whitespace: Vec<(ShapedLine, Point<Pixels>)>,
     /// Find in Selection's scope, the other matches, the current match and its lines.
     find_scope: Vec<Bounds<Pixels>>,
     find_matches: Vec<Bounds<Pixels>>,
     find_current: Vec<Bounds<Pixels>>,
     range_lines: Vec<Bounds<Pixels>>,
+    /// Indentation guides (1px lines) with their colours.
+    indent_guides: Vec<(Bounds<Pixels>, gpui::Hsla)>,
+    /// Folded lines: their background and `⋯`.
+    fold_backgrounds: Vec<Bounds<Pixels>>,
+    placeholders: Vec<(ShapedLine, Point<Pixels>)>,
+    /// Occurrences of the word at the caret and of the selection.
+    word_highlights: Vec<Bounds<Pixels>>,
+    selection_highlights: Vec<Bounds<Pixels>>,
+    selection_highlight: gpui::Hsla,
+    /// Matching bracket boxes.
+    bracket_boxes: Vec<Bounds<Pixels>>,
+    /// Folding chevrons: a row's top left at the text origin, collapsed, opacity.
+    chevrons: Vec<(Point<Pixels>, bool, f32)>,
+    ruler: Ruler,
+    message: Option<MessageLayout>,
     carets: Vec<Bounds<Pixels>>,
     focused: bool,
     hovered_bar: Option<bool>,
+}
+
+/// The overview ruler inside the vertical scrollbar (Monaco's `DecorationsOverviewRuler`).
+struct Ruler {
+    bounds: Bounds<Pixels>,
+    /// Marks in paint order: decoration groups, then the carets.
+    marks: Vec<(Bounds<Pixels>, gpui::Hsla)>,
+    border: gpui::Hsla,
+}
+
+/// The read-only message as painted.
+struct MessageLayout {
+    bounds: Bounds<Pixels>,
+    text: ShapedLine,
+    text_origin: Point<Pixels>,
+    /// The arrow's tip and whether it points up (the message below its line).
+    tip: Point<Pixels>,
+    below: bool,
+    opacity: f32,
+}
+
+/// Corner radii of one selection's line rectangles (Monaco's `roundedSelection`): a corner
+/// that sticks out past the neighbouring line (or has none) is rounded; corners along a
+/// neighbour's edge, or inside it, stay square.
+fn rounded_corners(rects: &[Bounds<Pixels>], radius: Pixels) -> Vec<gpui::Corners<Pixels>> {
+    let joined = |a: &Bounds<Pixels>, b: &Bounds<Pixels>| (a.bottom() - b.top()).abs() < px(0.5);
+    let near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.5);
+    (0..rects.len())
+        .map(|i| {
+            let r = rects[i];
+            let prev = i.checked_sub(1).map(|k| rects[k]).filter(|p| joined(p, &r));
+            let next = rects.get(i + 1).copied().filter(|n| joined(&r, n));
+            // Rounded unless the neighbour covers that corner's edge.
+            let left = |o: Option<Bounds<Pixels>>| match o {
+                Some(o) => !(o.left() < r.left() || near(o.left(), r.left())),
+                None => true,
+            };
+            let right = |o: Option<Bounds<Pixels>>| match o {
+                Some(o) => !(o.right() > r.right() || near(o.right(), r.right())),
+                None => true,
+            };
+            let pick = |round: bool| if round { radius } else { px(0.0) };
+            gpui::Corners {
+                top_left: pick(left(prev)),
+                top_right: pick(right(prev)),
+                bottom_left: pick(left(next)),
+                bottom_right: pick(right(next)),
+            }
+        })
+        .collect()
+}
+
+/// Overview ruler marks of one colour in one lane: device pixel spans, merged when they
+/// touch (Monaco's per-colour drawing).
+fn ruler_spans(mut spans: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    spans.sort_unstable();
+    let mut out: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+    for (a, z) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(z),
+            _ => out.push((a, z)),
+        }
+    }
+    out
 }
 
 impl Element for EditorElement {
@@ -1529,11 +2161,16 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Prepared {
-        self.editor.update(cx, |e, _| e.refresh_find());
+        self.editor.update(cx, |e, _| {
+            e.refresh_find();
+            e.run(|c| c.sync_folds());
+        });
         let theme = crate::theme(cx);
         let m = metrics(window, cx);
         let reduced = appearance(cx).reduced_motion;
         let now = appearance(cx).clock.now();
+        // With a frozen clock the delayed highlights show at once.
+        let frozen = appearance(cx).clock.frozen();
         let editor = self.editor.read(cx);
         let model = editor.model.clone();
         let mut shared = model.borrow_mut();
@@ -1567,8 +2204,11 @@ impl Element for EditorElement {
         let cursors = editor.cursors.clone();
         let primary = cursors.primary();
         let zone = editor.zone;
+        let hidden = cursors.folds().hidden(doc.buffer());
+        let rows_total = hidden.rows(lines);
+        let version = doc.version();
 
-        // Gutter and text area.
+        // Gutter (line numbers, then the line decorations with the chevrons) and text area.
         let digits = style.min_number_digits.max(lines.to_string().len());
         let number_width = (digit * digits as f32).round();
         let gutter_width = if style.line_numbers {
@@ -1580,6 +2220,15 @@ impl Element for EditorElement {
             origin: bounds.origin,
             size: size(gutter_width.min(bounds.size.width), bounds.size.height),
         };
+        let strip = if style.line_numbers {
+            m.px(style.gutter_after).min(gutter.size.width)
+        } else {
+            px(0.0)
+        };
+        let decorations = Bounds::from_corners(
+            point(gutter.right() - strip, gutter.top()),
+            gutter.bottom_right(),
+        );
         let text = Bounds::from_corners(point(gutter.right(), bounds.top()), bounds.bottom_right());
 
         // Scroll ranges (CSS pixels) with overlay bars reserving their thickness.
@@ -1588,7 +2237,7 @@ impl Element for EditorElement {
         let view = (m.css(text.size.width), m.css(text.size.height));
         let content = (
             (widest as f32 + 1.0) * adv_css,
-            lines as f32 * lh_css + zone,
+            rows_total as f32 * lh_css + zone,
         );
         let (vbar, hbar) = bars_needed(content, view, style.vertical_scrollbar);
         let avail = (
@@ -1607,7 +2256,9 @@ impl Element for EditorElement {
         let (mut sx, mut sy) = editor.scroll;
         // Edge autoscroll while a selection drag holds the pointer outside the text.
         let mut autoscrolled = false;
-        if let (Some(Drag::Select { .. }), Some(pointer)) = (&editor.drag, editor.pointer) {
+        if let (Some(Drag::Select { .. } | Drag::Column { .. }), Some(pointer)) =
+            (&editor.drag, editor.pointer)
+        {
             let above = m.css(text.top() - pointer.y);
             let below = m.css(pointer.y - text.bottom());
             if above > 0.0 {
@@ -1635,7 +2286,7 @@ impl Element for EditorElement {
             let b = doc.buffer();
             if let Some(at) = reveal_target {
                 let p = b.point(at);
-                let top = p.line as f32 * lh_css + zone;
+                let top = hidden.row(p.line) as f32 * lh_css + zone;
                 if top < sy {
                     sy = top;
                 } else if top + lh_css > sy + avail.1 {
@@ -1645,7 +2296,7 @@ impl Element for EditorElement {
                 reveal_x(&mut sx, x);
             }
             if let Reveal::Center(start, end) = editor.reveal {
-                let (first, last) = (b.line_of(start), b.line_of(end));
+                let (first, last) = (hidden.row(b.line_of(start)), hidden.row(b.line_of(end)));
                 let (top, bottom) = (
                     first as f32 * lh_css + zone,
                     (last + 1) as f32 * lh_css + zone,
@@ -1663,9 +2314,30 @@ impl Element for EditorElement {
         sx = sx.clamp(0.0, max.0);
         sy = sy.clamp(0.0, max.1);
 
+        // Bracket pairs: colours and, 50 ms after a change while focused, the match.
+        let colorize = brackets::colorizes(language);
+        let empties = cursors.all().iter().filter(|s| s.is_empty()).count();
+        let match_due = editor.changed_at + HIGHLIGHT_DELAY_MS;
+        let want_match = editor.focus_within && empties > 0 && cursors.len() <= BRACKET_CARETS;
+        let match_ready = want_match && (frozen || now >= match_due);
+        let index = (colorize || match_ready).then(|| doc.bracket_index());
+
+        // Folding regions for the chevrons: every region while the gutter shows them.
+        let chevron_opacity = editor.chevron_opacity(now);
+        let collapsed_lines = cursors.folds().lines(doc.buffer());
+        let region_starts: Vec<(usize, bool)> = if strip > px(0.0) && chevron_opacity > 0.0 {
+            let ranges = doc.fold_ranges();
+            super::folding::regions(&ranges[..], &collapsed_lines, &[])
+                .iter()
+                .map(|r| (r.start, r.collapsed))
+                .collect()
+        } else {
+            collapsed_lines.iter().map(|&(s, _)| (s, true)).collect()
+        };
+
         // Visible rows.
-        let first = ((sy - zone).max(0.0) / lh_css).floor() as usize;
-        let last = ((((sy - zone) + view.1) / lh_css).ceil().max(0.0) as usize).min(lines);
+        let first_row = ((sy - zone).max(0.0) / lh_css).floor() as usize;
+        let last_row = ((((sy - zone) + view.1) / lh_css).ceil().max(0.0) as usize).min(rows_total);
         let marked = doc.marked();
         let caret_lines: Vec<usize> = {
             let b = doc.buffer();
@@ -1674,9 +2346,10 @@ impl Element for EditorElement {
             v.dedup();
             v
         };
-        let mut rows = Vec::with_capacity(last.saturating_sub(first));
+        let mut rows = Vec::with_capacity(last_row.saturating_sub(first_row));
         let mut tokens = Vec::new();
-        for line in first..last {
+        for row in first_row..last_row {
+            let line = hidden.line(row);
             let (b, syntax) = (&doc.buffer, &mut doc.syntax);
             let text_line = b.line(line);
             let start = b.line_start(line);
@@ -1695,9 +2368,25 @@ impl Element for EditorElement {
                 let (a, z) = (r.start.max(start), r.end.min(start + text_line.len()));
                 (a < z).then(|| a - start..z - start)
             });
+            let bracket_colors: Vec<(usize, gpui::Hsla)> = match (&index, colorize) {
+                (Some(index), true) => index
+                    .within(start + window_range.start..start + window_range.end)
+                    .iter()
+                    .map(|br| {
+                        let color = if br.unexpected() {
+                            colors.bracket_unexpected
+                        } else {
+                            colors.bracket_levels[br.level as usize % colors.bracket_levels.len()]
+                        };
+                        (br.offset - start, color)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             let segments = row_segments(
                 &window_range,
                 &tokens,
+                &bracket_colors,
                 line_marked,
                 |kind| colors.syntax.color(language, kind, colors.text),
                 colors.text,
@@ -1754,6 +2443,7 @@ impl Element for EditorElement {
             });
             rows.push(Row {
                 line,
+                row,
                 window: window_range,
                 x0,
                 substitutes,
@@ -1761,10 +2451,63 @@ impl Element for EditorElement {
                 number,
             });
         }
+        // Word occurrences (50 ms after a caret move while the text has the focus) and
+        // selection occurrences, cached per version.
+        let word_due = editor.explicit_at.map(|t| t + HIGHLIGHT_DELAY_MS);
+        let word_cache: Option<WordMatches> = match (editor.focused, word_due) {
+            (true, Some(due)) if frozen || now >= due => occurrences::occurrence_word(doc, primary)
+                .and_then(|word| match &editor.occurrences {
+                    Some((v, w, found)) if *v == version && *w == word => {
+                        Some((*v, w.clone(), found.clone()))
+                    }
+                    _ => occurrences::word_occurrences(doc, primary)
+                        .map(|found| (version, word, Rc::new(found))),
+                }),
+            _ => None,
+        };
+        let find_widget_focused = editor.focus_within && !editor.focused;
+        let options = editor.find.options;
+        let selection_cache: Option<SelectionMatches> = if find_widget_focused || primary.is_empty()
+        {
+            None
+        } else {
+            let find = editor.find.visible.then_some(FindSearch {
+                query: &editor.find.query,
+                match_case: options.match_case,
+                whole_word: options.whole_word,
+                regex: options.regex,
+            });
+            let key = format!(
+                "{version}:{}:{}:{}:{}:{}:{}:{:?}",
+                cursors.len(),
+                primary.start(),
+                primary.end(),
+                options.match_case,
+                options.whole_word,
+                options.regex,
+                find.map(|f| f.query),
+            );
+            match &editor.selection_matches {
+                Some((k, found)) if *k == key && cursors.len() == 1 => Some((key, found.clone())),
+                _ => {
+                    let found = occurrences::selection_occurrences(
+                        doc,
+                        cursors.all(),
+                        options.match_case,
+                        options.whole_word,
+                        find,
+                    );
+                    Some((key, Rc::new(found)))
+                }
+            }
+        };
         let doc: &Document = doc;
         let b = doc.buffer();
         let mut frame = Frame {
             gutter,
+            decorations,
+            hidden: hidden.clone(),
+            placeholders: Vec::new(),
             text,
             origin: point(text.left() - m.px(sx), text.top() - m.px(sy - zone)),
             line_height,
@@ -1861,22 +2604,38 @@ impl Element for EditorElement {
 
         // Selections, caret lines and carets on the visible rows.
         let focused = editor.focused;
-        let visible = if last > first {
-            b.line_start(first)..b.line_end(last - 1)
+        let (first_line, last_line) = if last_row > first_row {
+            (hidden.line(first_row), hidden.line(last_row - 1))
+        } else {
+            (0, 0)
+        };
+        let visible = if last_row > first_row {
+            b.line_start(first_line)..b.line_end(last_line)
         } else {
             0..0
         };
+        let shown = |line: usize| {
+            last_row > first_row
+                && (first_line..=last_line).contains(&line)
+                && !hidden.is_hidden(line)
+        };
         // The rectangles of `range` on the visible rows (a line break as one advance).
         let rects = |range: Range<usize>, out: &mut Vec<Bounds<Pixels>>| {
-            if range.end < visible.start || range.start > visible.end {
+            if last_row <= first_row || range.end < visible.start || range.start > visible.end {
                 return;
             }
             let (l0, l1) = (
-                b.line_of(range.start).max(first),
-                b.line_of(range.end).min(last.saturating_sub(1)),
+                b.line_of(range.start).max(first_line),
+                b.line_of(range.end).min(last_line),
             );
-            for line in l0..=l1 {
+            let mut line = l0;
+            while line <= l1 {
+                if let Some((_, end)) = hidden.run(line) {
+                    line = end + 1;
+                    continue;
+                }
                 let (ls, le) = (b.line_start(line), b.line_end(line));
+                line += 1;
                 if range.end < ls || range.start > le {
                     continue;
                 }
@@ -1888,7 +2647,7 @@ impl Element for EditorElement {
                 let x0 = CodeEditor::x_for(doc, &frame, a);
                 let x1 =
                     CodeEditor::x_for(doc, &frame, z) + if newline { advance } else { px(0.0) };
-                let top = frame.origin.y + line_height * line as f32;
+                let top = frame.top(line - 1);
                 out.push(Bounds::from_corners(
                     point(frame.origin.x + x0, top),
                     point(frame.origin.x + x1, top + line_height),
@@ -1896,17 +2655,20 @@ impl Element for EditorElement {
             }
         };
         let mut selections = Vec::new();
+        let mut selection_corners = Vec::new();
         let mut carets = Vec::new();
         for sel in cursors.all() {
             if !sel.is_empty() {
+                let from = selections.len();
                 rects(sel.range(), &mut selections);
+                selection_corners.extend(rounded_corners(&selections[from..], m.px(3.0)));
             }
             let head_line = b.line_of(sel.head);
-            if (first..last).contains(&head_line) {
+            if shown(head_line) {
                 carets.push(Bounds {
                     origin: point(
                         frame.origin.x + CodeEditor::x_for(doc, &frame, sel.head),
-                        frame.origin.y + line_height * head_line as f32,
+                        frame.top(head_line),
                     ),
                     size: size(m.px(style.cursor_width).max(px(1.0)), line_height),
                 });
@@ -1918,32 +2680,32 @@ impl Element for EditorElement {
         let mut find_matches = Vec::new();
         let mut find_current = Vec::new();
         let mut range_lines = Vec::new();
+        let current_match = editor.find.current(primary);
         if editor.find.visible {
             for range in editor.find.scope.iter().flatten() {
                 rects(range.clone(), &mut find_scope);
             }
             let matches = &editor.find.matches;
-            let current = editor.find.current(primary);
             let from = matches.partition_point(|r| r.end < visible.start);
             for (i, range) in matches.iter().enumerate().skip(from) {
                 if range.start > visible.end {
                     break;
                 }
-                if Some(i) == current {
+                if Some(i) == current_match {
                     rects(range.clone(), &mut find_current);
                 } else {
                     rects(range.clone(), &mut find_matches);
                 }
             }
-            if let Some(i) = current {
+            if let Some(i) = current_match {
                 let range = &matches[i];
-                for line in b.line_of(range.start).max(first)
-                    ..=b.line_of(range.end).min(last.saturating_sub(1))
-                {
-                    range_lines.push(Bounds {
-                        origin: point(text.left(), frame.origin.y + line_height * line as f32),
-                        size: size(text.size.width, line_height),
-                    });
+                for line in b.line_of(range.start)..=b.line_of(range.end) {
+                    if shown(line) {
+                        range_lines.push(Bounds {
+                            origin: point(text.left(), frame.top(line)),
+                            size: size(text.size.width, line_height),
+                        });
+                    }
                 }
             }
         }
@@ -1951,15 +2713,352 @@ impl Element for EditorElement {
         let current_lines = if all_empty {
             caret_lines
                 .iter()
-                .filter(|l| (first..last).contains(l))
+                .filter(|&&l| shown(l))
                 .map(|&l| Bounds {
-                    origin: point(text.left(), frame.origin.y + line_height * l as f32),
+                    origin: point(text.left(), frame.top(l)),
                     size: size(text.size.width, line_height),
                 })
                 .collect()
         } else {
             Vec::new()
         };
+        // Whitespace inside the selections: a middle dot for a space, an arrow for a tab.
+        let mut whitespace = Vec::new();
+        if last_row > first_row {
+            let glyph = |c: char| {
+                let run = TextRun {
+                    len: c.len_utf8(),
+                    font: font.clone(),
+                    color: colors.whitespace,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                text_system.shape_line(c.to_string().into(), font_size, &[run], None)
+            };
+            let (dot, arrow) = (glyph('\u{b7}'), glyph('\u{2192}'));
+            for sel in cursors.all().iter().filter(|s| !s.is_empty()) {
+                let range = sel.start().max(visible.start)..sel.end().min(visible.end);
+                if range.start >= range.end {
+                    continue;
+                }
+                for (i, c) in b.text()[range.clone()].char_indices() {
+                    let at = range.start + i;
+                    if c != ' ' && c != '\t' {
+                        continue;
+                    }
+                    let line = b.line_of(at);
+                    if !shown(line) {
+                        continue;
+                    }
+                    let x = frame.origin.x + CodeEditor::x_for(doc, &frame, at);
+                    let shaped = if c == ' ' { dot.clone() } else { arrow.clone() };
+                    whitespace.push((shaped, point(x, frame.top(line))));
+                }
+            }
+        }
+        // Indentation guides on the visible lines, the caret's block active.
+        let mut indent_guides = Vec::new();
+        if last_row > first_row {
+            let unit = doc.indent().size.max(1);
+            let off_side = super::folding::off_side(language);
+            let levels = super::guides::line_levels(b, tab, unit, off_side, first_line, last_line);
+            let (active_start, active_end, active_level) = super::guides::active_guide(
+                b,
+                tab,
+                unit,
+                off_side,
+                b.line_of(primary.head),
+                first_line,
+                last_line,
+            );
+            for (i, &level) in levels.iter().enumerate() {
+                let line = first_line + i;
+                if level == 0 || hidden.is_hidden(line) {
+                    continue;
+                }
+                let top = frame.top(line);
+                for k in 1..=level {
+                    let x = frame.origin.x + advance * ((k - 1) * unit) as f32;
+                    let active = (active_start..=active_end).contains(&line) && k == active_level;
+                    indent_guides.push((
+                        Bounds {
+                            origin: point(x, top),
+                            size: size(m.border(1.0), line_height),
+                        },
+                        if active {
+                            colors.indent_guide_active
+                        } else {
+                            colors.indent_guide
+                        },
+                    ));
+                }
+            }
+        }
+        // Folded lines: the background over the whole row and the `⋯` after the text.
+        let mut fold_backgrounds = Vec::new();
+        let mut placeholders = Vec::new();
+        let mut placeholder_bounds = Vec::new();
+        let placeholder_run = TextRun {
+            len: '\u{22ef}'.len_utf8(),
+            font: font.clone(),
+            color: colors.fold_placeholder,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        for &(start, _) in &collapsed_lines {
+            if !shown(start) {
+                continue;
+            }
+            let top = frame.top(start);
+            fold_backgrounds.push(Bounds {
+                origin: point(text.left(), top),
+                size: size(text.size.width, line_height),
+            });
+            let end_x = frame.origin.x + CodeEditor::x_for(doc, &frame, b.line_end(start));
+            let shaped = text_system.shape_line(
+                "\u{22ef}".into(),
+                font_size,
+                std::slice::from_ref(&placeholder_run),
+                None,
+            );
+            let margin = font_size * 0.2;
+            let origin = point(end_x + margin, top);
+            placeholder_bounds.push((
+                start,
+                Bounds {
+                    origin: point(end_x, top),
+                    size: size(shaped.width() + margin * 2.0, line_height),
+                },
+            ));
+            placeholders.push((shaped, origin));
+        }
+        // Occurrence highlights.
+        let mut word_highlights = Vec::new();
+        let word_ranges = word_cache.as_ref().map(|c| c.2.clone());
+        for range in word_ranges.iter().flat_map(|r| r.iter()) {
+            if range.end >= visible.start && range.start <= visible.end {
+                rects(range.clone(), &mut word_highlights);
+            }
+        }
+        let mut selection_highlights = Vec::new();
+        let selection_ranges = selection_cache.as_ref().map(|c| c.1.clone());
+        for range in selection_ranges.iter().flat_map(|r| r.iter()) {
+            if range.end >= visible.start && range.start <= visible.end {
+                rects(range.clone(), &mut selection_highlights);
+            }
+        }
+        let selection_highlight = if focused {
+            colors.selection_highlight
+        } else {
+            colors.selection_highlight.opacity(0.5)
+        };
+        // Matching brackets: the pair touching an empty caret (marked in the ruler), else
+        // the pair around it.
+        let mut bracket_boxes = Vec::new();
+        let mut ruler_brackets: Vec<usize> = Vec::new();
+        if match_ready && let Some(index) = &index {
+            for sel in cursors.all().iter().filter(|s| s.is_empty()) {
+                let (pair, direct) = match index.match_at(sel.head) {
+                    Some(pair) => (Some(pair), true),
+                    None => (index.enclosing(sel.head), false),
+                };
+                let Some((open, close)) = pair else {
+                    continue;
+                };
+                for at in [open, close] {
+                    let line = b.line_of(at);
+                    if direct {
+                        ruler_brackets.push(line);
+                    }
+                    if shown(line) {
+                        let (x0, x1) = (
+                            CodeEditor::x_for(doc, &frame, at),
+                            CodeEditor::x_for(doc, &frame, at + 1),
+                        );
+                        let top = frame.top(line);
+                        bracket_boxes.push(Bounds::from_corners(
+                            point(frame.origin.x + x0, top),
+                            point(frame.origin.x + x1, top + line_height),
+                        ));
+                    }
+                }
+            }
+        }
+        // Folding chevrons on the visible region starts.
+        let mut chevrons = Vec::new();
+        for &(start, collapsed) in &region_starts {
+            let opacity = if collapsed { 1.0 } else { chevron_opacity };
+            if opacity > 0.0 && shown(start) {
+                chevrons.push((point(text.left(), frame.top(start)), collapsed, opacity));
+            }
+        }
+
+        // The overview ruler: its marks span the whole content height (Monaco's
+        // `heightRatio`), in device pixels, two lanes (6 + 7 px at 100 %) after a border.
+        let device = m.device();
+        let ruler_width = (style.vertical_scrollbar * device).floor().max(3.0) as i32;
+        let ruler_height = (m.css(bounds.size.height) * device).floor().max(1.0) as i32;
+        let ruler_bounds = Bounds::from_corners(
+            point(
+                bounds.right() - m.device_px(ruler_width as f32),
+                bounds.top(),
+            ),
+            bounds.bottom_right(),
+        );
+        let scroll_height = (content.1
+            + if hbar {
+                style.horizontal_scrollbar
+            } else {
+                0.0
+            })
+        .max(view.1)
+        .max(1.0);
+        let ratio = ruler_height as f32 / (scroll_height * device);
+        let line_span = |first: usize, last: usize| -> (i32, i32) {
+            let y1 = ((hidden.row(first) as f32 * lh_css + zone) * device * ratio) as i32;
+            let y2 = (((hidden.row(last) + 1) as f32 * lh_css + zone) * device * ratio) as i32;
+            let min = (RULER_MIN_MARK * device) as i32;
+            if y2 - y1 < min {
+                let half = min / 2;
+                let center = ((y1 + y2) / 2).clamp(half, (ruler_height - half).max(half));
+                (center - half, center + half)
+            } else {
+                (y1, y2)
+            }
+        };
+        let left_lane = (ruler_width - 1) / 2;
+        let lane = |center: bool| -> (i32, i32) {
+            if center {
+                (1, 1 + left_lane)
+            } else {
+                (1 + left_lane, ruler_width)
+            }
+        };
+        let mut ruler_marks: Vec<(Bounds<Pixels>, gpui::Hsla)> = Vec::new();
+        let mut push_group = |spans: Vec<(i32, i32)>, lanes: (i32, i32), color: gpui::Hsla| {
+            for (y1, y2) in ruler_spans(spans) {
+                ruler_marks.push((
+                    Bounds::from_corners(
+                        point(
+                            ruler_bounds.left() + m.device_px(lanes.0 as f32),
+                            ruler_bounds.top() + m.device_px(y1 as f32),
+                        ),
+                        point(
+                            ruler_bounds.left() + m.device_px(lanes.1 as f32),
+                            ruler_bounds.top() + m.device_px(y2 as f32),
+                        ),
+                    ),
+                    color,
+                ));
+            }
+        };
+        let lines_of = |ranges: &[Range<usize>]| -> Vec<(i32, i32)> {
+            ranges
+                .iter()
+                .map(|r| line_span(b.line_of(r.start), b.line_of(r.end)))
+                .collect()
+        };
+        push_group(
+            ruler_brackets.iter().map(|&l| line_span(l, l)).collect(),
+            lane(true),
+            colors.ruler.bracket,
+        );
+        let mut occurrence_spans = Vec::new();
+        if let Some(r) = &word_ranges {
+            occurrence_spans.extend(lines_of(r));
+        }
+        if let Some(r) = &selection_ranges {
+            occurrence_spans.extend(lines_of(r));
+        }
+        push_group(occurrence_spans, lane(true), colors.ruler.occurrence);
+        if editor.find.visible {
+            push_group(
+                lines_of(&editor.find.matches),
+                lane(true),
+                colors.ruler.find_match,
+            );
+        }
+        let caret_height = ((RULER_CARET * device) as i32).max(1);
+        let caret_spans: Vec<(i32, i32)> = caret_lines
+            .iter()
+            .map(|&l| {
+                let top = ((hidden.row(l) as f32 * lh_css + zone) * device * ratio) as i32;
+                let half = caret_height / 2;
+                let center = top.clamp(half, (ruler_height - half).max(half));
+                (center - half, center - half + caret_height)
+            })
+            .collect();
+        push_group(caret_spans, (1, ruler_width), colors.ruler.cursor);
+        let ruler = Ruler {
+            bounds: ruler_bounds,
+            marks: ruler_marks,
+            border: colors.ruler.border.opacity(0.5),
+        };
+
+        // The read-only message above the caret's line (below when there is no room).
+        let mut message_gone = false;
+        let message = editor.message.and_then(|msg| {
+            let opacity = match msg.closing {
+                Some(_) if reduced || frozen => 0.0,
+                Some(at) => 1.0 - ((now - at) / MESSAGE_OUT_MS).clamp(0.0, 1.0) as f32,
+                None if reduced || frozen => 1.0,
+                None => ((now - msg.shown) / MESSAGE_IN_MS).clamp(0.0, 1.0) as f32,
+            };
+            if msg.closing.is_some() && opacity <= 0.0 {
+                message_gone = true;
+                return None;
+            }
+            let w = colors.widget;
+            let run = TextRun {
+                len: READ_ONLY_MESSAGE.len(),
+                font: Font {
+                    family: crate::metrics::UI_FONT.into(),
+                    ..font.clone()
+                },
+                color: w.foreground.opacity(opacity),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = text_system.shape_line(READ_ONLY_MESSAGE.into(), m.px(13.0), &[run], None);
+            let (pad_x, pad_y, border, gap) = (m.px(4.0), m.px(2.0), m.px(1.0), m.px(8.0));
+            let text_h = m.px(17.0);
+            let box_size = size(
+                shaped.width() + pad_x * 2.0 + border * 2.0,
+                text_h + pad_y * 2.0 + border * 2.0,
+            );
+            let caret_x = frame.origin.x + CodeEditor::x_for(doc, &frame, msg.at);
+            let top = frame.top(msg.line);
+            let left = caret_x - m.px(6.0);
+            let below = top - gap - box_size.height < text.top();
+            let origin = if below {
+                point(left, top + line_height + gap)
+            } else {
+                point(left, top - gap - box_size.height)
+            };
+            let tip = if below {
+                point(left + m.px(10.0), top + line_height)
+            } else {
+                point(left + m.px(10.0), top)
+            };
+            Some(MessageLayout {
+                bounds: Bounds {
+                    origin,
+                    size: box_size,
+                },
+                text_origin: point(origin.x + border + pad_x, origin.y + border + pad_y),
+                text: shaped,
+                tip,
+                below,
+                opacity,
+            })
+        });
+        let message_animating = message
+            .as_ref()
+            .is_some_and(|msg| msg.opacity > 0.0 && msg.opacity < 1.0);
+
         let blink_on =
             reduced || (((now - editor.blink_from).max(0.0) / BLINK_MS) as u64).is_multiple_of(2);
         if !(focused && blink_on) {
@@ -1970,9 +3069,25 @@ impl Element for EditorElement {
             _ => None,
         };
         let pointer = editor.pointer;
+        // Wake-ups: the delayed highlights and the chevrons' fade.
+        let mut wake: Option<f64> = None;
+        if want_match && !match_ready {
+            wake = Some(match_due);
+        }
+        if editor.focused
+            && !frozen
+            && let Some(due) = word_due
+            && now < due
+        {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
+        let chevrons_fading = chevron_opacity > 0.0 && chevron_opacity < 1.0
+            || (editor.gutter_hover.0 && chevron_opacity < 1.0);
+        frame.placeholders = placeholder_bounds;
         drop(shared);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let text_hitbox = window.insert_hitbox(text, HitboxBehavior::Normal);
+        let gutter_hitbox = window.insert_hitbox(gutter, HitboxBehavior::Normal);
         let bar_hitboxes = frame
             .bars
             .iter()
@@ -1986,13 +3101,25 @@ impl Element for EditorElement {
                 .find(|bar| bar.track.contains(&mouse))
                 .map(|bar| bar.vertical)
         });
-        if autoscrolled {
+        if autoscrolled || chevrons_fading || message_animating {
             window.request_animation_frame();
         }
         self.editor.update(cx, |e, cx| {
             e.scroll = (sx, sy);
             e.reveal = Reveal::None;
             e.frame = Some(frame.clone());
+            if word_cache.is_some() {
+                e.occurrences = word_cache;
+            }
+            if selection_cache.is_some() {
+                e.selection_matches = selection_cache;
+            }
+            if message_gone {
+                e.message = None;
+            }
+            if let Some(at) = wake {
+                e.wake_at(at, cx);
+            }
             if autoscrolled && let Some(pointer) = pointer {
                 e.select_to(&frame, pointer, cx);
             }
@@ -2002,13 +3129,26 @@ impl Element for EditorElement {
             colors,
             hitbox,
             text_hitbox,
+            gutter_hitbox,
             bar_hitboxes,
             current_lines,
             selections,
+            selection_corners,
+            whitespace,
             find_scope,
             find_matches,
             find_current,
             range_lines,
+            indent_guides,
+            fold_backgrounds,
+            placeholders,
+            word_highlights,
+            selection_highlights,
+            selection_highlight,
+            bracket_boxes,
+            chevrons,
+            ruler,
+            message,
             carets,
             focused,
             hovered_bar,
@@ -2056,8 +3196,22 @@ impl Element for EditorElement {
             } else {
                 colors.inactive_selection
             };
-            for r in &p.selections {
-                window.paint_quad(fill(*r, selection));
+            for (r, corners) in p.selections.iter().zip(&p.selection_corners) {
+                let mut q = fill(*r, selection);
+                q.corner_radii = *corners;
+                window.paint_quad(q);
+            }
+            for &(r, color) in &p.indent_guides {
+                window.paint_quad(fill(r, color));
+            }
+            for &r in &p.fold_backgrounds {
+                window.paint_quad(fill(r, colors.fold_background));
+            }
+            for &r in &p.selection_highlights {
+                window.paint_quad(fill(r, p.selection_highlight));
+            }
+            for &r in &p.word_highlights {
+                window.paint_quad(fill(r, colors.word_highlight));
             }
             for &r in &p.find_matches {
                 window.paint_quad(fill(r, colors.find_match_highlight));
@@ -2065,14 +3219,40 @@ impl Element for EditorElement {
             for &r in &p.find_current {
                 window.paint_quad(fill(r, colors.find_match));
             }
+            for &r in &p.bracket_boxes {
+                let mut q = fill(r, colors.bracket_match);
+                q.border_widths = m.border(1.0).into();
+                q.border_color = colors.bracket_match_border;
+                window.paint_quad(q);
+            }
             for row in &frame.rows {
                 let origin = point(
                     frame.origin.x + row.x0,
-                    frame.origin.y + frame.line_height * row.line as f32,
+                    frame.origin.y + frame.line_height * row.row as f32,
                 );
                 let _ =
                     row.shaped
                         .paint(origin, frame.line_height, TextAlign::Left, None, window, cx);
+            }
+            for (shaped, origin) in &p.whitespace {
+                let _ = shaped.paint(
+                    *origin,
+                    frame.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            for (shaped, origin) in &p.placeholders {
+                let _ = shaped.paint(
+                    *origin,
+                    frame.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
             for caret in &p.carets {
                 window.paint_quad(fill(*caret, colors.cursor));
@@ -2087,13 +3267,52 @@ impl Element for EditorElement {
                 if let Some(number) = &row.number {
                     let origin = point(
                         right - number.width(),
-                        frame.origin.y + frame.line_height * row.line as f32,
+                        frame.origin.y + frame.line_height * row.row as f32,
                     );
                     let _ =
                         number.paint(origin, frame.line_height, TextAlign::Left, None, window, cx);
                 }
             }
+            // Codicon chevrons (right: folded, down: unfolded) centred 10.3px left of the
+            // text in a 19.6px box (`font-size: 140%`).
+            let stroke = m.px(1.4).max(px(1.0));
+            for &(origin, collapsed, opacity) in &p.chevrons {
+                let color = colors.folding_control.opacity(opacity);
+                let at = |x: f32, y: f32| point(origin.x + m.px(x), origin.y + m.px(y));
+                let points = if collapsed {
+                    [at(-13.1, 2.6), at(-6.7, 8.75), at(-13.1, 14.9)]
+                } else {
+                    [at(-16.4, 5.95), at(-10.3, 12.35), at(-4.2, 5.95)]
+                };
+                let mut path = PathBuilder::stroke(stroke);
+                path.move_to(points[0]);
+                path.line_to(points[1]);
+                path.line_to(points[2]);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
         });
+        // The overview ruler, then the scrollbar thumbs over it.
+        let ruler = &p.ruler;
+        for &(r, color) in &ruler.marks {
+            window.paint_quad(fill(r, color));
+        }
+        let one = m.device_px(1.0);
+        window.paint_quad(fill(
+            Bounds {
+                origin: ruler.bounds.origin,
+                size: size(one, ruler.bounds.size.height),
+            },
+            ruler.border,
+        ));
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(ruler.bounds.left() + one, ruler.bounds.top()),
+                size: size(ruler.bounds.size.width - one, one),
+            },
+            ruler.border,
+        ));
         for bar in &frame.bars {
             let color = if p.hovered_bar == Some(bar.vertical) {
                 colors.scrollbar_thumb_hover
@@ -2101,6 +3320,39 @@ impl Element for EditorElement {
                 colors.scrollbar_thumb
             };
             window.paint_quad(fill(bar.thumb, color));
+        }
+        // The read-only message with its arrow toward the caret.
+        if let Some(msg) = &p.message {
+            let w = colors.widget;
+            let fade = |c: gpui::Hsla| c.opacity(msg.opacity);
+            let arrow = m.px(8.0);
+            let tip = msg.tip;
+            let (base, apex) = if msg.below {
+                (tip.y + arrow, tip.y)
+            } else {
+                (tip.y - arrow, tip.y)
+            };
+            let mut path = PathBuilder::fill();
+            path.move_to(point(tip.x - arrow, base));
+            path.line_to(point(tip.x + arrow, base));
+            path.line_to(point(tip.x, apex));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, fade(w.info_border));
+            }
+            let mut q = fill(msg.bounds, fade(w.background));
+            q.corner_radii = m.px(3.0).into();
+            q.border_widths = m.border(1.0).into();
+            q.border_color = fade(w.info_border);
+            window.paint_quad(q);
+            let _ = msg.text.paint(
+                msg.text_origin,
+                m.px(17.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
         window.set_cursor_style(CursorStyle::IBeam, &p.text_hitbox);
         for bar in &p.bar_hitboxes {
@@ -2119,15 +3371,27 @@ impl Element for EditorElement {
             }
         });
         let editor = self.editor.clone();
-        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble && editor.read(cx).drag.is_some() {
+        let gutter_hitbox = p.gutter_hitbox.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let gutter = gutter_hitbox.is_hovered(window);
+            let (dragging, hover, message) = {
+                let ed = editor.read(cx);
+                (ed.drag.is_some(), ed.gutter_hover.0, ed.message.is_some())
+            };
+            if dragging {
                 editor.update(cx, |ed, cx| ed.mouse_move(e, cx));
+            }
+            if gutter != hover || message {
+                editor.update(cx, |ed, cx| ed.pointer_moved(e.position, gutter, cx));
             }
         });
         let editor = self.editor.clone();
         window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                editor.update(cx, |ed, cx| ed.mouse_up(cx));
+                editor.update(cx, |ed, cx| ed.mouse_up(e, cx));
             }
         });
         let editor = self.editor.clone();
@@ -2165,6 +3429,56 @@ mod tests {
     }
 
     #[test]
+    fn read_only_keys_follow_monaco() {
+        let k = |key: &str, control: bool, shift: bool, alt: bool| {
+            read_only_key(key, control, shift, alt)
+        };
+        assert_eq!(k("backspace", false, false, false), ReadOnlyKey::Refuse);
+        assert_eq!(k("backspace", false, true, false), ReadOnlyKey::Refuse);
+        assert_eq!(k("delete", false, false, false), ReadOnlyKey::Refuse);
+        assert_eq!(k("enter", false, false, false), ReadOnlyKey::Refuse);
+        assert_eq!(k("v", true, false, false), ReadOnlyKey::Refuse);
+        assert_eq!(k("x", true, false, false), ReadOnlyKey::CopyRefuse);
+        assert_eq!(k("delete", false, true, false), ReadOnlyKey::CopyRefuse);
+        // Navigation, copy and the writable-only commands pass silently.
+        assert_eq!(k("backspace", true, false, false), ReadOnlyKey::Pass);
+        assert_eq!(k("enter", true, false, false), ReadOnlyKey::Pass);
+        assert_eq!(k("enter", false, false, true), ReadOnlyKey::Pass);
+        assert_eq!(k("c", true, false, false), ReadOnlyKey::Pass);
+        assert_eq!(k("up", false, false, true), ReadOnlyKey::Pass);
+        assert_eq!(k("tab", false, false, false), ReadOnlyKey::Pass);
+        assert_eq!(READ_ONLY_MESSAGE, "Cannot edit in read-only editor");
+    }
+
+    #[test]
+    fn selection_corners_round_where_a_line_sticks_out() {
+        let r = |x0: f32, y: f32, x1: f32| {
+            Bounds::from_corners(point(px(x0), px(y)), point(px(x1), px(y + 19.0)))
+        };
+        let round = px(3.0);
+        // S97: two lines with the same edges join flat; the outer corners round.
+        let c = rounded_corners(&[r(0.0, 0.0, 62.0), r(0.0, 19.0, 62.0)], round);
+        assert_eq!((c[0].top_left, c[0].bottom_left), (round, px(0.0)));
+        assert_eq!((c[1].top_right, c[1].bottom_right), (px(0.0), round));
+        // A longer second line rounds its top right; a shorter one keeps it square.
+        let c = rounded_corners(&[r(10.0, 0.0, 40.0), r(0.0, 19.0, 80.0)], round);
+        assert_eq!(c[1].top_right, round);
+        assert_eq!(c[1].top_left, round);
+        assert_eq!(c[0].bottom_left, px(0.0), "inside the longer line below");
+        // Lines that do not touch (a folded gap) round fully.
+        let c = rounded_corners(&[r(0.0, 0.0, 10.0), r(0.0, 57.0, 10.0)], round);
+        assert_eq!(c[0].bottom_left, round);
+    }
+
+    #[test]
+    fn ruler_spans_merge_touching_marks() {
+        assert_eq!(
+            ruler_spans(vec![(10, 16), (0, 6), (7, 9), (20, 26)]),
+            vec![(0, 16), (20, 26)]
+        );
+    }
+
+    #[test]
     fn row_segments_split_at_tokens_and_composition() {
         let t = |start: u32, end: u32, kind| Token { start, end, kind };
         let tokens = [t(0, 3, TokenKind::Keyword), t(4, 7, TokenKind::String)];
@@ -2173,7 +3487,7 @@ mod tests {
             TokenKind::Keyword => gpui::red(),
             _ => gpui::blue(),
         };
-        let segments = row_segments(&(0..9), &tokens, Some(5..6), color, text);
+        let segments = row_segments(&(0..9), &tokens, &[], Some(5..6), color, text);
         let spans: Vec<(usize, usize, bool)> =
             segments.iter().map(|s| (s.0, s.1, s.2.underline)).collect();
         assert_eq!(
@@ -2190,8 +3504,27 @@ mod tests {
         assert_eq!(segments[0].2.color, gpui::red());
         assert_eq!(segments[1].2.color, text);
         // A window of a long line keeps only its part, relative to the window.
-        let segments = row_segments(&(2..6), &tokens, None, color, text);
+        let segments = row_segments(&(2..6), &tokens, &[], None, color, text);
         let spans: Vec<(usize, usize)> = segments.iter().map(|s| (s.0, s.1)).collect();
         assert_eq!(spans, vec![(0, 1), (1, 2), (2, 4)]);
+        // A bracket pair colour replaces its byte's token colour.
+        let gold = gpui::yellow();
+        let segments = row_segments(&(0..9), &tokens, &[(1, gold), (8, gold)], None, color, text);
+        let spans: Vec<(usize, usize, bool)> = segments
+            .iter()
+            .map(|s| (s.0, s.1, s.2.color == gold))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (0, 1, false),
+                (1, 2, true),
+                (2, 3, false),
+                (3, 4, false),
+                (4, 7, false),
+                (7, 8, false),
+                (8, 9, true)
+            ]
+        );
     }
 }

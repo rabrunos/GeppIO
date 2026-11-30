@@ -304,10 +304,11 @@ unpinned tabs; each dirty document asks in turn and Cancelar stops the batch, ke
 already confirmed. Tabs also reorder by dragging within their group and with Alt+Shift+←/→. The
 8 px divider ("Largura do grupo esquerdo") follows the pointer anywhere in the window and takes
 ←/→ (16 px), Home and End; each group keeps 230 px and the ratio stays within 0.15–0.85. A split
-narrower than 468 px shows only the focused group and offers "Mostrar outro grupo". The arrangement
-and the ratio live in memory only: the native host does not remember documents yet, so nothing of
-`workspace-session.v1.json` `editor.arrangement` is written. Both views stay editable; focusing
-one makes its group the active one first.
+narrower than 468 px shows only the focused group and offers "Mostrar outro grupo". The project
+memory keeps the arrangement with the documents ([workspace](workspace.md#native-host-gpui)); the
+ratio lives in memory only. Only the focused group's view accepts edits (Monaco's `readOnly` of the
+other pane): the other stays selectable, scrollable and copyable, typing there shows "Cannot edit
+in read-only editor", and focusing it makes its group the active one first.
 
 **Draft recovery.** `geppio-core::document::recovery` holds the file codec, the slot policy, the
 coordinator, the editor side's debounce (500 ms after the last change, at most 2 s) and phase, and
@@ -370,8 +371,9 @@ Save As and the close's Save refuse with the reference's `unconfirmed` text (its
 and no project replacement binds any file. A temporary the writer created but could not delete
 again is reported as `unconfirmed` too.
 
-Not ported yet: the uncertain-destination state and the reconcile dialog, per-pane read-only
-views, and remembering the documents and their arrangement across launches.
+Not ported yet: the uncertain-destination state and the reconcile dialog. The inactive group's
+view is read-only (Monaco's per-pane `readOnly`), and the project memory remembers the documents
+and their arrangement across launches ([workspace](workspace.md#native-host-gpui)).
 
 ## Deferred
 

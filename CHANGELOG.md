@@ -2,6 +2,57 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.119] — 2026-11-30
+
+- **Native host: GeppIO Code finishing (D3, #75).** No new crate.
+  - **Editor extras (GeppUI editor, Monaco defaults):**
+    - bracket matching (`matchBrackets: 'always'`) with bracket pair colours;
+    - folding from indentation (Monaco's provider) plus bracket and Markdown heading ranges: chevrons on gutter hover, the folded `⋯`, the Monaco keys, and unfolding when a caret or find result lands inside;
+    - word and selection occurrence highlights;
+    - the overview ruler inside the 14 px scrollbar;
+    - box selection (Shift+Alt drag, Ctrl+Shift+Alt+arrows);
+    - find and replace history for the session, and the "AB" preserve-case toggle (Alt+P); Ctrl+H seeds only from a one-line selection, as Monaco does;
+    - indentation guides;
+    - the inactive group is read-only with Monaco's "Cannot edit in read-only editor", as are the locked and limited states;
+    - the group divider moved 1 px to match.
+  - **Remembered documents in the project memory:**
+    - up to eight project files by name, with the SHA-256 of their confirmed bytes (Windows CNG in `platform.rs`);
+    - also remembered: the active file, dirty marks, language, primary selection, scroll and the two-group arrangement;
+    - written coalesced after changes and on close; the close reports an unconfirmed save as "Sessão local".
+  - **"Restaurar projeto anterior":**
+    - consent with the unsaved count;
+    - each file is resolved under the freshly authorized root with the Explorer's checks and read through the grant's identity-checked open;
+    - a changed file asks "Abrir versão atual / Ignorar arquivo / Cancelar restauração" (Cancel by default), and Cancel revokes the new grant;
+    - selection and language return only for unchanged clean files; missing files stay remembered within the budget;
+    - the reference's messages; remembered files are bound against Explorer writes.
+  - **Terminal:**
+    - xterm 6's overlay scrollbar (hover, scroll, drag, fade);
+    - mouse reporting for programs that enable it (X10, normal, button and any-event, SGR; Shift keeps selecting);
+    - the reference's column count (unhinted Consolas advance at 13 px);
+    - accelerators as measured in Electron: Ctrl+Shift+=, Ctrl+- and Ctrl+0 zoom even from the terminal, while F11 and Ctrl+M go to the shell;
+    - a sideways-scrolling toolbar when narrow.
+  - **Git comparison:** synchronized horizontal scrolling, and the inline view below 900 px with the dialog at `min(1100px, 92vw)`.
+  - **Visual differences closed:**
+    - the Explorer's Git line no longer wraps "Atualizar" at 125 % (the Sidebar gutter in whole device pixels);
+    - a file created in the Explorer opens in the editor;
+    - disabled buttons show no tooltip, as in the reference.
+  - **Security reviews:** the implementing agents' reviews, then an independent one of the remembered documents. No High.
+    - **M1, fixed:** a case-only rename no longer fails the whole restoration.
+    - **M2, fixed:** the close deadline still shows the "Sessão local" warning.
+    - **Lows, fixed:**
+      - a coalesced remember cannot overwrite the close's record;
+      - only still-missing files stay bound;
+      - files over the registry limits count as missing;
+      - xterm's mouse modes are tracked in one place;
+      - the digest is kept out of evidence equality.
+  - **Tests:**
+    - brackets, folding, occurrences, column selection, preserve case, find history and read-only;
+    - the workspace fixtures replayed against the reference;
+    - restore with unchanged, changed (each answer), missing, dirty, case-renamed and junction-swapped files;
+    - the CNG digest against the FIPS vectors;
+    - mouse modes, scrollbar geometry, zoom keys and the inline diff.
+- **Tooling:** `external-libraries-smoke` waits for the second Monaco view to render before reading it (a CI race).
+
 ## [0.1.0-alpha.118] — 2026-11-30
 
 - **Native host: filtered replacement and project reports (D2c-2, #75).** No new crate.

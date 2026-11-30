@@ -26,7 +26,7 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use geppio_core::workspace::{self, Invalid, WorkspaceRecord, WorkspaceState};
+use geppio_core::workspace::{self, Invalid, Missing, OpenTabs, WorkspaceRecord, WorkspaceState};
 
 /// The identity, link count, size, write time, change time and attributes of a regular
 /// file, compared on the path and on the open handle (the reference's `statKey`). Also the
@@ -78,6 +78,11 @@ pub struct Memory {
     loaded: bool,
     witness: Option<Witness>,
     pub state: WorkspaceState,
+    /// The remembered files the last restoration could not open (`missingFiles`).
+    pub missing: Option<Missing>,
+    /// The navigation grant's generation the last Explorer operation left: a remembered
+    /// state built for another one is stale and is not written.
+    pub generation: u64,
 }
 
 fn key_of(stamp: crate::platform::Stamp, meta: &std::fs::Metadata) -> Stat {
@@ -185,6 +190,8 @@ impl Memory {
             loaded: false,
             witness: None,
             state: WorkspaceState::default(),
+            missing: None,
+            generation: 0,
         }
     }
 
@@ -347,32 +354,68 @@ impl Memory {
         result
     }
 
-    /// `persist`: with the preference on and a project open, its root is remembered; the
-    /// notice clears on success and reports a failure. Without a project (startup, after a
-    /// close) the offered history is kept.
-    pub fn persist(&mut self, descriptor: Option<(&str, &str)>) -> bool {
+    /// `record` plus `retainMissing`: the open documents' record, with the files the last
+    /// restoration could not open kept; `None` when they no longer fit ([`workspace::Budget`]).
+    fn candidate(
+        &mut self,
+        remember: bool,
+        descriptor: Option<(&str, &str)>,
+        open: &OpenTabs,
+        clean: bool,
+    ) -> Option<WorkspaceRecord> {
+        let mut candidate = WorkspaceRecord::of_tabs(remember, descriptor, open, clean);
+        if let Some(missing) = self.missing.as_mut() {
+            missing.retain(&mut candidate).ok()?;
+        }
+        // `parseWorkspaceRecord(record)` before the queue: a candidate the schema refuses is
+        // simply not remembered and never puts the file in error.
+        let bytes = candidate.serialize();
+        (bytes.len() <= workspace::LIMIT
+            && workspace::parse(bytes.as_bytes()).as_ref() == Ok(&candidate))
+        .then_some(candidate)
+    }
+
+    /// `persist`: with the preference on and a project open, the project and its open
+    /// documents (`open`; `clean` after the window close resolved the drafts) are
+    /// remembered; the notice clears on success and reports a failure (a write that failed,
+    /// or missing files that no longer fit, which keeps the previous record). Without a
+    /// project (startup, after a close) the offered history is kept.
+    pub fn persist(
+        &mut self,
+        descriptor: Option<(&str, &str)>,
+        open: &OpenTabs,
+        clean: bool,
+    ) -> bool {
         self.load();
         if !self.state.record.remember || descriptor.is_none() {
             return true;
         }
-        match self.save(WorkspaceRecord::of_root(true, descriptor), false) {
-            Ok(()) => {
-                self.state.message = None;
-                true
-            }
-            Err(Failed) => {
-                self.state.message = Some(workspace::NOT_REMEMBERED.to_owned());
-                false
-            }
-        }
+        let saved = match self.candidate(true, descriptor, open, clean) {
+            Some(candidate) => self.save(candidate, false).is_ok(),
+            None => false,
+        };
+        self.state.message = (!saved).then(|| workspace::NOT_REMEMBERED.to_owned());
+        saved
     }
 
-    /// `configure`: "Lembrar projeto e abas salvas" writes the open project (or the empty
-    /// record) with the new preference.
-    pub fn configure(&mut self, remember: bool, descriptor: Option<(&str, &str)>) -> bool {
+    /// `configure`: "Lembrar projeto e abas salvas" writes the open project and documents
+    /// (or the empty record) with the new preference; turning it off forgets the missing
+    /// files.
+    pub fn configure(
+        &mut self,
+        remember: bool,
+        descriptor: Option<(&str, &str)>,
+        open: &OpenTabs,
+    ) -> bool {
         self.load();
-        self.save(WorkspaceRecord::of_root(remember, descriptor), false)
-            .is_ok()
+        let Some(candidate) = self.candidate(remember, descriptor, open, false) else {
+            return false;
+        };
+        let ok = self.save(candidate, false).is_ok();
+        if ok && !remember {
+            self.missing = None;
+        }
+        ok
     }
 
     /// `forget`: the empty record with the preference off, even over a damaged or oversized
@@ -380,6 +423,7 @@ impl Memory {
     pub fn forget(&mut self) -> bool {
         let ok = self.save(WorkspaceRecord::empty(false), true).is_ok();
         if ok {
+            self.missing = None;
             self.state.message = Some(workspace::FORGOTTEN.to_owned());
         }
         ok
@@ -434,7 +478,7 @@ mod tests {
         memory.load();
         assert_eq!(memory.state.status().error, None);
         assert!(memory.state.status().remember);
-        assert!(memory.persist(Some(ROOT)));
+        assert!(memory.persist(Some(ROOT), &OpenTabs::default(), false));
         let text = std::fs::read_to_string(scratch.file()).unwrap();
         assert_eq!(text, WorkspaceRecord::of_root(true, Some(ROOT)).serialize());
         assert!(!scratch.0.join(workspace::STAGING).exists());
@@ -444,12 +488,12 @@ mod tests {
         let recovery = next.state.status().recovery.expect("recovery");
         assert_eq!(recovery.name, "app");
         // Turning the preference off removes the remembered identity.
-        assert!(next.configure(false, None));
+        assert!(next.configure(false, None, &OpenTabs::default()));
         let mut third = Memory::new(Some(scratch.0.clone()));
         third.load();
         assert!(!third.state.status().remember && third.state.status().recovery.is_none());
         // Without a project nothing is written.
-        assert!(third.persist(None));
+        assert!(third.persist(None, &OpenTabs::default(), false));
     }
 
     #[test]
@@ -460,8 +504,11 @@ mod tests {
         let mut memory = Memory::new(Some(scratch.0.clone()));
         memory.load();
         assert_eq!(memory.state.status().error, Some(METADATA_ERROR));
-        assert!(!memory.persist(Some(ROOT)) || !memory.state.record.remember);
-        assert!(!memory.configure(true, Some(ROOT)));
+        assert!(
+            !memory.persist(Some(ROOT), &OpenTabs::default(), false)
+                || !memory.state.record.remember
+        );
+        assert!(!memory.configure(true, Some(ROOT), &OpenTabs::default()));
         assert_eq!(
             std::fs::read(scratch.file()).unwrap(),
             b"{\"schemaVersion\":9}"
@@ -476,13 +523,13 @@ mod tests {
         // Another writer changes the file after the read: the next write refuses it.
         let mut fresh = Memory::new(Some(scratch.0.clone()));
         fresh.load();
-        assert!(fresh.configure(true, None));
+        assert!(fresh.configure(true, None, &OpenTabs::default()));
         std::fs::write(
             scratch.file(),
             WorkspaceRecord::of_root(true, Some(ROOT)).serialize(),
         )
         .unwrap();
-        assert!(!fresh.persist(Some(ROOT)));
+        assert!(!fresh.persist(Some(ROOT), &OpenTabs::default(), false));
         assert_eq!(fresh.state.status().error, Some(METADATA_ERROR));
         assert_eq!(
             fresh.state.message.as_deref(),

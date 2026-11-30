@@ -88,20 +88,21 @@ impl Commands<'_> {
     pub fn add_cursor_vertical(&mut self, down: bool) -> Option<usize> {
         let b = &self.doc.buffer;
         let tab = self.doc.indent.size;
+        let hidden = self.cur.folds.hidden(b);
         let lines = if down { 1 } else { -1 };
         let mut sels = self.cur.all().to_vec();
         let mut goals: Vec<Option<usize>> = (0..sels.len()).map(|i| self.cur.goal(i)).collect();
         let mut added = Vec::new();
         for (i, sel) in self.cur.all().iter().enumerate() {
-            let line = b.line_of(sel.head) as isize + lines;
-            if line < 0 || line >= b.line_count() as isize {
+            let row = hidden.row(b.line_of(sel.head)) as isize + lines;
+            if row < 0 || row >= hidden.rows(b.line_count()) as isize {
                 continue;
             }
-            let (head, goal) = vertical(b, sel.head, self.cur.goal(i), lines, tab);
+            let (head, goal) = vertical(b, &hidden, sel.head, self.cur.goal(i), lines, tab);
             let anchor = if sel.is_empty() {
                 head
             } else {
-                vertical(b, sel.anchor, None, lines, tab).0
+                vertical(b, &hidden, sel.anchor, None, lines, tab).0
             };
             added.push(Selection::new(anchor, head));
             goals.push(Some(goal));

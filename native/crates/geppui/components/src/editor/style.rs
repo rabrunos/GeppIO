@@ -141,6 +141,8 @@ pub struct WidgetColors {
     pub disabled: Hsla,
     pub error_foreground: Hsla,
     pub error_border: Hsla,
+    /// The read-only message's border (`inputValidation.infoBorder`).
+    pub info_border: Hsla,
 }
 
 impl WidgetColors {
@@ -164,6 +166,7 @@ impl WidgetColors {
                 disabled: hexa(0xcccccc80),
                 error_foreground: hex(0xf48771),
                 error_border: hex(0xbe1100),
+                info_border: hex(0x007acc),
             },
             ThemeName::Light => Self {
                 background: hex(0xf3f3f3),
@@ -183,6 +186,7 @@ impl WidgetColors {
                 disabled: hexa(0x61616180),
                 error_foreground: hex(0xa1260d),
                 error_border: hex(0xbe1100),
+                info_border: hex(0x007acc),
             },
         }
     }
@@ -207,6 +211,7 @@ impl WidgetColors {
             disabled: theme.text_muted.opacity(0.5),
             error_foreground: theme.destructive,
             error_border: theme.destructive,
+            info_border: theme.ring,
         }
     }
 }
@@ -236,8 +241,57 @@ pub struct EditorColors {
     pub range_highlight: Hsla,
     /// Find in Selection's scope.
     pub find_scope: Hsla,
+    /// The box around a matching bracket pair (Monaco's `editorBracketMatch`).
+    pub bracket_match: Hsla,
+    pub bracket_match_border: Hsla,
+    /// Bracket pair colours by nesting level, and an unexpected closing bracket.
+    pub bracket_levels: [Hsla; 3],
+    pub bracket_unexpected: Hsla,
+    /// Textual occurrences of the word at the caret (`wordHighlightTextBackground`).
+    pub word_highlight: Hsla,
+    /// Other occurrences of a one-line selection (`selectionHighlightBackground`).
+    pub selection_highlight: Hsla,
+    /// A folded line's background and its `⋯` placeholder.
+    pub fold_background: Hsla,
+    pub fold_placeholder: Hsla,
+    /// The folding chevrons in the gutter (`editorGutter.foldingControlForeground`).
+    pub folding_control: Hsla,
+    /// Whitespace shown inside selections (`editorWhitespace.foreground`).
+    pub whitespace: Hsla,
+    /// Indentation guides and the active one.
+    pub indent_guide: Hsla,
+    pub indent_guide_active: Hsla,
+    pub ruler: RulerColors,
     pub syntax: SyntaxColors,
     pub widget: WidgetColors,
+}
+
+/// Colours of the overview ruler inside the vertical scrollbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerColors {
+    pub border: Hsla,
+    /// The carets (the cursor colour at 70 %).
+    pub cursor: Hsla,
+    pub bracket: Hsla,
+    /// Word and selection occurrences.
+    pub occurrence: Hsla,
+    pub find_match: Hsla,
+}
+
+impl RulerColors {
+    pub fn monaco(name: ThemeName) -> Self {
+        let cursor = match name {
+            ThemeName::Dark => hex(0xaeafad),
+            ThemeName::Light => hex(0x000000),
+        };
+        Self {
+            border: hexa(0x7f7f7f4d),
+            cursor: cursor.opacity(0.7),
+            bracket: hex(0xa0a0a0),
+            occurrence: hexa(0xa0a0a0cc),
+            find_match: hexa(0xd186167e),
+        }
+    }
 }
 
 impl EditorColors {
@@ -267,8 +321,23 @@ impl EditorColors {
     pub fn monaco(name: ThemeName) -> Self {
         let syntax = SyntaxColors::monaco(name);
         let widget = WidgetColors::monaco(name);
+        let ruler = RulerColors::monaco(name);
+        let bracket_unexpected = hexa(0xff1212cc);
         match name {
             ThemeName::Dark => Self {
+                bracket_match: hexa(0x0064001a),
+                bracket_match_border: hex(0x888888),
+                bracket_levels: [hex(0xffd700), hex(0xda70d6), hex(0x179fff)],
+                bracket_unexpected,
+                word_highlight: hexa(0x575757b8),
+                selection_highlight: hexa(0xadd6ff26),
+                fold_background: hex(0x264f78).opacity(0.3),
+                fold_placeholder: hex(0x808080),
+                folding_control: hex(0xc5c5c5),
+                whitespace: hexa(0xe3e4e229),
+                indent_guide: hex(0x404040),
+                indent_guide_active: hex(0x707070),
+                ruler,
                 background: hex(0x1e1e1e),
                 text: hex(0xd4d4d4),
                 gutter_background: hex(0x1e1e1e),
@@ -289,6 +358,19 @@ impl EditorColors {
                 widget,
             },
             ThemeName::Light => Self {
+                bracket_match: hexa(0x0064001a),
+                bracket_match_border: hex(0xb9b9b9),
+                bracket_levels: [hex(0x0431fa), hex(0x319331), hex(0x7b3814)],
+                bracket_unexpected,
+                word_highlight: hexa(0x57575740),
+                selection_highlight: hexa(0xadd6ff4d),
+                fold_background: hex(0xadd6ff).opacity(0.3),
+                fold_placeholder: hex(0x808080),
+                folding_control: hex(0x424242),
+                whitespace: hexa(0x33333333),
+                indent_guide: hex(0xd3d3d3),
+                indent_guide_active: hex(0x939393),
+                ruler,
                 background: hex(0xfffffe),
                 text: hex(0x000000),
                 gutter_background: hex(0xfffffe),

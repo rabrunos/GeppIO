@@ -10,11 +10,11 @@
 //!   finished operation is applied only when its ticket is still current.
 //! - Collapsing and expanding an already listed folder touch memory only and apply at once.
 //! - Writes come from the name form ("Criar arquivo", "Criar pasta", "Renomear arquivo").
-//!   A created file takes the focus (opening it in the editor comes with D1b-2).
 //! - A file row's click or Enter opens the file in the editor through the grant
 //!   ([`Op::OpenFile`], [`crate::document_view`]).
 //! - The remembered project is read once at startup (status only), written when a folder
-//!   opens or closes and when the window closes, and restored only after the native consent.
+//!   opens or closes, while documents change (coalesced, [`crate::workspace_view`]) and when
+//!   the window closes, and restored only after the native consent.
 use std::path::PathBuf;
 
 use geppio_core::explorer::tree::{self, Key, KeyEffect, Row};
@@ -38,6 +38,7 @@ use crate::git_view::DiskChange;
 use crate::panels::Menu;
 use crate::workbench::Workbench;
 use crate::workspace_fs::Memory;
+pub(crate) use crate::workspace_view::RememberState;
 
 /// `.explorer-row` height.
 const ROW: f32 = 24.0;
@@ -71,6 +72,8 @@ pub enum Closing {
     Waiting,
     /// Remembering the project.
     Saving,
+    /// The "Sessão local" warning is showing; the window closes when it is answered.
+    Warning,
     /// The window may close.
     Done,
 }
@@ -84,6 +87,10 @@ enum After {
     Done,
     /// The restore check passed: ask for consent, owned by this window.
     Consent(Option<isize>),
+    /// The restoration read the remembered files: ask about the changed ones.
+    Restoring,
+    /// The restoration committed: the files open.
+    Restored,
     /// The write ended: close the name form.
     Form,
     /// The project was remembered for the window close.
@@ -124,8 +131,22 @@ pub struct ExplorerUi {
     window: Option<AnyWindowHandle>,
     /// A close deadline is armed.
     deadline: bool,
-    /// The restore consent is showing.
-    consent_open: bool,
+    /// The restore consent (or a changed file's question) is showing.
+    pub(crate) consent_open: bool,
+    /// A restoration runs, from its check to its commit: the documents stay locked.
+    pub restoring: bool,
+    /// The window that owns the restoration's dialogs.
+    pub(crate) restore_owner: Option<isize>,
+    /// The coalesced remember while documents change.
+    pub(crate) remember: RememberState,
+    /// The window close's retirement of the draft copies could not be confirmed: the
+    /// "Sessão local" warning shows before the window goes.
+    pub(crate) profile_warning: bool,
+    /// The standalone document the next project close leaves out of the memory (`exclude`).
+    exclude: Option<geppio_core::document::registry::DocumentId>,
+    /// Advances when an Explorer operation starts: a coalesced remember captured before it
+    /// is dropped instead of overwriting the operation's record.
+    pub(crate) epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ExplorerUi {
@@ -148,7 +169,7 @@ impl ExplorerUi {
             session: ExplorerSession::new(),
             held: Some(Held {
                 store: DirectoryStore::new(),
-                memory: Memory::new(profile),
+                memory: std::sync::Arc::new(std::sync::Mutex::new(Memory::new(profile))),
             }),
             busy: false,
             ticket: 0,
@@ -165,7 +186,18 @@ impl ExplorerUi {
             window: None,
             deadline: false,
             consent_open: false,
+            restoring: false,
+            restore_owner: None,
+            remember: RememberState::default(),
+            profile_warning: false,
+            exclude: None,
+            epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// The navigation grant and the memory, while no operation holds them.
+    pub(crate) fn held(&self) -> Option<&Held> {
+        self.held.as_ref()
     }
 
     /// The open folder's name (never a path).
@@ -246,6 +278,8 @@ impl Workbench {
     pub(crate) fn explorer_load(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.explorer.window = Some(window.window_handle());
         self.explorer_start(Op::Load, After::Nothing, cx);
+        // The remembered documents' periodic check starts with the window.
+        self.workspace_schedule_remember(cx);
     }
 
     /// "Abrir pasta" in the Explorer (`session.select`).
@@ -320,6 +354,23 @@ impl Workbench {
             cx.notify();
             return;
         };
+        let session = self.explorer.session.clone();
+        self.explorer_run(op, after, session, held, cx);
+    }
+
+    /// [`Self::explorer_start`] with an explicit session and grant (a restoration's commit
+    /// runs on the session its reads left, which the Explorer does not show yet).
+    fn explorer_run(
+        &mut self,
+        op: Op,
+        after: After,
+        session: geppio_core::explorer::ExplorerSession,
+        held: Held,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer
+            .epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The startup read is silent; every other operation shows the Explorer busy.
         if !matches!(op, Op::Load) {
             self.explorer.busy = true;
@@ -330,9 +381,9 @@ impl Workbench {
         // user moved meanwhile.
         let keep_focus = !matches!(
             op,
-            Op::Select(_) | Op::RestoreCommit(_) | Op::Release | Op::Mutate { .. }
+            Op::Select(_) | Op::RestoreFinish(_) | Op::Release | Op::Mutate { .. }
         );
-        let keep_scroll = !matches!(op, Op::Select(_) | Op::RestoreCommit(_) | Op::Release);
+        let keep_scroll = !matches!(op, Op::Select(_) | Op::RestoreFinish(_) | Op::Release);
         let before = self.explorer.session.root().map(|root| root.id);
         // What the operation may change on disk for the Git status (`diskVersion`).
         let disk = match op {
@@ -340,11 +391,22 @@ impl Workbench {
             Op::Mutate { .. } => Some(DiskChange::Written),
             _ => None,
         };
-        let session = self.explorer.session.clone();
         let protected = self.explorer.protected.clone();
+        // The window's documents as they are now: what the project remembers (a standalone
+        // file the project closes for is left out, `workspace.close(…, standalone)`).
+        let mut open = self.workspace_open_tabs(cx);
+        if let Some(index) = self
+            .explorer
+            .exclude
+            .take()
+            .and_then(|id| self.documents.registry.index_of(id))
+            && let Some(tab) = open.tabs.get_mut(index)
+        {
+            *tab = None;
+        }
         let task = cx
             .background_executor()
-            .spawn(async move { explorer_fs::run(op, session, held, &protected) });
+            .spawn(async move { explorer_fs::run(op, session, held, &protected, &open) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -376,6 +438,10 @@ impl Workbench {
         let Outcome {
             session: mut next,
             mut held,
+            status,
+            persisted,
+            restoring,
+            restored,
             git,
             offer,
             opened,
@@ -396,18 +462,33 @@ impl Workbench {
             // the Explorer is never left busy without a grant nor shows a root it lost.
             if self.explorer.held.is_none() {
                 held.store.revoke();
-                self.explorer.workspace = Some(held.memory.state.status());
+                self.explorer.workspace = Some(status);
                 self.explorer.held = Some(held);
                 self.explorer.session = ExplorerSession::new();
                 self.explorer.has_git = None;
                 self.explorer.busy = false;
                 self.explorer.form = None;
             }
+            if matches!(
+                after,
+                After::Consent(_) | After::Restoring | After::Restored
+            ) {
+                self.workspace_restore_ended(cx);
+            }
             self.git_sync(None, cx);
             self.search_sync(false, cx);
             self.quick_open_sync(false, cx);
             self.tools_sync(cx);
             cx.notify();
+            return;
+        }
+        // The restoration read the remembered files: the Explorer stays busy and does not
+        // show the new root while the changed files are decided.
+        if matches!(after, After::Restoring)
+            && let Some(restoring) = restoring
+        {
+            self.explorer.workspace = Some(status);
+            self.workspace_decide(next, held, restoring, cx);
             return;
         }
         if keep_focus {
@@ -422,7 +503,7 @@ impl Workbench {
         let mutated = matches!(disk, Some(DiskChange::Written))
             && next.disk_version() != self.explorer.session.disk_version();
         self.explorer.session = next;
-        self.explorer.workspace = Some(held.memory.state.status());
+        self.explorer.workspace = Some(status);
         self.explorer.held = Some(held);
         self.explorer.busy = false;
         if root.is_none() {
@@ -442,22 +523,43 @@ impl Workbench {
         if root != before {
             self.explorer.scroll.set_offset(point(px(0.0), px(0.0)));
         }
-        if changed && matches!(after, After::Done) {
+        if changed && matches!(after, After::Done | After::Restored) {
             if self.menu == Some(Menu::Workspace) {
                 self.set_menu(None, None, None, cx);
             }
             self.browse_project(cx);
         }
         match after {
-            After::Consent(owner) => {
-                if let Some(offer) = offer {
-                    self.explorer_consent(offer, owner, cx);
+            After::Consent(owner) => match offer {
+                Some(offer) => self.explorer_consent(offer, owner, cx),
+                None => self.workspace_restore_ended(cx),
+            },
+            // The reads were refused (the root changed): nothing opens.
+            After::Restoring => self.workspace_restore_ended(cx),
+            After::Restored => {
+                if let Some(restored) = restored {
+                    self.workspace_adopt(restored, cx);
+                }
+                self.workspace_restore_ended(cx);
+            }
+            After::Form => {
+                self.explorer_form_end(cx);
+                // `mutate`: a created file opens in the editor, unless the editor is busy.
+                if let Some((node, result)) = opened {
+                    if self.documents_disabled() {
+                        self.explorer.session.open_failed(None);
+                    } else if !self.document_explorer_opened(node, result, cx) {
+                        let reason = self.documents.notice.clone();
+                        self.explorer
+                            .session
+                            .open_failed(Some(reason.as_deref().unwrap_or("Confira a árvore.")));
+                    }
                 }
             }
-            After::Form => self.explorer_form_end(cx),
             After::Close => {
-                self.explorer.closing = Closing::Done;
-                self.explorer_close_window(cx);
+                if self.explorer_close_finish(persisted.unwrap_or(false), cx) {
+                    self.explorer_close_window(cx);
+                }
             }
             After::Open => {
                 if let Some((node, result)) = opened {
@@ -508,9 +610,20 @@ impl Workbench {
     /// project is remembered, then the grant drops; the popover's status line shows
     /// "Projeto fechado…".
     pub(crate) fn release_project(&mut self, cx: &mut Context<Self>) {
+        self.release_project_excluding(None, cx);
+    }
+
+    /// [`Self::release_project`] for "Abrir arquivo avulso": the standalone document
+    /// `exclude` is not remembered with the project.
+    pub(crate) fn release_project_excluding(
+        &mut self,
+        exclude: Option<geppio_core::document::registry::DocumentId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.explorer_disabled() || self.explorer.session.root().is_none() {
             return;
         }
+        self.explorer.exclude = exclude;
         // Releasing revokes the grant: the running Git query stops at once (`guard()`).
         self.git.cancel();
         self.explorer_start(Op::Release, After::Nothing, cx);
@@ -533,12 +646,19 @@ impl Workbench {
     }
 
     /// "Restaurar projeto anterior" (`restore`): the remembered root is checked before the
-    /// consent; the consent is owned by this window, captured now while it is active.
+    /// consent; the consent is owned by this window, captured now while it is active. The
+    /// documents stay locked until the restoration ends.
     pub(crate) fn workspace_restore(&mut self, cx: &mut Context<Self>) {
-        if self.explorer_disabled() || self.explorer.session.root().is_some() {
+        if self.explorer_disabled()
+            || self.documents_disabled()
+            || self.explorer.session.root().is_some()
+        {
             return;
         }
         let owner = crate::platform::active_window();
+        self.explorer.restoring = true;
+        self.explorer.restore_owner = owner;
+        self.document_sync_editing(cx);
         self.explorer_start(Op::RestoreCheck, After::Consent(owner), cx);
     }
 
@@ -571,6 +691,7 @@ impl Workbench {
         if spawned.is_err() {
             self.explorer.busy = false;
             self.explorer.consent_open = false;
+            self.workspace_restore_ended(cx);
             return;
         }
         let answer = cx
@@ -586,10 +707,43 @@ impl Workbench {
     fn explorer_consented(&mut self, answer: bool, project: Project, cx: &mut Context<Self>) {
         self.explorer.consent_open = false;
         if answer && self.explorer.closing == Closing::Open && !self.editing() {
-            self.explorer_start(Op::RestoreCommit(project), After::Done, cx);
+            self.explorer_start(Op::RestoreCommit(project), After::Restoring, cx);
         } else {
             self.explorer.busy = false;
+            self.workspace_restore_ended(cx);
             self.explorer_resume_close(cx);
+        }
+        cx.notify();
+    }
+
+    /// A restoration after the changed files' decisions: commit (`Some`) on the session its
+    /// reads left, or cancel (`None`: "Cancelar restauração", an expired restoration), which
+    /// revokes the new grant and keeps the remembered history.
+    pub(crate) fn explorer_restore_decided(
+        &mut self,
+        session: geppio_core::explorer::ExplorerSession,
+        mut held: Held,
+        kept: Option<explorer_fs::Restoring>,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer.consent_open = false;
+        match kept {
+            Some(kept) if self.explorer.closing == Closing::Open && !self.editing() => {
+                self.explorer_run(
+                    Op::RestoreFinish(Box::new(kept)),
+                    After::Restored,
+                    session,
+                    held,
+                    cx,
+                );
+            }
+            _ => {
+                self.explorer.session = explorer_fs::restore_canceled(&mut held);
+                self.explorer.held = Some(held);
+                self.explorer.busy = false;
+                self.workspace_restore_ended(cx);
+                self.explorer_resume_close(cx);
+            }
         }
         cx.notify();
     }
@@ -863,7 +1017,7 @@ impl Workbench {
     fn explorer_close_flow(&mut self, cx: &mut Context<Self>) -> bool {
         match self.explorer.closing {
             Closing::Done => return true,
-            Closing::Saving => return false,
+            Closing::Saving | Closing::Warning => return false,
             Closing::Open | Closing::Waiting => {}
         }
         // A started index write finishes before the window goes (bounded): a cut-off
@@ -874,14 +1028,13 @@ impl Workbench {
             return false;
         }
         // The operation in flight holds the grant: ask again when it ends.
-        let Some(held) = self.explorer.held.as_ref().filter(|_| !self.explorer.busy) else {
+        if self.explorer.held.is_none() || self.explorer.busy {
             self.explorer.closing = Closing::Waiting;
             self.explorer_close_deadline(cx);
             return false;
-        };
-        if self.explorer.session.root().is_none() || !held.memory.state.record.remember {
-            self.explorer.closing = Closing::Done;
-            return true;
+        }
+        if !self.close_save_needed() {
+            return self.explorer_close_finish(true, cx);
         }
         self.explorer.closing = Closing::Saving;
         self.explorer.form = None;
@@ -916,11 +1069,71 @@ impl Workbench {
                     this.explorer_close_deadline(cx);
                     return;
                 }
+                // The save did not end in time (or never started while it was needed): the
+                // memory was not updated, so the "Sessão local" warning shows like a failed
+                // save, together with an unconfirmed copy retirement.
+                let remembered =
+                    deadline_remembered(this.explorer.closing, this.close_save_needed());
+                if this.explorer_close_finish(remembered, cx) {
+                    this.explorer_close_window(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The project save of the window close ended (`remembered`), or there was none. As the
+    /// reference's close does, a save that was not confirmed (including missing files that no
+    /// longer fit in the eight remembered ones), a memory in error or copies whose
+    /// retirement was not confirmed show the "Sessão local" warning first; the window goes
+    /// when it is answered. Whether the window may close now.
+    fn explorer_close_finish(&mut self, remembered: bool, cx: &mut Context<Self>) -> bool {
+        // A late save after the deadline (or a second finish) never shows a second warning.
+        match self.explorer.closing {
+            Closing::Done => return true,
+            Closing::Warning => return false,
+            Closing::Open | Closing::Waiting | Closing::Saving => {}
+        }
+        let error = self
+            .explorer
+            .workspace
+            .as_ref()
+            .is_some_and(|status| status.error.is_some());
+        if !close_warns(remembered, error, self.explorer.profile_warning) {
+            self.explorer.closing = Closing::Done;
+            return true;
+        }
+        self.explorer.closing = Closing::Warning;
+        let owner = crate::platform::active_window();
+        cx.spawn(async move |this, cx| {
+            use geppio_core::document::recovery::controls;
+            let dialog = geppio_core::document::dialogs::MessageBox {
+                title: controls::PROFILE_TITLE,
+                message: controls::PROFILE_MESSAGE.to_owned(),
+                detail: controls::PROFILE_DETAIL.to_owned(),
+                buttons: &["OK"],
+                default: 0,
+                cancel: 0,
+                warning: true,
+            };
+            crate::document_view::ask(cx, owner, dialog).await;
+            let _ = this.update(cx, |this, cx| {
                 this.explorer.closing = Closing::Done;
                 this.explorer_close_window(cx);
             });
         })
         .detach();
+        false
+    }
+
+    /// Whether the window close saves the project: one is open and remembering is on.
+    fn close_save_needed(&self) -> bool {
+        self.explorer.session.root().is_some()
+            && self
+                .explorer
+                .workspace
+                .as_ref()
+                .is_some_and(|status| status.remember)
     }
 
     /// A close asked while an operation (or a Git index write) ran goes on once it ended.
@@ -1143,7 +1356,11 @@ impl Workbench {
                             .locked(!interactive)
                             .child(
                                 div()
-                                    .px(m.px(8.0))
+                                    .pl(m.px(8.0))
+                                    // One device pixel of the right padding absorbs the
+                                    // sub-pixel advance GPUI's shaping adds over Chromium's,
+                                    // so a line that just fits there (S80 at 125 %) fits here.
+                                    .pr(m.px(8.0) - m.device_px(1.0))
                                     .py(m.px(3.0))
                                     .flex()
                                     .flex_wrap()
@@ -1543,8 +1760,12 @@ impl Workbench {
                 serde_json::json!({
                     "remember": status.remember,
                     "recovery": status.recovery.as_ref().map(|r| r.name.as_str()),
+                    // The remembered tabs and drafts the popover counts (never a name).
+                    "tabs": status.recovery.as_ref().map(|r| r.tabs),
+                    "unsaved": status.recovery.as_ref().map(|r| r.unsaved),
                     "error": status.error.is_some(),
                     "notice": status.notice,
+                    "restoring": self.explorer.restoring,
                 })
             })
     }
@@ -1674,5 +1895,43 @@ impl Workbench {
                 .child(footer)
                 .into_any_element(),
         )
+    }
+}
+
+/// The reference's close warning (`!remembered || recovery error || copies error`).
+fn close_warns(remembered: bool, memory_error: bool, profile_warning: bool) -> bool {
+    !remembered || memory_error || profile_warning
+}
+
+/// At the close deadline: a save that was running, or one that was needed but never started
+/// (the close waited for another operation), did not update the memory.
+fn deadline_remembered(closing: Closing, save_needed: bool) -> bool {
+    closing == Closing::Waiting && !save_needed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_close_deadline_still_warns() {
+        // The deadline during the save, or while a needed save waited: the warning shows.
+        assert!(!deadline_remembered(Closing::Saving, true));
+        assert!(!deadline_remembered(Closing::Waiting, true));
+        assert!(close_warns(
+            deadline_remembered(Closing::Saving, true),
+            false,
+            false
+        ));
+        // Nothing to save and nothing unconfirmed: the window simply goes.
+        assert!(deadline_remembered(Closing::Waiting, false));
+        assert!(!close_warns(true, false, false));
+        // Copies whose retirement was not confirmed warn even without a save.
+        assert!(close_warns(
+            deadline_remembered(Closing::Waiting, false),
+            false,
+            true
+        ));
+        assert!(close_warns(true, true, false));
     }
 }

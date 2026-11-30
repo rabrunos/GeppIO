@@ -27,8 +27,12 @@ janela" with arrows, Shift, Enter and Escape, and a title drag). Queries run whe
 opens, on "Atualizar", after a confirmed index action and after an Explorer refresh or write or
 a document save, waiting for the Explorer, the documents and Edit; there is no watcher.
 "Comparação Git" is a read-only dialog with Monaco's diff colours in both themes; Escape closes
-it and focus returns to its row. Known differences: no syntax colouring and no horizontal
-scrolling in the comparison, and the project menu's reports window stays unavailable. Since
+it and focus returns to its row. The dialog is `min(1100px, 92vw)` wide; under Monaco's 900 px
+breakpoint the comparison is one inline editor (removed lines above inserted ones, both line
+numbers), as `useInlineViewWhenSpaceIsLimited` does. Long lines scroll sideways with a horizontal
+wheel or Shift+wheel, both editors together, with Monaco's 12 px slider while the pointer is over
+the comparison. The reference uses plaintext models, so there is no syntax colouring. The
+project menu's reports window stays unavailable. Since
 alpha.117 the window is one of the shared floating windows ([Search](search.md#native-host--alpha117)).
 
 ## First-parent history — alpha.67

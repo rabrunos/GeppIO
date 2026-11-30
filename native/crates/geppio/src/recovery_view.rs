@@ -23,7 +23,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use geppio_core::document::dialogs::MessageBox;
 use geppio_core::document::recovery::coordinator::{
     Captured, DraftRecovery, LiveDocument, Reconcile, RestoreTarget, Route, Step, Write, expired,
 };
@@ -548,31 +547,17 @@ impl Workbench {
     }
 
     /// The retirement for the window close ended (`timed_out`: its deadline passed first).
-    /// A recovery error, or an outcome still unknown, warns that copies may stay in the
-    /// profile (the reference's "Sessão local"); then the close goes on.
+    /// A recovery error, or an outcome still unknown, makes the close warn that copies may
+    /// stay in the profile (the reference's "Sessão local", shown once after the project
+    /// save: [`Workbench::explorer_close_finish`]); then the close goes on.
     fn recovery_close_retired(&mut self, timed_out: bool, cx: &mut Context<Self>) {
         let Some(warn) = self.documents.recovery.close_retired(timed_out) else {
             return;
         };
         if warn {
-            let owner = crate::platform::active_window();
-            cx.spawn(async move |this, cx| {
-                let dialog = MessageBox {
-                    title: controls::PROFILE_TITLE,
-                    message: controls::PROFILE_MESSAGE.to_owned(),
-                    detail: controls::PROFILE_DETAIL.to_owned(),
-                    buttons: &["OK"],
-                    default: 0,
-                    cancel: 0,
-                    warning: true,
-                };
-                ask(cx, owner, dialog).await;
-                let _ = this.update(cx, |this, cx| this.recovery_close_resume(cx));
-            })
-            .detach();
-        } else {
-            self.recovery_close_resume(cx);
+            self.explorer.profile_warning = true;
         }
+        self.recovery_close_resume(cx);
     }
 
     fn recovery_close_resume(&mut self, cx: &mut Context<Self>) {

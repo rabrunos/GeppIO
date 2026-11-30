@@ -18,8 +18,8 @@
 //! - The groups, their tab order, the focused group, the split and the pins are
 //!   `geppio_core::document::groups` ([`EditorGroups`]); the session's decisions (focus,
 //!   close an occurrence or release the document, bulk closes, send, merge) are its
-//!   `plan_*`/`apply_*` pairs. The arrangement lives in memory only: the native host does
-//!   not remember documents yet.
+//!   `plan_*`/`apply_*` pairs. The project remembers the arrangement with the documents
+//!   ([`crate::workspace_view`]).
 //! - Draft recovery copies are [`crate::recovery_view`]; a save, reload, release or the
 //!   window close retires the copies it resolved.
 //! - Paths stay in the host's evidence map; the registry, the UI and the trace see names.
@@ -72,7 +72,7 @@ const UNSAVED_MARK: &str = "Alterações não salvas";
 pub struct DocumentUi {
     pub registry: Registry,
     /// The host side of each file document: its path and disk witness.
-    evidence: HashMap<DocumentId, Evidence>,
+    pub(crate) evidence: HashMap<DocumentId, Evidence>,
     /// Each group's view of a document (by [`Side::index`]). An open document keeps at least
     /// one view; a document both groups show has two views of the same model.
     views: HashMap<DocumentId, [Option<Entity<CodeEditor>>; 2]>,
@@ -156,12 +156,12 @@ impl DocumentUi {
     }
 
     /// `id`'s view in `side`.
-    fn view(&self, id: DocumentId, side: Side) -> Option<&Entity<CodeEditor>> {
+    pub(crate) fn view(&self, id: DocumentId, side: Side) -> Option<&Entity<CodeEditor>> {
         self.views.get(&id).and_then(|v| v[side.index()].as_ref())
     }
 
     /// Any view of `id` (they share the text, the history and the editing mode).
-    fn any_view(&self, id: DocumentId) -> Option<&Entity<CodeEditor>> {
+    pub(crate) fn any_view(&self, id: DocumentId) -> Option<&Entity<CodeEditor>> {
         self.views.get(&id).and_then(|v| v.iter().flatten().next())
     }
 
@@ -541,6 +541,8 @@ impl Workbench {
             || self.window_closing()
             || self.explorer_writing()
             || self.git.index_writing()
+            // A restoration runs (the reference's one `busy` across documents and projects).
+            || self.explorer.restoring
     }
 
     /// An Explorer write is running (`busy` is one flag in the reference): no document may
@@ -668,6 +670,24 @@ impl Workbench {
                 });
             }
         }
+        // Only the focused group's view accepts edits (Monaco's `readOnly` of the other
+        // pane, `monaco.ts`); that view stays selectable, scrollable and copyable.
+        let active = self.documents.groups.active;
+        let views: Vec<(bool, Entity<CodeEditor>)> = self
+            .documents
+            .views
+            .values()
+            .flat_map(|slots| {
+                Side::BOTH
+                    .into_iter()
+                    .filter_map(move |side| Some((side != active, slots[side.index()].clone()?)))
+            })
+            .collect();
+        for (read_only, editor) in views {
+            if editor.read(cx).read_only() != read_only {
+                editor.update(cx, |e, cx| e.set_read_only(read_only, cx));
+            }
+        }
     }
 
     /// A view of document `id`: a new model, or another view of `source`'s model.
@@ -780,6 +800,8 @@ impl Workbench {
         {
             self.document_change(id, editor, change, cx);
         }
+        // The remembered view follows (coalesced, `scheduleRemember`).
+        self.workspace_schedule_remember(cx);
         cx.notify();
     }
 
@@ -902,6 +924,7 @@ impl Workbench {
     /// The drafts, the tabs or the disk state changed: the recovery side observes them.
     pub(crate) fn documents_changed(&mut self, cx: &mut Context<Self>) {
         self.recovery_observe(cx);
+        self.workspace_schedule_remember(cx);
     }
 
     // ---- the session's view (`view(id)`) -------------------------------------------------
@@ -1394,7 +1417,8 @@ impl Workbench {
                 this.document_end(cx);
                 if opened && standalone {
                     if this.explorer.session.root().is_some() {
-                        this.release_project(cx);
+                        let standalone = this.documents.registry.active_id();
+                        this.release_project_excluding(standalone, cx);
                     }
                     if this.menu == Some(crate::panels::Menu::Workspace) {
                         this.set_menu(None, None, None, cx);
@@ -1415,13 +1439,14 @@ impl Workbench {
         self.explorer_open_file(id, cx);
     }
 
-    /// The Explorer's open ended (on the UI thread, with its result).
+    /// The Explorer's open ended (on the UI thread, with its result). Whether the file is
+    /// now the active document.
     pub(crate) fn document_explorer_opened(
         &mut self,
         node: NodeId,
         result: Result<(Opened, Vec<String>), (Option<DocumentError>, String)>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let root = self.explorer.session.root().map(|r| r.id.0);
         // A refusal shows in the editor's feedback; the Explorer keeps no error of its own
         // (the reference passes the active tab's error, which an open refusal never sets).
@@ -1439,10 +1464,12 @@ impl Workbench {
                 Err(None)
             }
         };
+        let opened = outcome.is_ok();
         self.explorer
             .session
             .open(node, geppio_core::explorer::NodeKind::File, |_, _| outcome);
         self.document_end(cx);
+        opened
     }
 
     /// Takes an opened file into the registry (`select`): a file already open activates its
@@ -2549,10 +2576,12 @@ impl Workbench {
         if narrow {
             return area.child(self.document_group(active, disabled, m, t, cx).flex_1());
         }
+        // Chromium rounds a half-pixel divider edge up where GPUI snaps it down.
+        let first = geometry.first as f32;
         let left = self
             .document_group(Side::Left, disabled, m, t, cx)
             .flex_none()
-            .w(m.px(geometry.first as f32));
+            .w(m.px(first) + m.half_pixel_nudge(first));
         let right = self
             .document_group(Side::Right, disabled, m, t, cx)
             .flex_1();
@@ -3071,6 +3100,11 @@ impl Workbench {
                 "selected": [name(&g.sides[0].selected), name(&g.sides[1].selected)],
                 "pinned": documents.names(g.pinned()),
                 "ratio": g.ratio,
+                "readOnly": Side::BOTH.map(|side| g
+                    .group(side)
+                    .selected
+                    .and_then(|id| documents.view(id, side))
+                    .map(|e| e.read(cx).read_only())),
             },
             "find": editor.as_ref().map(|e| if e.is_find_open() { "open" } else { "closed" }),
             // Whether the active view can undo (a replacement or reload resets the history).
@@ -3083,6 +3117,18 @@ impl Workbench {
             "selection": editor.as_ref().map(|e| {
                 let (anchor, head) = e.selection_utf16();
                 [anchor, head]
+            }),
+            "editor": editor.as_ref().map(|e| serde_json::json!({
+                "selections": e.selections().len(),
+                "folded": e.folded_lines(),
+                "readOnly": e.read_only(),
+                "readOnlyMessage": e.is_read_only_message_shown(),
+                "findInputs": e.find_inputs(),
+            })),
+            // The focused view's scroll offset (left, top) in CSS px, whole pixels.
+            "scroll": editor.as_ref().map(|e| {
+                let (left, top) = e.scroll_offset();
+                [left.round(), top.round()]
             }),
             "status": {
                 "state": state.label(),
@@ -3225,7 +3271,19 @@ mod tests {
             },
             size: bytes.len() as u64,
             bytes: bytes.to_vec(),
+            fingerprint: crate::platform::sha256_hex(bytes),
         }
+    }
+
+    #[test]
+    fn the_fingerprint_never_decides_evidence_equality() {
+        let held = evidence(7, 100, b"valor");
+        let refused = Evidence {
+            fingerprint: None,
+            ..held.clone()
+        };
+        assert_eq!(held, refused);
+        assert_ne!(held, evidence(7, 100, b"outro"));
     }
 
     #[test]

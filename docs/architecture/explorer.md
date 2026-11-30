@@ -149,7 +149,9 @@ a `RootDirectory` there (`ERROR_INVALID_PARAMETER`), so the destination is the h
 path plus the bare name, and afterwards the renamed handle must sit under the held folder's
 current name, or the outcome is unconfirmed. The PowerShell helper is not ported (an intentional internal
 difference); its "denied" message is kept verbatim. A confirmed new file takes the tree focus
-instead of opening. A write whose destination or parent is an open document's file refuses
+and opens in the editor through the grant, as the reference's `mutate` does; when the editor is
+busy or the read is refused, the notice adds "O arquivo não foi aberto." and why. A write whose
+destination or parent is an open document's file, or touches a remembered project file, refuses
 with the reference's "vínculo ativo" message. Renaming an open document's file is the rename
 binding: the document follows its file to the new name ([Documents](documents.md)). A file
 row's click or Enter opens the file in the native editor through the grant: the read is bound to

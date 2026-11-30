@@ -84,8 +84,7 @@ are not certified. Existing document replacement ACL/ADS/metadata limits still a
 
 ## Native host (GPUI)
 
-The native host remembers the project root only (open documents are not remembered yet, so
-`files` stays empty).
+The native host remembers the project and its documents as the reference does.
 `workspace-session.v1.json` lives in the native profile beside `workbench.json`, never in
 Electron's `%APPDATA%\geppio`. `geppio-core` (`workspace.rs`) holds the schema, the strict
 validator, the serializer and the popover status; `tools/native-fixtures.ts` replays the
@@ -93,12 +92,53 @@ reference `parseWorkspaceRecord` (`fixtures/workspace.json`). The validator acce
 reference schema, but refuses a non-drive project path as damaged metadata (the reference
 refuses it later, at restoration). `native/crates/geppio/src/workspace_fs.rs` keeps the
 reference's read and write sequence. The write witness is the identity key plus the bytes
-already held, so no digest is needed. A hard-linked or linked session file is refused.
+already held. A hard-linked or linked session file is refused.
 
-Startup reads the status only. Opening a folder and "Fechar pasta"/"Fechar projeto"
-remember the root; the closed notice appears in the popover status line, as in the
-reference. The window close saves first through the `close_requested` seam, off the UI
-thread, then closes without a dialog. Restoration checks the identity chain before the
+The record is built from the window's documents (`WorkspaceRecord::of_tabs`, the reference's
+`record`): up to eight project files by their names below the root, the SHA-256 of their
+confirmed bytes, the active file, the dirty marks, the chosen languages, the primary selection
+(UTF-16 offsets of the LF model) and the scroll (whole CSS px), and the two-group arrangement.
+Untitled documents, files outside the root and `.git` names are left out; a standalone file the
+project closes for is excluded. The SHA-256 is Windows CNG (`BCryptOpenAlgorithmProvider`,
+`BCryptHash`, `BCryptCloseAlgorithmProvider` in `platform.rs`, the D1a-1 decision), computed
+once when a file is read (`Evidence.fingerprint`). Files a restoration could not open stay
+remembered (`Missing`, `retainMissing`) until they open again, the preference is turned off or
+the memory is forgotten; when they and the open files exceed eight, the previous record stays
+and the notice reports it. A candidate the schema would refuse is not written and never puts
+the file in error. `tools/native-fixtures.ts` replays the reference's `record` (with
+`retainMissing`) and the end of `restore` into `fixtures/workspace.json`.
+
+The memory is shared by the Explorer's operations and a coalesced remember behind one lock
+that only background threads take. An editor change or selection schedules a remember 600 ms
+later and a 1.5 s tick schedules one too (the scroll has no event); an unchanged state (kept
+as a digest, never as paths) is not written again. A remember runs only while no Explorer
+operation holds the grant, no document operation, restoration, Edit or window close runs, and
+is dropped when an Explorer operation started after it captured the documents (that one,
+the window close's save included, writes its own newer record). Opening a folder, "Fechar
+pasta"/"Fechar projeto", the preference and the window close write the current documents too.
+The remembered files of the open project are bound for Explorer writes like open documents
+(`hasFileBinding`): no create, rename or folder may touch them.
+
+"Restaurar projeto anterior" is disabled while a document is open, with the reference's note.
+After the consent (which shows the remembered drafts' count) the root is checked and selected
+again, each remembered file is resolved under it through the Explorer's listing checks
+(`DirectoryStore::resolve_file`: exact name, else a unique case-folded one; folders, then a
+file) and read through the grant's frozen chain (`Binding::Granted`). Each changed file asks
+"Abrir versão atual" / "Ignorar arquivo" / "Cancelar restauração" (Cancel by default) in
+remembered order; Cancel revokes the new grant and keeps the record. The kept files are read
+again and must be exactly what the first read saw, else they count as missing (as does a file
+the registry's limits would refuse); a file renamed only in case is the same remembered file. The files open
+with the remembered arrangement (an empty focused group hands the focus to the other one); the
+language, selection and scroll come back only for unchanged clean files; the notice is the
+reference's. The documents stay locked from the check to the commit. Nothing is written into
+the project, and the trace sees only counts.
+
+Startup reads the status only; the closed notice appears in the popover status line, as in
+the reference. The window close saves first through the `close_requested` seam, off the UI
+thread, with the drafts resolved (every dirty mark cleared). As in the reference, a save that
+was not confirmed, a memory in error or draft copies whose retirement was not confirmed show
+the "Sessão local" warning once before the window goes; so does the five-second close
+deadline when the save had not ended. Restoration checks the identity chain before the
 consent and again after it. The consent is a native `TaskDialogIndirect` in `platform.rs`.
 It uses the reference's title, text and buttons, with "Cancelar" as the default and Escape
 answer. It runs on its own thread, owned by the window that was active when the action

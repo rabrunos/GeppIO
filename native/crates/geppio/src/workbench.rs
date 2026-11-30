@@ -821,8 +821,10 @@ impl Workbench {
     }
 
     /// The default menu's accelerators the reference keeps (View: Actual Size, Zoom In,
-    /// Zoom Out, Toggle Full Screen; Window: Minimize, Close). Reload and the developer tools
-    /// are left out on purpose. Returns whether the key was one of them.
+    /// Zoom Out, Toggle Full Screen; Window: Minimize, Close), with Electron's exact
+    /// modifiers (Zoom In is Ctrl+Plus: Ctrl+Shift+=; Ctrl+= alone does nothing). Reload and
+    /// the developer tools are left out on purpose. Inside the terminal only the zoom keys
+    /// arrive here (xterm takes F11, Ctrl+M and Ctrl+W). Returns whether the key was one.
     fn menu_accelerator(
         &mut self,
         event: &KeyDownEvent,
@@ -832,10 +834,17 @@ impl Workbench {
         let k = &event.keystroke;
         let ctrl = (k.modifiers.control || k.modifiers.platform) && !k.modifiers.alt;
         let level = self.prefs.zoom_level;
+        let mods = geppio_core::terminal::keys::Mods {
+            shift: k.modifiers.shift,
+            ctrl: k.modifiers.control,
+            alt: k.modifiers.alt,
+            meta: k.modifiers.platform,
+        };
+        let step = geppio_core::terminal::keys::zoom_accelerator(&k.key, mods);
         let zoom = match (k.key.as_str(), ctrl) {
-            ("0", true) => Some(0.0),
-            ("=" | "+", true) => Some(crate::prefs::zoom_step(level, 0.5)),
-            ("-", true) => Some(crate::prefs::zoom_step(level, -0.5)),
+            _ if step == Some(0) => Some(0.0),
+            _ if step == Some(1) => Some(crate::prefs::zoom_step(level, 0.5)),
+            _ if step == Some(-1) => Some(crate::prefs::zoom_step(level, -0.5)),
             ("f11", false) if !k.modifiers.shift => {
                 window.toggle_fullscreen();
                 return true;
@@ -2016,8 +2025,11 @@ impl Render for Workbench {
         };
         // The Code panel renders once: in the floating Sidebar while it is presented, else
         // in the docked one.
+        // The Sidebar's 15px left padding and its 15px scrollbar gutter, which Chromium sizes
+        // in whole device pixels (18 at 125%, so the port is 0.6px wider there).
+        let gutter = (15.0 * m.device()).floor() / m.device();
         let docked_port = (
-            self.regions.shown_sidebar_width() as f32 - 30.0,
+            self.regions.shown_sidebar_width() as f32 - 15.0 - gutter,
             (s.sidebar_clip.h - 50.0 - 18.0) as f32,
         );
         let (mut docked_code, mut floating_code) = (None, None);
