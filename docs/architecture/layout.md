@@ -1,5 +1,43 @@
 # Region-aware continuous widget geometry
 
+## Board API — Issue #76 step 3
+
+The native widget engine is the GeppUI Board (crate `geppui-board`, `native/crates/geppui/board`). It has no dependencies, forbids unsafe code and knows nothing about GeppIO. A consumer defines its own areas through it; GeppIO is one consumer.
+
+- **`Board`:** a consumer's set of areas, by consumer identity.
+- **`Area`:** an `Arrangement` (`Free`, `VerticalStack` or `HorizontalStack`) plus per-area parameters:
+  - gap, inset and scroll axis;
+  - a widget budget (default 16);
+  - an acceptance rule: a consumer predicate that returns the reason it refuses a widget.
+- **`Widget`:** a consumer identity, minimum and maximum size, the axes whose edges may resize, and consumer data the acceptance rule may read. A stack fits its widgets across: a vertical stack's widgets take the surface width, a horizontal stack's widgets the surface height.
+- **`Features`:** each area turns on alignment guides, reflow, snapping and horizontal expansion.
+  - With reflow off, a request is accepted only when it fits among neighbours that never move.
+  - With snapping off, there is no alignment.
+  - With guides off, a snap reports no guide lines.
+  - Horizontal expansion makes an expanded surface horizontally unbounded.
+- **Calculation:** clearance, validity, candidates, bounded reflow, alignment, viewport projection and transfers between areas. A refused transfer returns a `Refusal`: the rule's reason, `Full`, `TooSmall`, `Invalid` or `Blocked`.
+- **Edit transactions:** `History` and `Transaction` work over a `Document` type the consumer supplies:
+  - the committed document, the draft and the Cancel checkpoint;
+  - undo/redo per whole intention, where one pointer gesture is one intention.
+
+  A `Pickup` solves every preview frame from the gesture's starting scene, so a pointer that returns to its origin restores that scene exactly.
+
+GeppIO configures its regions in `geppio_core::layout::regions`:
+
+| Region | Arrangement | Inset (x, y) | Scroll axis | Horizontal expansion |
+| --- | --- | --- | --- | --- |
+| Main | `Free` | 11, 9 | both | available (the Settings option) |
+| Sidebar | `VerticalStack` | 15, 9 | vertical | no |
+| Bottom | `HorizontalStack` | 12, 10, the border included | none | no |
+
+- Every region uses the 10 px gap and the 16-widget budget.
+- A region accepts a widget whose declaration lists it.
+- `geppio_core::layout` and `freeform` keep their names as thin wrappers, so the differential outputs are unchanged.
+- The edit session uses the board's history and frame solver.
+- Bars, compositions, presentations, slots, the catalog and the `geppio:workbench:v1` format stay in GeppIO.
+- So do the edit session's persistence rules: the compare-and-swap store, recovery and normalization.
+- Drawing and gestures move into a GeppUI component in step 4.
+
 ## Editor regional presentations — alpha.41 / Issue #48
 
 Direct Explorer and Terminal panels use `regionViewport` from the same `useSurfaces`

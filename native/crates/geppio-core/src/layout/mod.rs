@@ -1,14 +1,16 @@
 //! GeppIO's continuous CSS-pixel widget layout, ported from `src/geppio-runtime/src/layout/`:
 //! constraints, clearance, candidate rectangles, bounded reflow and alignment. The
 //! calculation itself is the region-free GeppUI Board ([`geppui_board`]); this module adds
-//! the three regions and solves each one as a board area (Main free, Sidebar a vertical
-//! stack, Bottom a horizontal stack). Every operation repeats the reference's f64
-//! arithmetic in the same order.
+//! the three regions, configures each one as an area of a board ([`regions`]: Main free and
+//! expandable, Sidebar a vertical stack, Bottom a horizontal stack) and solves each region
+//! as that area. Every operation repeats the reference's f64 arithmetic in the same order.
 #![warn(missing_docs)]
 pub mod alignment;
-mod area;
+pub(crate) mod area;
+pub mod frame;
 pub mod geometry;
 pub mod reflow;
+pub mod regions;
 pub mod types;
 
 pub use alignment::{
@@ -16,6 +18,7 @@ pub use alignment::{
     AlignmentLocks, GuideKind, aligned_gesture, aligned_move, alignment_candidates,
     resolve_alignment,
 };
+pub use frame::{FrameSolution, Pointer, solve_frame};
 pub use geometry::{
     EPSILON, allows_resize, candidate, clamp, collides, distance, same, settle_placements,
     too_close, valid_layout, valid_rect,
@@ -23,13 +26,18 @@ pub use geometry::{
 pub use reflow::{BlockReason, Budget, ReflowResult, Status, reflow};
 pub use types::*;
 
-/// Shared policy constants (`policy.ts`): the board's limits plus GeppIO's own.
+/// Shared policy constants (`policy.ts`): the board's limits plus GeppIO's own values,
+/// which [`regions`] passes to the areas.
 pub mod policy {
     use super::area;
     use super::types::{Size, Surface};
 
-    pub use geppui_board::policy::{GAP, MAX_COORDINATE, MAX_LOCAL_TRAVEL, MAX_WIDGETS};
+    pub use geppui_board::policy::{MAX_COORDINATE, MAX_LOCAL_TRAVEL};
 
+    /// Clearance between widgets on a separating axis, in every region.
+    pub const GAP: f64 = 10.0;
+    /// Widget cap per document and per region.
+    pub const MAX_WIDGETS: usize = 16;
     /// Sidebar inner inset.
     pub const INSET: f64 = 15.0;
     /// Individual dimension cap.

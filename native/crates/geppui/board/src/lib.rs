@@ -1,43 +1,68 @@
 //! GeppUI Board: the pure Rust layout calculation of a board of widgets in CSS pixels.
 //!
-//! An area holds placed widget frames and has an [`Arrangement`]: free placement on both
-//! axes, a vertical stack or a horizontal stack. The board computes clearance, validity,
-//! candidate rectangles, bounded reflow and alignment guides for one area at a time. It
-//! knows nothing about the host's areas, persistence or presentation: the host maps its own
-//! areas onto arrangements and marks which placements and constraints belong to the area
-//! being solved.
+//! A consumer defines a [`Board`] of [`Area`]s. Each area has a consumer identity, an
+//! [`Arrangement`] (free placement on both axes, a vertical stack or a horizontal stack) and
+//! its own parameters: gap, inset, scroll axis, widget budget, an acceptance rule and the
+//! [`Features`] it turns on (alignment guides, reflow, snapping, horizontal expansion).
+//! [`Widget`]s declare their minimum and maximum size and the edges that may resize. The
+//! board computes, for one area at a time, clearance, validity, candidate rectangles,
+//! bounded reflow, alignment guides, viewport projection and transfers between areas, and it
+//! keeps widget-level edit transactions over a document the consumer supplies. It knows
+//! nothing about the consumer's persistence or presentation.
 //!
 //! The calculation is a port of the TypeScript reference layout engine
-//! (`src/geppio-runtime/src/layout/`). Every operation repeats the reference's f64
-//! arithmetic in the same order, so outputs are identical.
+//! (`src/geppio-runtime/src/layout/`) and of its freeform adapters. Every operation repeats
+//! the reference's f64 arithmetic in the same order, so outputs are identical.
 //!
-//! - [`types`]: sizes, rectangles, axes, gestures, placements, surfaces and constraints.
+//! - [`area`]: [`Board`], [`Area`], [`Widget`], [`Features`], [`Inset`], [`ScrollAxis`] and
+//!   [`Refusal`].
+//! - [`types`]: sizes, rectangles, axes, gestures, placements, surfaces, rules and
+//!   constraints.
 //! - [`geometry`]: clearance, validity, candidate rectangles and settlement.
-//! - [`reflow`](mod@reflow): the bounded continuous reflow.
+//! - [`reflow`](mod@reflow): the bounded continuous reflow, and [`place`] without reflow.
 //! - [`alignment`]: edge, center and spacing alignment with hysteresis.
-//! - [`policy`]: shared limits.
+//! - [`projection`]: stable viewport projection of an area's stored placements.
+//! - [`transfer`](mod@transfer): a widget arriving in another area.
+//! - [`pickup`]: a picked-up widget and the frames of its gesture.
+//! - [`history`] and [`transaction`]: whole-intention undo/redo and the edit transaction
+//!   (committed, draft, checkpoint, gestures) over a consumer [`Document`].
+//! - [`policy`]: shared limits and the defaults of per-area parameters.
 //! - [`js`] and [`number`]: the ECMAScript numeric and string semantics the port relies on.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod alignment;
+pub mod area;
 pub mod geometry;
+pub mod history;
 pub mod js;
 pub mod number;
+pub mod pickup;
 pub mod policy;
+pub mod projection;
 pub mod reflow;
+pub mod transaction;
+pub mod transfer;
 pub mod types;
 
 pub use alignment::{
     ALIGNMENT_ENTER, ALIGNMENT_EXIT, AlignedGesture, AlignmentCandidate, AlignmentGuide,
     AlignmentLocks, GuideKind, aligned_gesture, aligned_move, alignment_candidates,
-    resolve_alignment,
+    alignment_candidates_with_gap, resolve_alignment, resolve_alignment_with_gap,
+};
+pub use area::{
+    Acceptance, Area, Board, Features, Inset, Refusal, ScrollAxis, Sizing, Widget, fit,
 };
 pub use geometry::{
     EPSILON, allows_resize, candidate, clamp, collides, distance, same, settle_placements,
     too_close, valid_layout, valid_rect,
 };
-pub use reflow::{BlockReason, Budget, ReflowResult, Status, reflow};
+pub use history::{Document, History};
+pub use pickup::{FrameSolution, Pickup, Pointer, solve_frame};
+pub use projection::{Projection, project};
+pub use reflow::{BlockReason, Budget, ReflowResult, Status, place, reflow};
+pub use transaction::{Transaction, TransactionError};
+pub use transfer::transfer;
 pub use types::*;
 
 #[cfg(test)]

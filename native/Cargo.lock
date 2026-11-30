@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "geppio"
-version = "0.1.0-alpha.119"
+version = "0.1.0-alpha.120"
 dependencies = [
  "alacritty_terminal",
  "geppio-core",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "geppio-core"
-version = "0.1.0-alpha.119"
+version = "0.1.0-alpha.120"
 dependencies = [
  "geppui-board",
  "regex",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "geppui"
-version = "0.1.0-alpha.119"
+version = "0.1.0-alpha.120"
 dependencies = [
  "geppui-board",
  "gpui",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "geppui-board"
-version = "0.1.0-alpha.119"
+version = "0.1.0-alpha.120"
 
 [[package]]
 name = "getrandom"

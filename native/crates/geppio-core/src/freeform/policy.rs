@@ -1,8 +1,9 @@
 //! Region policy and the bundled fixture constraints (`freeform/policy.ts`).
 use super::schema::Layout;
-use crate::js;
 use crate::layout::policy::MAX_SIZE;
-use crate::layout::{Constraint, Constraints, PerRegion, Placement, Region, Size, Surface};
+use crate::layout::{
+    Constraint, Constraints, PerRegion, Placement, Region, Size, Surface, regions,
+};
 
 /// Storage key of the preserved alpha.12 freeform document.
 pub const FREEFORM_KEY: &str = "geppio:layout:freeform:v1";
@@ -98,38 +99,23 @@ pub fn constraint_in_region(constraint: &Constraint, region: Region) -> Constrai
     }
 }
 
-/// Constraints as a surface's solver sees them: Sidebar width and Bottom height follow the
-/// surface and are not resizable (`constraintsFor`).
+/// Constraints as a surface's solver sees them: the region's responsive minimum, then the
+/// region's arrangement fits them, so Sidebar width and Bottom height follow the surface and
+/// are not resizable (`constraintsFor`, [`geppui_board::fit`]).
 pub fn constraints_for(surface: &Surface, constraints: &Constraints) -> Constraints {
+    let arrangement = regions::arrangement(surface.region);
     constraints.map(|declared| {
         let c = constraint_in_region(declared, surface.region);
+        let (min, max, (resize_x, resize_y)) = geppui_board::fit(
+            arrangement,
+            surface.size(),
+            (c.min, c.max, (c.resize_x, c.resize_y)),
+        );
         Constraint {
-            min: Size::new(
-                if surface.region == Region::Sidebar {
-                    js::max(c.min.width, surface.width)
-                } else {
-                    c.min.width
-                },
-                if surface.region == Region::Bottom {
-                    js::max(c.min.height, surface.height)
-                } else {
-                    c.min.height
-                },
-            ),
-            max: Size::new(
-                if surface.region == Region::Sidebar {
-                    surface.width
-                } else {
-                    c.max.width
-                },
-                if surface.region == Region::Bottom {
-                    surface.height
-                } else {
-                    c.max.height
-                },
-            ),
-            resize_x: c.resize_x && surface.region != Region::Sidebar,
-            resize_y: c.resize_y && surface.region != Region::Bottom,
+            min,
+            max,
+            resize_x,
+            resize_y,
             ..c
         }
     })

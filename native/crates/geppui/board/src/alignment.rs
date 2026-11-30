@@ -1,11 +1,11 @@
 //! Edge, center and spacing alignment with hysteresis (`alignment.ts`). Geometry only:
 //! group membership, presentation and pointer state stay outside.
-use crate::geometry::{collides, same, valid_rect};
+use crate::geometry::{same, too_close, valid_rect};
 use crate::js;
 use crate::number::js_number;
-use crate::policy::GAP;
+use crate::policy::DEFAULT_GAP;
 use crate::reflow::{Budget, ReflowResult, Status, reflow};
-use crate::types::{Arrangement, Axis, Bounds, Constraints, Gesture, Placement, Surface};
+use crate::types::{Arrangement, Axis, Bounds, Constraints, Gesture, Placement, Size, Surface};
 
 /// A candidate snaps when its delta is at most this many pixels.
 pub const ALIGNMENT_ENTER: f64 = 7.0;
@@ -114,12 +114,25 @@ fn point(p: &Bounds, axis: Axis, fraction: f64) -> f64 {
     p.start(axis) + p.extent(axis) * fraction
 }
 
-/// Every alignment candidate of `rect` against `peers` on `axes`.
+/// Every alignment candidate of `rect` against `peers` on `axes`, with spacing candidates
+/// at the default gap ([`DEFAULT_GAP`]).
 pub fn alignment_candidates(
     rect: &Bounds,
     peers: &[Placement],
     kind: Gesture,
     axes: &[Axis],
+) -> Vec<AlignmentCandidate> {
+    alignment_candidates_with_gap(rect, peers, kind, axes, DEFAULT_GAP)
+}
+
+/// Every alignment candidate of `rect` against `peers` on `axes`; spacing candidates keep
+/// `gap` from the peer.
+pub fn alignment_candidates_with_gap(
+    rect: &Bounds,
+    peers: &[Placement],
+    kind: Gesture,
+    axes: &[Axis],
+    gap: f64,
 ) -> Vec<AlignmentCandidate> {
     let mut pairs: Vec<(f64, f64, f64)> = vec![
         (0.0, 0.0, 0.0),
@@ -127,8 +140,8 @@ pub fn alignment_candidates(
         (0.5, 0.5, 0.0),
         (0.0, 1.0, 0.0),
         (1.0, 0.0, 0.0),
-        (0.0, 1.0, GAP),
-        (1.0, 0.0, -GAP),
+        (0.0, 1.0, gap),
+        (1.0, 0.0, -gap),
     ];
     let moving = kind == Gesture::Move;
     if !moving {
@@ -196,7 +209,7 @@ fn apply_delta(rect: &Bounds, candidate: &AlignmentCandidate, kind: Gesture) -> 
 
 /// Chooses at most one candidate per axis: a held lock within [`ALIGNMENT_EXIT`], else the
 /// nearest entering candidate within [`ALIGNMENT_ENTER`]. Returns the snapped rectangle,
-/// the new locks and the chosen candidates.
+/// the new locks and the chosen candidates. Uses the default gap ([`DEFAULT_GAP`]).
 pub fn resolve_alignment(
     rect: &Bounds,
     peers: &[Placement],
@@ -204,18 +217,36 @@ pub fn resolve_alignment(
     kind: Gesture,
     axes: &[Axis],
 ) -> (Bounds, AlignmentLocks, Vec<AlignmentCandidate>) {
+    resolve_alignment_with_gap(rect, peers, previous, kind, axes, DEFAULT_GAP)
+}
+
+/// [`resolve_alignment`] with an area's own gap for spacing candidates and clearance.
+pub fn resolve_alignment_with_gap(
+    rect: &Bounds,
+    peers: &[Placement],
+    previous: &AlignmentLocks,
+    kind: Gesture,
+    axes: &[Axis],
+    gap: f64,
+) -> (Bounds, AlignmentLocks, Vec<AlignmentCandidate>) {
+    let clearance = Size::new(gap, gap);
     // A candidate must keep clearance from its own anchor: a held opposite edge cannot
     // turn a normal gap into zero-gap contact and mask a nearby compatible edge.
-    let candidates: Vec<AlignmentCandidate> = alignment_candidates(rect, peers, kind, axes)
-        .into_iter()
-        .filter(|candidate| {
-            let peer = peers
-                .iter()
-                .find(|peer| peer.id == candidate.peer)
-                .expect("candidates come from peers");
-            !collides(&apply_delta(rect, candidate, kind), &peer.bounds())
-        })
-        .collect();
+    let candidates: Vec<AlignmentCandidate> =
+        alignment_candidates_with_gap(rect, peers, kind, axes, gap)
+            .into_iter()
+            .filter(|candidate| {
+                let peer = peers
+                    .iter()
+                    .find(|peer| peer.id == candidate.peer)
+                    .expect("candidates come from peers");
+                !too_close(
+                    &apply_delta(rect, candidate, kind),
+                    &peer.bounds(),
+                    clearance,
+                )
+            })
+            .collect();
     let mut locks = AlignmentLocks::default();
     let mut chosen: Vec<AlignmentCandidate> = Vec::new();
     for axis in [Axis::X, Axis::Y] {
@@ -280,7 +311,30 @@ pub fn aligned_gesture(
     previous: &AlignmentLocks,
     budget: Budget,
 ) -> AlignedGesture {
-    let ordinary = reflow(source, id, requested, surface, cs, kind, budget);
+    aligned_with(
+        source, id, requested, surface, cs, kind, previous, budget, reflow,
+    )
+}
+
+/// The solver of one request: [`reflow`], or [`place`](crate::reflow::place) when an area
+/// turns reflow off.
+pub(crate) type Solver =
+    fn(&[Placement], &str, Bounds, &Surface, &Constraints, Gesture, Budget) -> ReflowResult;
+
+/// [`aligned_gesture`] over any solver.
+#[allow(clippy::too_many_arguments)] // `aligned_gesture` plus its solver.
+pub(crate) fn aligned_with(
+    source: &[Placement],
+    id: &str,
+    requested: Bounds,
+    surface: &Surface,
+    cs: &Constraints,
+    kind: Gesture,
+    previous: &AlignmentLocks,
+    budget: Budget,
+    solve: Solver,
+) -> AlignedGesture {
+    let ordinary = solve(source, id, requested, surface, cs, kind, budget);
     if kind != Gesture::Move
         && source
             .iter()
@@ -312,7 +366,8 @@ pub fn aligned_gesture(
         })
         .collect();
     let peers: Vec<Placement> = source.iter().filter(|p| p.id != id).cloned().collect();
-    let (_, _, proposal) = resolve_alignment(&requested, &peers, previous, kind, &axes);
+    let (_, _, proposal) =
+        resolve_alignment_with_gap(&requested, &peers, previous, kind, &axes, surface.rules.gap);
     let mut usage = (ordinary.probes, ordinary.states, ordinary.candidates);
     let variants: Vec<Vec<AlignmentCandidate>> = if proposal.len() == 2 {
         let mut v = vec![proposal.clone()];
@@ -335,7 +390,7 @@ pub fn aligned_gesture(
         if !valid_rect(&rect, surface, constraint) {
             continue;
         }
-        let trial = reflow(
+        let trial = solve(
             source,
             id,
             rect,

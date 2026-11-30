@@ -2,9 +2,15 @@
 //! `geometry.ts`, `settlement.ts`), computed by the GeppUI Board with each region solved as
 //! one board area.
 use super::area;
-use super::types::{Bounds, Constraint, Constraints, Direction, Gesture, Placement, Surface};
+use super::policy::GAP;
+use super::types::{Bounds, Constraint, Constraints, Direction, Gesture, Placement, Size, Surface};
 
-pub use geppui_board::geometry::{EPSILON, clamp, collides, distance, same, too_close};
+pub use geppui_board::geometry::{EPSILON, clamp, distance, same, too_close};
+
+/// Whether two rectangles violate GeppIO's widget clearance ([`GAP`] on a separating axis).
+pub fn collides(a: &Bounds, b: &Bounds) -> bool {
+    too_close(a, b, Size::new(GAP, GAP))
+}
 
 /// Whether a handle may resize under a constraint.
 pub fn allows_resize(d: Direction, c: &Constraint) -> bool {

@@ -2,6 +2,30 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.120] — 2026-11-30
+
+- **GeppUI Board: the area API (Board-2a, #76 step 3).** No visible or behavioural change; no new crate.
+  - **`geppui-board`** (still dependency-free, `forbid(unsafe_code)`, no GeppIO knowledge):
+    - `Board`, a consumer's set of areas;
+    - `Area`, a consumer id and an `Arrangement` (`Free`, `VerticalStack`, `HorizontalStack`). Its parameters are gap, inset, scroll axis, a widget budget (default 16) and feature toggles: alignment guides, reflow, snapping and horizontal expansion. Its acceptance rule gives the refusal reason;
+    - `Widget`, with minimum and maximum size, the edges that may resize, and consumer data;
+    - `transfer()` between areas, returning a `Refusal` (`Rejected(reason)`, `Full`, `TooSmall`, `Invalid`, `Blocked`, `UnknownArea`);
+    - `project()`, the viewport projection;
+    - `Pickup`/`solve_frame()`: each frame is solved from the gesture's starting scene, so a reversal restores it exactly;
+    - `History<D>`/`Transaction<D>`: generic whole-intention undo and redo, and committed, draft and checkpoint states;
+    - the defaults `DEFAULT_GAP`, `DEFAULT_WIDGET_BUDGET` and `DEFAULT_HISTORY_LIMIT`.
+  - **GeppIO configures its regions on it** (`geppio_core::layout::regions`):
+    - Main is `Free` (inset 11,9, both scroll axes, expansion available);
+    - Sidebar is a `VerticalStack` (inset 15,9, vertical scroll);
+    - Bottom is a `HorizontalStack` (inset 12,10);
+    - all three have gap 10, budget 16, and acceptance from each widget's declared regions.
+    - The projection, transfer, stack fitting, history mechanics and frame solving moved into the board.
+    - Bars, compositions, presentations, slots, the catalog and `geppio:workbench:v1` stay in GeppIO, and `EditSession` keeps its persisted committed state.
+  - **Proof:**
+    - the differential tests are unchanged and identical;
+    - eight new board tests;
+    - native captures and motion traces identical to the previous build, except caret-blink transients.
+
 ## [0.1.0-alpha.119] — 2026-11-30
 
 - **Native host: GeppIO Code finishing (D3, #75).** No new crate.

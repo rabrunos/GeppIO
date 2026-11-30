@@ -4,10 +4,10 @@
 //! identical to the reference.
 use std::collections::HashSet;
 
-use crate::geometry::{EPSILON, allows_resize, collides, distance, same, valid_layout, valid_rect};
+use crate::geometry::{EPSILON, allows_resize, distance, same, valid_layout, valid_rect};
 use crate::js;
 use crate::number::write_js_number;
-use crate::policy::{GAP, MAX_LOCAL_TRAVEL, surface_limit};
+use crate::policy::{MAX_LOCAL_TRAVEL, surface_limit};
 use crate::types::{
     Arrangement, Axis, Bounds, Constraint, Constraints, Gesture, Placement, Size, Surface,
 };
@@ -135,22 +135,23 @@ fn push_unique(values: &mut Vec<f64>, value: f64) {
     }
 }
 
-/// Solves one intention: `id` requests `rect` under `gesture`; neighbours move or compress
-/// within the bounded search. The snapshot is never mutated.
-pub fn reflow(
-    snapshot: &[Placement],
+/// The entry of a solve: validates the snapshot and the request, then returns the requested
+/// placement's original and the starting state (the snapshot with the request applied). A
+/// request that violates the contract, or a non-insertion that changes nothing, ends here
+/// with its result.
+fn entry<'s>(
+    snapshot: &'s [Placement],
     id: &str,
     rect: Bounds,
     surface: &Surface,
     cs: &Constraints,
     gesture: Gesture,
-    budget: Budget,
-) -> ReflowResult {
+) -> Result<(&'s Placement, Vec<Placement>), ReflowResult> {
     let unchanged = || snapshot.to_vec();
     let original = snapshot.iter().find(|p| p.id == id);
     let c = cs.get(id);
     let (Some(original), Some(c)) = (original, c) else {
-        return ReflowResult::blocked(unchanged(), BlockReason::Invalid);
+        return Err(ReflowResult::blocked(unchanged(), BlockReason::Invalid));
     };
     let insert = gesture == Gesture::Insert;
     let moving = gesture == Gesture::Move || insert;
@@ -173,17 +174,17 @@ pub fn reflow(
         || (!c.resize_x && rect.width != original.width)
         || (!c.resize_y && rect.height != original.height)
     {
-        return ReflowResult::blocked(unchanged(), BlockReason::Invalid);
+        return Err(ReflowResult::blocked(unchanged(), BlockReason::Invalid));
     }
     if !insert && same(&original.bounds(), &rect) {
-        return ReflowResult {
+        return Err(ReflowResult {
             status: Status::Valid,
             placements: unchanged(),
             reason: None,
             states: 0,
             probes: 0,
             candidates: 0,
-        };
+        });
     }
     let mut requested = original.with_bounds(rect);
     requested.preferred = if moving {
@@ -213,6 +214,55 @@ pub fn reflow(
             }
         })
         .collect();
+    Ok((original, start))
+}
+
+/// Solves one intention without reflow: neighbours never move, so the request is accepted
+/// only when the snapshot with it applied is already a valid layout (one visited state). It
+/// validates the request exactly as [`reflow`] does.
+pub fn place(
+    snapshot: &[Placement],
+    id: &str,
+    rect: Bounds,
+    surface: &Surface,
+    cs: &Constraints,
+    gesture: Gesture,
+) -> ReflowResult {
+    let start = match entry(snapshot, id, rect, surface, cs, gesture) {
+        Ok((_, start)) => start,
+        Err(done) => return done,
+    };
+    let valid = valid_layout(&start, surface, cs);
+    ReflowResult {
+        status: if valid {
+            Status::Valid
+        } else {
+            Status::Blocked
+        },
+        reason: (!valid).then_some(BlockReason::Space),
+        placements: if valid { start } else { snapshot.to_vec() },
+        states: 1,
+        probes: 0,
+        candidates: 0,
+    }
+}
+
+/// Solves one intention: `id` requests `rect` under `gesture`; neighbours move or compress
+/// within the bounded search. The snapshot is never mutated.
+pub fn reflow(
+    snapshot: &[Placement],
+    id: &str,
+    rect: Bounds,
+    surface: &Surface,
+    cs: &Constraints,
+    gesture: Gesture,
+    budget: Budget,
+) -> ReflowResult {
+    let unchanged = || snapshot.to_vec();
+    let (original, start) = match entry(snapshot, id, rect, surface, cs, gesture) {
+        Ok(entry) => entry,
+        Err(done) => return done,
+    };
     let dx = js::or(rect.x - original.x, rect.width - original.width);
     let dy = js::or(rect.y - original.y, rect.height - original.height);
     let axes: Vec<Axis> = match surface.arrangement {
@@ -244,6 +294,7 @@ pub fn reflow(
         cs,
         gesture,
         limit: surface_limit(surface),
+        gap: surface.rules.gap,
         axes,
         dx,
         dy,
@@ -303,6 +354,7 @@ struct Search<'a> {
     cs: &'a Constraints,
     gesture: Gesture,
     limit: Size,
+    gap: f64,
     axes: Vec<Axis>,
     dx: f64,
     dy: f64,
@@ -409,8 +461,8 @@ impl<'a> Search<'a> {
             } else {
                 let mut xs = vec![p.x, p.x + p.width - target.width];
                 for q in next.iter().filter(|q| q.id != p.id) {
-                    xs.push(q.x + q.width + GAP);
-                    xs.push(q.x - target.width - GAP);
+                    xs.push(q.x + q.width + self.gap);
+                    xs.push(q.x - target.width - self.gap);
                 }
                 xs
             };
@@ -419,8 +471,8 @@ impl<'a> Search<'a> {
             } else {
                 let mut ys = vec![p.y, p.y + p.height - target.height];
                 for q in next.iter().filter(|q| q.id != p.id) {
-                    ys.push(q.y + q.height + GAP);
-                    ys.push(q.y - target.height - GAP);
+                    ys.push(q.y + q.height + self.gap);
+                    ys.push(q.y - target.height - self.gap);
                 }
                 ys
             };
@@ -430,10 +482,10 @@ impl<'a> Search<'a> {
                 for &y in &ys {
                     let q = Bounds::new(x, y, target.width, target.height);
                     let ok = valid_rect(&q, surface, constraint)
-                        && distance(&q, &pb) <= js::max(p.width, p.height) + GAP
-                        && next
-                            .iter()
-                            .all(|other| other.id == p.id || !collides(&q, &other.bounds()))
+                        && distance(&q, &pb) <= js::max(p.width, p.height) + self.gap
+                        && next.iter().all(|other| {
+                            other.id == p.id || !self.surface.collides(&q, &other.bounds())
+                        })
                         && self.snapshot.iter().all(|old| {
                             old.id == p.id
                                 || old.id == self.id
@@ -472,9 +524,9 @@ impl<'a> Search<'a> {
                         let mut q = p.bounds();
                         *q.extent_mut(axis) = mid;
                         if valid_rect(&q, surface, constraint)
-                            && next
-                                .iter()
-                                .all(|other| other.id == p.id || !collides(&q, &other.bounds()))
+                            && next.iter().all(|other| {
+                                other.id == p.id || !self.surface.collides(&q, &other.bounds())
+                            })
                         {
                             lo = mid;
                         } else {
@@ -518,8 +570,15 @@ impl<'a> Search<'a> {
             || (!constraint.resize_y && next.height != p.height)
             || (self.surface.arrangement == Arrangement::VerticalStack && x != 0.0)
             || (self.surface.arrangement == Arrangement::HorizontalStack && y != 0.0)
-            || probe.locked.iter().any(|q| collides(&q.bounds(), &nb))
-            || (self.phase == 2 && probe.obstacles.iter().any(|q| collides(&q.bounds(), &nb)))
+            || probe
+                .locked
+                .iter()
+                .any(|q| self.surface.collides(&q.bounds(), &nb))
+            || (self.phase == 2
+                && probe
+                    .obstacles
+                    .iter()
+                    .any(|q| self.surface.collides(&q.bounds(), &nb)))
         {
             return;
         }
@@ -566,16 +625,18 @@ impl<'a> Search<'a> {
                 };
                 for li in 0..probe.locked.len() {
                     let obstacle = probe.locked[li];
-                    if !collides(&p.bounds(), &obstacle.bounds()) {
+                    if !self.surface.collides(&p.bounds(), &obstacle.bounds()) {
                         continue;
                     }
                     let position = if sign > 0.0 {
-                        obstacle.start(axis) + obstacle.extent(axis) + GAP
+                        obstacle.start(axis) + obstacle.extent(axis) + self.gap
                     } else {
-                        obstacle.start(axis) - p.extent(axis) - GAP
+                        obstacle.start(axis) - p.extent(axis) - self.gap
                     };
                     let travel = position - p.start(axis);
-                    if travel * sign < -EPSILON || travel.abs() > p.extent(axis) + GAP + EPSILON {
+                    if travel * sign < -EPSILON
+                        || travel.abs() > p.extent(axis) + self.gap + EPSILON
+                    {
                         continue;
                     }
                     self.add(
@@ -597,14 +658,14 @@ impl<'a> Search<'a> {
                         let size = if sign > 0.0 {
                             far - position
                         } else {
-                            obstacle.start(axis) - GAP - far
+                            obstacle.start(axis) - self.gap - far
                         };
                         let minimum = constraint.min.along(axis);
                         let length = js::max(minimum, size);
                         let at = if sign > 0.0 {
                             position
                         } else {
-                            obstacle.start(axis) - GAP - length
+                            obstacle.start(axis) - self.gap - length
                         };
                         let mut compressed = p.size();
                         *compressed.along_mut(axis) = length;
@@ -651,12 +712,12 @@ impl<'a> Search<'a> {
                 probe
                     .locked
                     .iter()
-                    .filter(|q| collides(&p.bounds(), &q.bounds()))
-                    .map(|q| js::max(q.width, q.height) + GAP),
+                    .filter(|q| self.surface.collides(&p.bounds(), &q.bounds()))
+                    .map(|q| js::max(q.width, q.height) + self.gap),
             );
             let radius = js::min(
                 MAX_LOCAL_TRAVEL,
-                js::max(js::max(p.width, p.height) * 2.0 + GAP, contact),
+                js::max(js::max(p.width, p.height) * 2.0 + self.gap, contact),
             );
             for size in sizes {
                 let xs: Vec<f64> = if self.surface.arrangement == Arrangement::VerticalStack {
@@ -668,8 +729,8 @@ impl<'a> Search<'a> {
                     push_unique(&mut xs, limit.width - size.width);
                     for q in &probe.obstacles {
                         push_unique(&mut xs, q.x);
-                        push_unique(&mut xs, q.x + q.width + GAP);
-                        push_unique(&mut xs, q.x - size.width - GAP);
+                        push_unique(&mut xs, q.x + q.width + self.gap);
+                        push_unique(&mut xs, q.x - size.width - self.gap);
                     }
                     xs.retain(|&x| {
                         x >= 0.0
@@ -687,8 +748,8 @@ impl<'a> Search<'a> {
                     push_unique(&mut ys, limit.height - size.height);
                     for q in &probe.obstacles {
                         push_unique(&mut ys, q.y);
-                        push_unique(&mut ys, q.y + q.height + GAP);
-                        push_unique(&mut ys, q.y - size.height - GAP);
+                        push_unique(&mut ys, q.y + q.height + self.gap);
+                        push_unique(&mut ys, q.y - size.height - self.gap);
                     }
                     ys.retain(|&y| {
                         y >= 0.0
@@ -720,7 +781,9 @@ impl<'a> Search<'a> {
                     probe
                         .obstacles
                         .iter()
-                        .filter(|q| !fixed.contains(&q.id) && collides(&q.bounds(), &nb))
+                        .filter(|q| {
+                            !fixed.contains(&q.id) && self.surface.collides(&q.bounds(), &nb)
+                        })
                         .count() as f64
                 } else {
                     0.0
@@ -774,9 +837,9 @@ impl<'a> Search<'a> {
             .iter()
             .filter(|p| {
                 !fixed.contains(&p.id)
-                    && ps
-                        .iter()
-                        .any(|q| fixed.contains(&q.id) && collides(&p.bounds(), &q.bounds()))
+                    && ps.iter().any(|q| {
+                        fixed.contains(&q.id) && self.surface.collides(&p.bounds(), &q.bounds())
+                    })
             })
             .collect();
         if self.phase == 3 {

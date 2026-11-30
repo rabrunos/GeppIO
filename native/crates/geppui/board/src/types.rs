@@ -1,5 +1,7 @@
 //! Layout value types (`types.ts`). Geometry is in CSS pixels; fractional values are
 //! intentional and there is no cell topology.
+use crate::geometry::too_close;
+use crate::policy::{DEFAULT_GAP, DEFAULT_WIDGET_BUDGET};
 
 /// A width and height in CSS pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -376,7 +378,32 @@ impl FromIterator<(String, Constraint)> for Constraints {
     }
 }
 
-/// A measured area surface: inner size, arrangement and the horizontal expansion option.
+/// The solving parameters an area gives its surface: the clearance between widgets, the
+/// widget budget and whether horizontal expansion is honoured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rules {
+    /// Clearance between widgets on a separating axis, also the spacing of spacing guides.
+    pub gap: f64,
+    /// The most widgets a valid layout of the area holds.
+    pub budget: usize,
+    /// Whether the surface honours [`Surface::expanded`].
+    pub expandable: bool,
+}
+
+impl Rules {
+    /// The default rules of an arrangement: [`DEFAULT_GAP`], [`DEFAULT_WIDGET_BUDGET`], and
+    /// horizontal expansion honoured by a free area only.
+    pub const fn of(arrangement: Arrangement) -> Self {
+        Self {
+            gap: DEFAULT_GAP,
+            budget: DEFAULT_WIDGET_BUDGET,
+            expandable: matches!(arrangement, Arrangement::Free),
+        }
+    }
+}
+
+/// A measured area surface: inner size, arrangement, the horizontal expansion option and
+/// the area's solving [`Rules`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface {
     /// How the area arranges its widgets.
@@ -385,22 +412,34 @@ pub struct Surface {
     pub width: f64,
     /// Inner height.
     pub height: f64,
-    /// Whether the area is horizontally expanded (only a free area honours it).
+    /// Whether the area is horizontally expanded (honoured only when
+    /// [`Rules::expandable`]).
     pub expanded: bool,
+    /// The area's solving parameters.
+    pub rules: Rules,
 }
 
 impl Surface {
-    /// A surface.
+    /// A surface with the default rules of its arrangement ([`Rules::of`]).
     pub const fn new(arrangement: Arrangement, width: f64, height: f64, expanded: bool) -> Self {
         Self {
             arrangement,
             width,
             height,
             expanded,
+            rules: Rules::of(arrangement),
         }
+    }
+    /// This surface with other solving parameters.
+    pub const fn with_rules(self, rules: Rules) -> Self {
+        Self { rules, ..self }
     }
     /// The surface size.
     pub fn size(&self) -> Size {
         Size::new(self.width, self.height)
+    }
+    /// Whether two rectangles violate this surface's widget clearance ([`Rules::gap`]).
+    pub fn collides(&self, a: &Bounds, b: &Bounds) -> bool {
+        too_close(a, b, Size::new(self.rules.gap, self.rules.gap))
     }
 }

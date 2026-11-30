@@ -1,7 +1,7 @@
 //! Clearance, validity and candidate rectangles (`clearance.ts`, `geometry.ts`,
 //! `settlement.ts`).
 use crate::js;
-use crate::policy::{GAP, MAX_WIDGETS, surface_limit};
+use crate::policy::{DEFAULT_GAP, surface_limit};
 use crate::types::{
     Arrangement, Bounds, Constraint, Constraints, Direction, Gesture, Placement, Size, Surface,
 };
@@ -41,9 +41,10 @@ pub fn too_close(a: &Bounds, b: &Bounds, gap: Size) -> bool {
             && b.y + b.height + gap.height > a.y + e)
 }
 
-/// Whether two rectangles violate the 10px widget clearance.
+/// Whether two rectangles violate the default 10px widget clearance ([`DEFAULT_GAP`]).
+/// [`Surface::collides`] uses an area's own gap.
 pub fn collides(a: &Bounds, b: &Bounds) -> bool {
-    too_close(a, b, Size::new(GAP, GAP))
+    too_close(a, b, Size::new(DEFAULT_GAP, DEFAULT_GAP))
 }
 
 /// Whether a handle may resize under a constraint.
@@ -65,10 +66,11 @@ pub fn valid_rect(p: &Bounds, s: &Surface, c: &Constraint) -> bool {
         && p.y + p.height <= limit.height + EPSILON
 }
 
-/// A complete valid area layout: bounded count, unique identities, allowed constraints,
-/// placements of this area only, valid rectangles and pairwise clearance.
+/// A complete valid area layout: at most the surface's widget budget, unique identities,
+/// allowed constraints, placements of this area only, valid rectangles and pairwise
+/// clearance of the surface's gap.
 pub fn valid_layout(ps: &[Placement], s: &Surface, cs: &Constraints) -> bool {
-    if ps.len() > MAX_WIDGETS {
+    if ps.len() > s.rules.budget {
         return false;
     }
     for (i, p) in ps.iter().enumerate() {
@@ -83,7 +85,7 @@ pub fn valid_layout(ps: &[Placement], s: &Surface, cs: &Constraints) -> bool {
                 && valid_rect(&p.bounds(), s, c)
                 && ps[i + 1..]
                     .iter()
-                    .all(|q| !collides(&p.bounds(), &q.bounds()))
+                    .all(|q| !s.collides(&p.bounds(), &q.bounds()))
         })
     })
 }

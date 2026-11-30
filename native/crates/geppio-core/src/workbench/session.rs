@@ -22,7 +22,7 @@ use super::groups::group_transfer_plan;
 use super::history::{EditHistory, format_signature};
 use super::model::{
     ApplyMode, Composition, FormatSource, Registry, SessionDraft, SessionSlot, UserBar,
-    WorkbenchSnapshot, active_placements, initial_workbench, sidebar_insertion,
+    WorkbenchSnapshot, active_placements, initial_workbench, limits, sidebar_insertion,
     snapshot_constraints,
 };
 use super::presentations::{
@@ -32,9 +32,8 @@ use super::presentations::{
 use crate::freeform::{CodecError, constraints_for, project_region, region_label};
 use crate::js;
 use crate::layout::{
-    AlignedGesture, AlignmentGuide, AlignmentLocks, BlockReason, Budget, Constraints, Gesture,
-    PerRegion, Placement, Region, Size, Status, Surface, aligned_gesture, candidate,
-    settle_placements,
+    AlignmentGuide, AlignmentLocks, BlockReason, Constraints, Gesture, PerRegion, Placement,
+    Pointer, Region, Size, Status, Surface, settle_placements, solve_frame,
 };
 
 /// Measured inner sizes of the three regions plus Main's expansion option.
@@ -314,7 +313,7 @@ impl EditSession {
             normalization_pending,
             draft: SessionDraft::new(snapshot.clone()),
             checkpoint: SessionDraft::new(snapshot),
-            history: EditHistory::new(),
+            history: EditHistory::with_limit(limits::HISTORY),
             editing: false,
             baseline,
             gesture: None,
@@ -699,38 +698,26 @@ impl EditSession {
         } else {
             p.clone()
         };
-        let constraint = cs.get(&p.id).ok_or(SessionError::UnknownView)?;
-        let requested = candidate(&original, dx, dy, gesture.kind, &surface, constraint)
-            .ok_or(SessionError::Rejected)?;
-        let aligned: AlignedGesture = if frame.over_origin {
-            aligned_gesture(
-                &source,
-                &p.id,
-                requested,
-                &surface,
-                &cs,
-                gesture.kind,
-                gesture.locks.as_ref().unwrap_or(&AlignmentLocks::default()),
-                Budget::default(),
-            )
-        } else {
-            AlignedGesture {
-                result: crate::layout::reflow(
-                    &source,
-                    &p.id,
-                    requested,
-                    &surface,
-                    &cs,
-                    gesture.kind,
-                    Budget::default(),
-                ),
-                locks: AlignmentLocks::default(),
-                guides: Vec::new(),
-            }
+        cs.get(&p.id).ok_or(SessionError::UnknownView)?;
+        // The region's area solves the frame from the gesture's starting scene.
+        let pointer = Pointer {
+            dx,
+            dy,
+            over_origin: frame.over_origin,
         };
+        let aligned = solve_frame(
+            &source,
+            &original,
+            gesture.kind,
+            pointer,
+            gesture.locks.as_ref(),
+            &surface,
+            &cs,
+        )
+        .ok_or(SessionError::Rejected)?;
         let valid = aligned.result.status == Status::Valid;
         if let Some(g) = &mut self.gesture {
-            g.locks = (valid && frame.over_origin).then(|| aligned.locks.clone());
+            g.locks = aligned.held.clone();
         }
         if !valid {
             self.message = String::from(
@@ -757,11 +744,7 @@ impl EditSession {
             status: Status::Valid,
             reason: None,
             placements: self.region_placements(region),
-            guides: if frame.over_origin {
-                aligned.guides
-            } else {
-                Vec::new()
-            },
+            guides: aligned.guides,
             locks: aligned.locks,
             drop_zones: gesture.drop_zones.clone(),
             states: aligned.result.states,

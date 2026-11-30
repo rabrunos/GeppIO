@@ -2,6 +2,7 @@
 //! computed by the GeppUI Board. Geometry only: group membership, presentation and pointer
 //! state stay outside.
 use super::area;
+use super::policy::GAP;
 use super::reflow::{Budget, ReflowResult};
 use super::types::{Axis, Bounds, Constraints, Gesture, Placement, Surface};
 
@@ -20,14 +21,14 @@ pub struct AlignedGesture {
     pub guides: Vec<AlignmentGuide>,
 }
 
-/// Every alignment candidate of `rect` against `peers` on `axes`.
+/// Every alignment candidate of `rect` against `peers` on `axes` (spacing at [`GAP`]).
 pub fn alignment_candidates(
     rect: &Bounds,
     peers: &[Placement],
     kind: Gesture,
     axes: &[Axis],
 ) -> Vec<AlignmentCandidate> {
-    geppui_board::alignment_candidates(rect, &area::detached(peers), kind, axes)
+    geppui_board::alignment_candidates_with_gap(rect, &area::detached(peers), kind, axes, GAP)
 }
 
 /// Chooses at most one candidate per axis: a held lock within [`ALIGNMENT_EXIT`], else the
@@ -40,7 +41,14 @@ pub fn resolve_alignment(
     kind: Gesture,
     axes: &[Axis],
 ) -> (Bounds, AlignmentLocks, Vec<AlignmentCandidate>) {
-    geppui_board::resolve_alignment(rect, &area::detached(peers), previous, kind, axes)
+    geppui_board::resolve_alignment_with_gap(
+        rect,
+        &area::detached(peers),
+        previous,
+        kind,
+        axes,
+        GAP,
+    )
 }
 
 /// [`aligned_gesture`] for a move.
