@@ -2,6 +2,10 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.124] — 2026-12-03
+
+- **Native host: no square edge around a moving maximized widget (owner note on 112.9, #75).** While the frame moved, the backdrop tint covered Main's whole viewport, so its square corners showed just outside the frame's rounded ones. The tint is now drawn only over Main's other widget frames, rounded like them, which is where the reference's 2px blur is visible; the plain workspace is never tinted. A desktop flow samples both motions every ~20 ms and checks the four corners (57 checks over the Explorer, file editor and terminal widgets).
+
 ## [0.1.0-alpha.123] — 2026-12-03
 
 - **Supply chain (CI of 122).**

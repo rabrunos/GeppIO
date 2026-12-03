@@ -10,8 +10,9 @@
 //!   panels; a backdrop between them takes the pointer. The reference blurs it only while
 //!   the frame moves (`backdrop-filter` animates to `blur(2px)` and back to its resting
 //!   `blur(0px)`, so a settled backdrop is clear); GPUI has no backdrop blur, so the motion
-//!   shows the floating Sidebar's tint instead (a recorded difference) and a settled
-//!   backdrop is clear too: the frame's rounded corners show the workspace, not a square.
+//!   tints Main's other frames with the floating Sidebar's tint instead (a recorded
+//!   difference). The bare workspace is never tinted (a blur leaves it unchanged), so the
+//!   frame's rounded corners show the workspace, not a square, during and after the motion.
 //! - The frame and the backdrop move on the region motion (340ms, region easing) from the
 //!   frame's rectangle to the viewport and back; reduced motion jumps. A restore clears the
 //!   state when it lands, and the frame returns to its region in that same render (the
@@ -284,13 +285,39 @@ impl Workbench {
         };
         let (_, frames, _) = scene(&self.session, &self.ports.surfaces);
         let Some(frame) = frames
-            .into_iter()
+            .iter()
             .find(|f| f.id == id && f.region == Region::Main)
+            .cloned()
         else {
             return Vec::new();
         };
         let full = self.edit.panel.full_main;
         let (shown, backdrop) = (drawn.rect, drawn.backdrop);
+        // The tint stands in for the blur where the blur shows: over Main's other frames
+        // (rounded like them), never over the bare workspace, where a blur changes nothing.
+        // A tint over the whole viewport drew its square corners behind the moving frame's
+        // rounded ones, since the frame's box meets the viewport's corners.
+        let tints: Vec<AnyElement> = if backdrop > 0.0 {
+            frames
+                .iter()
+                .filter(|f| f.region == Region::Main && f.id != id)
+                .map(|f| {
+                    let r = self.window_rect(f);
+                    let at = m.place(Rect::new(r.x - full.x, r.y - full.y, r.w, r.h));
+                    div()
+                        .absolute()
+                        .left(at.left)
+                        .top(at.top)
+                        .w(at.width)
+                        .h(at.height)
+                        .rounded(m.px(12.0))
+                        .bg(t.peek_backdrop.opacity(backdrop))
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let content = if frame.fixture == widgets::FILE_EDITOR {
             self.document_card(shown.w - 2.0, false, m, t, window, cx)
                 .into_any_element()
@@ -332,8 +359,9 @@ impl Workbench {
                 .top(viewport.top)
                 .w(viewport.width)
                 .h(viewport.height)
+                .overflow_hidden()
                 .occlude()
-                .bg(t.peek_backdrop.opacity(backdrop))
+                .children(tints)
                 .into_any_element(),
             // The frame, clipped to the Main viewport like every Main frame.
             div()

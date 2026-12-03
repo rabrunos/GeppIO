@@ -160,8 +160,11 @@ reference, a listed file that is not local (a cloud placeholder, for example) st
 
 The Explorer widget can be maximized over Main (as can the file editor, terminal and Git
 changes widgets). The reference blurs the backdrop by 2px only while the frame moves; GPUI has
-no backdrop blur, so the motion shows the floating Sidebar's tint instead and a settled
-backdrop is clear, like the reference's. The motion advances before Main's frames are laid out,
+no backdrop blur, so the motion tints Main's other frames (rounded like them) with the floating
+Sidebar's tint instead and a settled backdrop is clear, like the reference's. The bare
+workspace is never tinted, since a blur leaves it unchanged: a tint over the whole Main
+viewport showed its square corners behind the moving frame's rounded ones, whose box meets the
+viewport's corners. The motion advances before Main's frames are laid out,
 so a restore that lands hands the frame back to its region in the same render, with no blank
 frame; a maximized surface still counts as Main's, so Main's empty-area message never shows
 behind a moving frame. Entering Edit or changing the experience ends a maximize at once,
