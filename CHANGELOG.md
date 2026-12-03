@@ -2,6 +2,13 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.123] — 2026-12-03
+
+- **Supply chain (CI of 122).**
+  - **`pin-project-lite` 0.2.18 → 0.2.19,** a transitive dependency through GPUI, in both lockfiles. The maintainer yanked 0.2.15–0.2.18 and published 0.2.19 on 2026-12-02, and cargo-deny refuses yanked crates.
+  - **`cross-spawn` overridden to 7.1.2** in `pnpm-workspace.yaml`. Versions below 7.1.0 have GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files. It reaches only the development toolchain, through eslint.
+  - No application code changed, and no new dependency.
+
 ## [0.1.0-alpha.122] — 2026-12-03
 
 - **Native host: the maximize fix rejected in owner acceptance 112.9 (#75).** No new crate.

@@ -9,3 +9,7 @@ saveExact: true
 engineStrict: true
 strictPeerDependencies: true
 strictDepBuilds: true
+# Security override: cross-spawn <7.1.0 has GHSA-ghv9-86vm-4v8m (command injection on Windows
+# when spawning batch files); it only reaches the dev toolchain through eslint.
+overrides:
+  cross-spawn: 7.1.2
