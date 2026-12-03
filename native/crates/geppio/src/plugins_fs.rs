@@ -283,7 +283,11 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
+            // The long, plain form of the temp folder: a runner's `TEMP` can hold an 8.3
+            // short name (`RUNNER~1`), which the folder checks refuse as not regular.
+            let temp = std::fs::canonicalize(std::env::temp_dir()).expect("temp folder");
+            let temp = PathBuf::from(crate::explorer_fs::plain_path(&temp).expect("drive temp"));
+            let dir = temp.join(format!(
                 "geppio-native-test-plugins-{tag}-{}",
                 std::process::id()
             ));

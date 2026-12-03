@@ -2,6 +2,12 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.126] — 2026-12-03
+
+- **Corrective delivery for the CI of 125.**
+  - **Native tests:** two `plugins_fs` tests built their scratch folder from the raw `TEMP`, which on the CI runner is an 8.3 short name (`RUNNER~1`) that the folder checks rightly refuse. They now use the long, plain form, as the other filesystem tests do. Reproduced locally with a short-name `TEMP`.
+  - **Supply chain:** GHSA-qm7q-q8h9-jg8q (DOMPurify <3.4.18, a `SAFE_FOR_TEMPLATES` bypass) was published during the 125 run. A `pnpm-workspace.yaml` override moves Monaco's declared dependency to 3.4.18, and `pnpm audit` is clean. Monaco's ESM bundle keeps its vendored 3.4.17, which is not affected because Monaco never enables `SAFE_FOR_TEMPLATES`.
+
 ## [0.1.0-alpha.125] — 2026-12-03
 
 - **Native host: plugin management with the reference's appearance, no plugin code (owner decision of 2026-12-03, #75).** No new crate. The host reads manifests and keeps an inventory. It never reads, imports, evaluates or runs plugin code, and it has no WebView, API 3 surface or signature check.

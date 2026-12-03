@@ -9,10 +9,12 @@ The exact official `monaco-editor@0.58.0` package is pinned by [#72](https://git
 Its tarball and lockfile integrity are
 `sha512-Lj5hlfT4zdM5GSG9VxTHslWnwibGBvO6d9Mq/+9zmb1CkTZnib4+uAZUKl1zg+tMHRgY2OGax6hHKZNBtldR1g==`.
 Its ESM bundle includes DOMPurify 3.4.17 and vendors the `@vscode/diff` backend under `esm/external/`.
-Separate production dependencies are DOMPurify 3.4.17, marked 14.0.0 and `@vscode/diff` 0.0.2-145
+Separate production dependencies are DOMPurify 3.4.18 (a security override in `pnpm-workspace.yaml`), marked 14.0.0 and `@vscode/diff` 0.0.2-145
 (MIT, Microsoft), with optional @types/trusted-types 2.0.7. The application imports Monaco's public
 ESM entry points, not the installed `@vscode/diff` package or its WASM file. A transitive override
-cannot repair a bundled sanitizer, so check the bundled version directly.
+cannot repair a bundled sanitizer, so check the bundled version directly. The bundled DOMPurify 3.4.17
+is below the fix of GHSA-qm7q-q8h9-jg8q (3.4.18), but that bypass needs `SAFE_FOR_TEMPLATES`,
+which Monaco never enables.
 
 DOMPurify 3.4.17 fixes the five advisories the owner had accepted for the 0.57.0 prototype
 ([former risk acceptance](https://github.com/rabrunos/GeppIO/issues/49#issuecomment-6886134045)):
