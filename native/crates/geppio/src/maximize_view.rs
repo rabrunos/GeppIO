@@ -7,15 +7,21 @@
 //!   `maximizable_surface` accepts (its type allows it, it sits in Main, Normal
 //!   presentation) while no other surface is maximized.
 //! - Expanded, the frame covers the whole Main viewport above the other Main frames and the
-//!   panels; a backdrop between them takes the pointer. The reference blurs it
-//!   (`backdrop-filter: blur(2px)`); GPUI has no backdrop blur, so it is the floating
-//!   Sidebar's tint instead (a recorded difference).
+//!   panels; a backdrop between them takes the pointer. The reference blurs it only while
+//!   the frame moves (`backdrop-filter` animates to `blur(2px)` and back to its resting
+//!   `blur(0px)`, so a settled backdrop is clear); GPUI has no backdrop blur, so the motion
+//!   shows the floating Sidebar's tint instead (a recorded difference) and a settled
+//!   backdrop is clear too: the frame's rounded corners show the workspace, not a square.
 //! - The frame and the backdrop move on the region motion (340ms, region easing) from the
 //!   frame's rectangle to the viewport and back; reduced motion jumps. A restore clears the
-//!   state when it lands. Nothing is saved, enters the history or duplicates a surface.
+//!   state when it lands, and the frame returns to its region in that same render (the
+//!   motion advances before the region frames are built). Nothing is saved, enters the
+//!   history or duplicates a surface.
 //! - The state clears when the experience changes, when Edit begins and as soon as the
-//!   surface is no longer eligible. Escape does not restore (the reference does not either);
-//!   the Main pair dividers and the docked panels' splitters are hidden meanwhile.
+//!   surface is no longer eligible; the frame then shows at its placement at once, without a
+//!   motion, like the reference (`WidgetFrame` cancels the flight when `maximizeMotion` goes
+//!   away). Escape does not restore (the reference does not either); the Main pair dividers
+//!   and the docked panels' splitters are hidden meanwhile.
 use geppio_core::layout::Region;
 use geppio_core::workbench::maximize::{Maximize, Phase, maximizable_surface};
 use geppui::{Metrics, Rect, Theme, Tween, icon, motion};
@@ -46,6 +52,79 @@ pub struct MaximizeUi {
     drawn: Option<Rect>,
     /// The serial whose motion already ended.
     settled: Option<u64>,
+    /// What this render draws (set by `maximize_advance`, before the region frames).
+    shown: Option<Shown>,
+}
+
+/// The maximized frame of one render: its rectangle (window CSS px) and the backdrop's tint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shown {
+    rect: Rect,
+    backdrop: f32,
+    /// The frame is still moving (another animation frame is needed).
+    moving: bool,
+}
+
+impl MaximizeUi {
+    /// One render's step of the motion: starts the motion of a new toggle where the frame
+    /// was painted (or at its placement), settles it when it lands (or when the geometry
+    /// changes under it) and returns what to draw. A landed restore clears the state and
+    /// returns nothing, so the region draws the frame in the same render. `normal` is the
+    /// frame's placement and `full` the Main viewport (window CSS px).
+    fn advance(&mut self, normal: Rect, full: Rect, now: f64, reduced: bool) -> Option<Shown> {
+        let state = self.state.state()?.clone();
+        let target = if state.expanded() { full } else { normal };
+        let started = self.motion.as_ref().map(|(serial, _)| *serial);
+        if started != Some(state.serial) && self.settled != Some(state.serial) {
+            let from = self.drawn.unwrap_or(normal);
+            if reduced || from == target || state.phase == Phase::Expanded {
+                self.motion = None;
+                self.settled = Some(state.serial);
+                self.state.finish(state.serial);
+            } else {
+                self.motion = Some((
+                    state.serial,
+                    Tween {
+                        from,
+                        to: target,
+                        start_ms: now,
+                        duration_ms: motion::duration::REGION,
+                        easing: motion::REGION,
+                    },
+                ));
+            }
+        }
+        let mut shown = Shown {
+            rect: target,
+            backdrop: 0.0,
+            moving: false,
+        };
+        if let Some((serial, tween)) = self.motion.as_ref() {
+            // A geometry change during the motion (viewport, placement) settles at once.
+            if tween.done(now) || reduced || tween.to != target {
+                let serial = *serial;
+                self.motion = None;
+                self.settled = Some(serial);
+                self.state.finish(serial);
+            } else {
+                let progress = tween.progress(now);
+                shown.rect = tween.at(now);
+                // The tint stands in for the blur, which exists only during the motion.
+                shown.backdrop = if state.expanded() {
+                    progress
+                } else {
+                    1.0 - progress
+                };
+                shown.moving = true;
+            }
+        }
+        if self.state.state().is_none() {
+            self.drawn = None;
+            return None;
+        }
+        self.drawn = Some(shown.rect);
+        Some(shown)
+    }
 }
 
 impl Workbench {
@@ -80,6 +159,37 @@ impl Workbench {
         self.maximize.motion = None;
         self.maximize.drawn = None;
         self.maximize.settled = None;
+        self.maximize.shown = None;
+    }
+
+    /// Advances the maximize motion of this render. Runs before the region frames are built:
+    /// a restore that lands here leaves the frame to its region in the same render (built
+    /// after the region frames, the landing left Main without the frame until something
+    /// else repainted the window).
+    pub(crate) fn maximize_advance(
+        &mut self,
+        now: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.maximize.shown = None;
+        let Some(id) = self.maximized_surface().map(str::to_owned) else {
+            return;
+        };
+        let (_, frames, _) = scene(&self.session, &self.ports.surfaces);
+        let Some(frame) = frames
+            .into_iter()
+            .find(|f| f.id == id && f.region == Region::Main)
+        else {
+            return;
+        };
+        let normal = self.window_rect(&frame);
+        let full = self.edit.panel.full_main;
+        let reduced = geppui::appearance(cx).reduced_motion;
+        self.maximize.shown = self.maximize.advance(normal, full, now, reduced);
+        if self.maximize.shown.is_some_and(|s| s.moving) {
+            window.request_animation_frame();
+        }
     }
 
     fn maximize_toggle(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -155,20 +265,21 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The backdrop and the maximized frame, above Main's frames and panels. `normal` is the
-    /// frame's window rectangle in the scene (the restore lands there).
+    /// The backdrop and the maximized frame, above Main's frames and panels, as
+    /// `maximize_advance` placed them in this render.
     pub(crate) fn maximize_layer(
         &mut self,
         m: Metrics,
         t: Theme,
-        now: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let Some(id) = self.maximized_surface().map(str::to_owned) else {
             return Vec::new();
         };
-        let Some(state) = self.maximize.state.state().cloned() else {
+        let (Some(state), Some(drawn)) =
+            (self.maximize.state.state().cloned(), self.maximize.shown)
+        else {
             return Vec::new();
         };
         let (_, frames, _) = scene(&self.session, &self.ports.surfaces);
@@ -179,57 +290,7 @@ impl Workbench {
             return Vec::new();
         };
         let full = self.edit.panel.full_main;
-        let normal = self.window_rect(&frame);
-        let target = if state.expanded() { full } else { normal };
-        let reduced = geppui::appearance(cx).reduced_motion;
-        // A new toggle starts its motion where the frame was painted (or at its placement); a
-        // settled frame follows the viewport directly.
-        let started = self.maximize.motion.as_ref().map(|(serial, _)| *serial);
-        if started != Some(state.serial) && self.maximize.settled != Some(state.serial) {
-            let from = self.maximize.drawn.unwrap_or(normal);
-            if reduced || from == target || state.phase == Phase::Expanded {
-                self.maximize.motion = None;
-                self.maximize.settled = Some(state.serial);
-                self.maximize.state.finish(state.serial);
-            } else {
-                self.maximize.motion = Some((
-                    state.serial,
-                    Tween {
-                        from,
-                        to: target,
-                        start_ms: now,
-                        duration_ms: motion::duration::REGION,
-                        easing: motion::REGION,
-                    },
-                ));
-            }
-        }
-        let mut progress = 1.0f32;
-        let mut shown = target;
-        if let Some((serial, tween)) = self.maximize.motion.as_mut() {
-            // A geometry change during the motion (viewport, placement) settles at once.
-            if tween.done(now) || reduced || tween.to != target {
-                let serial = *serial;
-                self.maximize.motion = None;
-                self.maximize.settled = Some(serial);
-                self.maximize.state.finish(serial);
-            } else {
-                progress = tween.progress(now);
-                shown = tween.at(now);
-                window.request_animation_frame();
-            }
-        }
-        // A landed restore leaves the frame to its region.
-        let Some(state) = self.maximize.state.state().cloned() else {
-            self.maximize.drawn = None;
-            return Vec::new();
-        };
-        self.maximize.drawn = Some(shown);
-        let backdrop = if state.expanded() {
-            progress
-        } else {
-            1.0 - progress
-        };
+        let (shown, backdrop) = (drawn.rect, drawn.backdrop);
         let content = if frame.fixture == widgets::FILE_EDITOR {
             self.document_card(shown.w - 2.0, false, m, t, window, cx)
                 .into_any_element()
@@ -296,5 +357,87 @@ impl Workbench {
                 )
                 .into_any_element(),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NORMAL: Rect = Rect {
+        x: 342.0,
+        y: 105.0,
+        w: 180.0,
+        h: 255.0,
+    };
+    const FULL: Rect = Rect {
+        x: 342.0,
+        y: 105.0,
+        w: 927.0,
+        h: 494.0,
+    };
+
+    fn phase(ui: &MaximizeUi) -> Option<Phase> {
+        ui.state.state().map(|s| s.phase)
+    }
+
+    #[test]
+    fn the_motion_tints_only_while_moving_and_a_landed_restore_leaves_nothing_to_draw() {
+        let mut ui = MaximizeUi::default();
+        ui.state.toggle("a");
+        let first = ui.advance(NORMAL, FULL, 0.0, false).expect("expanding");
+        assert_eq!(
+            (first.rect, first.backdrop, first.moving),
+            (NORMAL, 0.0, true)
+        );
+        let mid = ui.advance(NORMAL, FULL, 170.0, false).expect("expanding");
+        assert!(mid.moving && mid.backdrop > 0.0 && mid.backdrop < 1.0);
+        assert!(mid.rect.w > NORMAL.w && mid.rect.w < FULL.w);
+        // Settled: the full viewport with a clear backdrop (no square behind the corners).
+        let settled = ui.advance(NORMAL, FULL, 400.0, false).expect("expanded");
+        assert_eq!(
+            (settled.rect, settled.backdrop, settled.moving),
+            (FULL, 0.0, false)
+        );
+        assert_eq!(phase(&ui), Some(Phase::Expanded));
+        assert_eq!(ui.advance(NORMAL, FULL, 900.0, false), Some(settled));
+        // Restore: from the viewport back to the placement, the tint fading out.
+        ui.state.toggle("a");
+        let back = ui.advance(NORMAL, FULL, 1000.0, false).expect("restoring");
+        assert_eq!((back.rect, back.backdrop, back.moving), (FULL, 1.0, true));
+        let back_mid = ui.advance(NORMAL, FULL, 1170.0, false).expect("restoring");
+        assert!(back_mid.moving && back_mid.rect.w < FULL.w && back_mid.rect.w > NORMAL.w);
+        // Landing clears the state in this step, so the region draws the frame in this render.
+        assert_eq!(ui.advance(NORMAL, FULL, 1340.0, false), None);
+        assert_eq!(ui.state.state(), None);
+        assert_eq!(ui.drawn, None);
+        assert_eq!(ui.advance(NORMAL, FULL, 1400.0, false), None);
+    }
+
+    #[test]
+    fn reduced_motion_jumps_and_a_geometry_change_settles_the_motion() {
+        let mut ui = MaximizeUi::default();
+        ui.state.toggle("a");
+        let jumped = ui
+            .advance(NORMAL, FULL, 0.0, true)
+            .expect("expanded at once");
+        assert_eq!(
+            (jumped.rect, jumped.backdrop, jumped.moving),
+            (FULL, 0.0, false)
+        );
+        assert_eq!(phase(&ui), Some(Phase::Expanded));
+        ui.state.toggle("a");
+        assert_eq!(ui.advance(NORMAL, FULL, 10.0, true), None);
+        assert_eq!(ui.state.state(), None);
+        // A viewport change under a running expansion settles it on the new viewport.
+        ui.state.toggle("a");
+        assert!(
+            ui.advance(NORMAL, FULL, 100.0, false)
+                .is_some_and(|s| s.moving)
+        );
+        let wider = Rect { w: 1000.0, ..FULL };
+        let settled = ui.advance(NORMAL, wider, 150.0, false).expect("expanded");
+        assert_eq!((settled.rect, settled.moving), (wider, false));
+        assert_eq!(phase(&ui), Some(Phase::Expanded));
     }
 }

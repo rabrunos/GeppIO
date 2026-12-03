@@ -1248,7 +1248,10 @@ impl Workbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.surface)
+            // No fill of its own: every container (the widget frame, the Code card) paints the
+            // surface with rounded corners, and GPUI clips children to a square, so a fill here
+            // showed square bottom corners behind the frame's (`overflow: hidden` clips them in
+            // the reference).
             .text_size(m.px(12.0))
             .line_height(m.px(16.0))
             .text_color(t.text)

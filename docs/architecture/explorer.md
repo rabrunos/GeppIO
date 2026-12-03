@@ -158,8 +158,15 @@ row's click or Enter opens the file in the native editor through the grant: the 
 the node's frozen chain, so its handle must be the listed object before a byte is read. As in the
 reference, a listed file that is not local (a cloud placeholder, for example) still opens.
 
-The Explorer widget can be maximized over Main. The reference's 2px backdrop blur becomes
-the floating Sidebar's tint, because GPUI has no backdrop blur.
+The Explorer widget can be maximized over Main (as can the file editor, terminal and Git
+changes widgets). The reference blurs the backdrop by 2px only while the frame moves; GPUI has
+no backdrop blur, so the motion shows the floating Sidebar's tint instead and a settled
+backdrop is clear, like the reference's. The motion advances before Main's frames are laid out,
+so a restore that lands hands the frame back to its region in the same render, with no blank
+frame; a maximized surface still counts as Main's, so Main's empty-area message never shows
+behind a moving frame. Entering Edit or changing the experience ends a maximize at once,
+without a motion, as the reference does. The Explorer panel paints no fill of its own: GPUI
+clips children to a square, so its fill showed square corners behind the frame's rounded ones.
 
 ## Limits and remaining risks
 

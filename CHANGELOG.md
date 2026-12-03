@@ -2,6 +2,16 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.122] — 2026-12-03
+
+- **Native host: the maximize fix rejected in owner acceptance 112.9 (#75).** No new crate.
+  - **Corners:** a settled maximize backdrop is now clear, as the reference's is: the tint shows only while the frame moves.
+  - **Explorer panel:** it no longer paints its own square fill, which showed outside the frame's rounded corners at every size and in the GeppIO Code sidebar.
+  - **Restore:** the motion advances before Main's frames are built. The restored widget now lands in the same render instead of vanishing until the next repaint.
+  - **Empty-area message:** Main no longer shows "Nenhum widget nesta área" behind a restoring widget that is alone there.
+  - **Edit mode or GeppIO Code while maximized:** the widget still snaps back at once. The reference does the same (`WidgetFrame` cancels the animation when the maximize state clears), measured frame by frame.
+  - **Tests:** two headless tests for the motion step, and a desktop flow (48 checks) over the Explorer, the file editor and the terminal. The restore is sampled every 100 ms.
+
 ## [0.1.0-alpha.121] — 2026-11-30
 
 - **GeppUI Board component (Board-2b, #76 step 4).** No visible or behavioural change in GeppIO; no new crate.

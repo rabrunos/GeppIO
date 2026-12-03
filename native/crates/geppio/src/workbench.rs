@@ -2000,6 +2000,9 @@ impl Render for Workbench {
         );
         let editing = self.editing();
         self.maximize_sync();
+        // The maximize motion advances before the region frames: a landed restore draws the
+        // frame in its region in this same render.
+        self.maximize_advance(now, window, cx);
         // GeppIO Code: the Workbench content leaves the frame (invisible, out of the focus
         // order and the accessibility tree); the App's panels take the same ports.
         let code = self.code_active();
@@ -2065,7 +2068,9 @@ impl Render for Workbench {
         // Main region.
         layers.push(if code {
             self.code_editor(main_port, m, t, window, cx)
-        } else if main_frames.is_empty() {
+        } else if main_frames.is_empty() && self.maximized_surface().is_none() {
+            // A maximized surface drawn by its layer still belongs to Main: no "Nenhum
+            // widget nesta área" behind it (it showed through a restore's motion).
             abs(m, main_rect)
                 .child(self.empty_region(&c, "main", cx))
                 .into_any_element()
@@ -2105,7 +2110,7 @@ impl Render for Workbench {
             let panel_layer = self.panel_layer(m, t, editing, cx);
             layers.extend(panel_layer);
             // The maximized surface and its backdrop sit above Main's frames and panels.
-            let maximized = self.maximize_layer(m, t, now, window, cx);
+            let maximized = self.maximize_layer(m, t, window, cx);
             layers.extend(maximized);
         }
         // A reveal or a committed change starts its motion while the panels are laid out,
