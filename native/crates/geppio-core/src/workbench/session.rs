@@ -338,6 +338,12 @@ impl EditSession {
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
+    /// Replaces the registry after the plugin inventory changed (`widgetRegistry` is
+    /// recomputed from the inventory). The caller keeps every type the documents still
+    /// reference registered, as a recovery declaration when its plugin is gone.
+    pub fn set_registry(&mut self, registry: Registry) {
+        self.registry = registry;
+    }
     /// The draft the user sees (equal to the committed document outside Edit).
     pub fn draft(&self) -> &WorkbenchSnapshot {
         &self.draft.snapshot

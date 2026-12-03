@@ -2,6 +2,15 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.125] — 2026-12-03
+
+- **Native host: plugin management with the reference's appearance, no plugin code (owner decision of 2026-12-03, #75).** No new crate. The host reads manifests and keeps an inventory. It never reads, imports, evaluates or runs plugin code, and it has no WebView, API 3 surface or signature check.
+  - **Inventory (`geppio_core::plugins`):** the `shared/plugins.ts` manifest rules with the reference texts (16 KiB bound). `plugins.v1.json` in the native profile keeps developer mode and each plugin's source, enabled state, order and accepted `plugin.json`. It is written through an exclusive temp file, renamed and read back. External folders keep the Explorer's identity chain and are verified again at boot and at each activation. `plugin.json` is read through the authorized handle, with exactly its checked size, and the read is refused if the folder or file is a link, a junction, a hard link or a cloud/offline placeholder, or if either changes during the read. No Electron data is imported.
+  - **Plugins popover, "Detalhes do plugin" and the Settings section:** search, sort, developer mode, filters with counts, the cards, error cards, the empty state, the footer with the 32-plugin limit, and the reference's actions.
+  - **Without a runtime:** Ativando → Ativo shows "Execução de plugins indisponível nesta versão."; Desativando → Desativado. "Carregar pasta local" opens the folder dialog, validates `plugin.json` and adds the plugin disabled, as the reference does. "Instalar arquivo assinado" opens the `.gpp` dialog and refuses: "Pacotes assinados chegam com a nova linguagem de plugins. Nada foi instalado." Developer mode off pauses the folders with the reference text. Plugin events reach the notification center.
+  - **Widgets and templates:** active plugins' widgets are in the catalog (plugin filter, paused notice) and can be placed and moved. Their body is a placeholder in the reference frame: "Conteúdo do plugin indisponível nesta versão." Templates of available plugins are listed under "Modelos de plugins".
+  - **GeppUI:** `DialogButtonKind::SecondaryDestructive`; `DialogButton::shrink` wraps a long label in a full action row; a dialog taller than the window scrolls with the 11px custom bar while it overflows (`ScrollArea::max_height`); a disabled switch keeps its look, as `.workspace-switch` does.
+
 ## [0.1.0-alpha.124] — 2026-12-03
 
 - **Native host: no square edge around a moving maximized widget (owner note on 112.9, #75).** While the frame moved, the backdrop tint covered Main's whole viewport, so its square corners showed just outside the frame's rounded ones. The tint is now drawn only over Main's other widget frames, rounded like them, which is where the reference's 2px blur is visible; the plain workspace is never tinted. A desktop flow samples both motions every ~20 ms and checks the four corners (57 checks over the Explorer, file editor and terminal widgets).

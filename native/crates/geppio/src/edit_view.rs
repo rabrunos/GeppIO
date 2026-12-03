@@ -443,11 +443,12 @@ impl Workbench {
         let now = geppui::now(cx);
         let reduced = geppui::appearance(cx).reduced_motion;
         let surfaces = self.ports.surfaces;
+        let disabled = self.plugin_disabled_owners();
         let mut ok = false;
         self.flip_quietly(now, reduced, |w| {
             ok = w
                 .session
-                .fill_slot(slot, &intention, baseline, &surfaces, &[])
+                .fill_slot(slot, &intention, baseline, &surfaces, &disabled)
                 .is_ok();
             ok
         });
@@ -737,8 +738,9 @@ impl Workbench {
             GestureKind::External(type_id) => SlotIntention::Catalog(type_id.clone()),
             GestureKind::Resize(_) => return false,
         };
+        let disabled = self.plugin_disabled_owners();
         self.session
-            .slot_accepts(slot, &intention, &self.ports.surfaces, &[])
+            .slot_accepts(slot, &intention, &self.ports.surfaces, &disabled)
     }
 
     /// Pointer move during an edit gesture. `pressed`: the left button is still down (a
@@ -1069,8 +1071,9 @@ impl Workbench {
                     Some(r) => {
                         let at = self.content_at(r, g.pointer);
                         let surfaces = self.ports.surfaces;
+                        let disabled = self.plugin_disabled_owners();
                         self.session
-                            .add_widget(type_id, r, Some(at), &surfaces, &[])
+                            .add_widget(type_id, r, Some(at), &surfaces, &disabled)
                             .is_ok()
                     }
                     None => false,
@@ -1227,6 +1230,7 @@ impl Workbench {
     /// presences and the reasons (`EditorPanel.tsx`, `useCatalogAvailability`).
     pub(crate) fn tiles(&self) -> Vec<Tile> {
         let registry = self.session.registry();
+        let disabled = self.plugin_disabled_owners();
         let surfaces = self.ports.surfaces;
         let (view, _) = self.session.view(&surfaces);
         let draft = self.session.draft();
@@ -1277,7 +1281,7 @@ impl Workbench {
                             &t.id,
                             &surfaces.surface(*r),
                             None,
-                            &[],
+                            &disabled,
                             None,
                         )
                         .is_some()
@@ -1287,14 +1291,14 @@ impl Workbench {
                                         &s.id,
                                         &SlotIntention::Catalog(t.id.clone()),
                                         &surfaces,
-                                        &[],
+                                        &disabled,
                                     )
                             })
                     })
                     .map(area)
                     .collect();
                 let eval = |r: Region| {
-                    evaluate_placement(&view, registry, &t.id, r, Operation::Catalog, &[], &[])
+                    evaluate_placement(&view, registry, &t.id, r, Operation::Catalog, &[], &disabled)
                 };
                 let limit = Region::ALL
                     .into_iter()
@@ -1304,7 +1308,10 @@ impl Workbench {
                     .into_iter()
                     .filter(|r| t.constraint.allows(*r))
                     .any(|r| eval(r).is_ok());
-                let unavailable = crate::i18n::t(if limit {
+                let paused = disabled.contains(&t.owner);
+                let unavailable = crate::i18n::t(if paused {
+                    "Plugin pausado"
+                } else if limit {
                     "Limite de views atingido. Reutilize uma view existente."
                 } else if occupied {
                     "Este widget já está em todas as áreas permitidas. Mova o widget existente para reorganizar."
@@ -1328,7 +1335,7 @@ impl Workbench {
                                 &s.id,
                                 &SlotIntention::Catalog(t.id.clone()),
                                 &surfaces,
-                                &[],
+                                &disabled,
                             ) {
                                 return None;
                             }
@@ -1347,6 +1354,7 @@ impl Workbench {
                     allowed,
                     presences,
                     unavailable,
+                    paused,
                 }
             })
             .collect()
@@ -1364,6 +1372,7 @@ impl Workbench {
 
     /// The destination box of the chosen tile or of a view being moved (`destinationReason`).
     fn destination(&self, tiles: &[Tile]) -> Option<Destination> {
+        let disabled = self.plugin_disabled_owners();
         let id = self.edit.catalog.destination?;
         let tile = tiles.iter().find(|t| t.id == id)?;
         let registry = self.session.registry();
@@ -1379,35 +1388,38 @@ impl Workbench {
         };
         let reasons = Area::ALL.map(|a| {
             let r = region(a);
-            let text = match evaluate_placement(&view, registry, id, r, operation, &ignored, &[]) {
-                Err(PlacementRefusal::Paused) => Some("Plugin pausado"),
-                Err(PlacementRefusal::Incompatible) => Some("Widget incompatível com esta área."),
-                Err(PlacementRefusal::Limit) => {
-                    Some("Limite de views atingido. Reutilize uma view existente.")
-                }
-                Err(PlacementRefusal::Occupied) => Some(if r == Region::Sidebar {
-                    "Este widget já está nesta barra."
-                } else {
-                    "Este widget já está nesta área."
-                }),
-                Ok(()) => {
-                    let fits = match &moving {
-                        Some(v) => geppio_core::workbench::commands::move_view(
-                            &view,
-                            registry,
-                            v,
-                            &surfaces.surface(r),
-                            None,
-                            None,
-                            None,
-                            &[],
-                        )
-                        .is_some(),
-                        None => tile.available.contains(&a),
-                    };
-                    (!fits).then_some("Não há espaço disponível para os mínimos deste widget.")
-                }
-            };
+            let text =
+                match evaluate_placement(&view, registry, id, r, operation, &ignored, &disabled) {
+                    Err(PlacementRefusal::Paused) => Some("Plugin pausado"),
+                    Err(PlacementRefusal::Incompatible) => {
+                        Some("Widget incompatível com esta área.")
+                    }
+                    Err(PlacementRefusal::Limit) => {
+                        Some("Limite de views atingido. Reutilize uma view existente.")
+                    }
+                    Err(PlacementRefusal::Occupied) => Some(if r == Region::Sidebar {
+                        "Este widget já está nesta barra."
+                    } else {
+                        "Este widget já está nesta área."
+                    }),
+                    Ok(()) => {
+                        let fits = match &moving {
+                            Some(v) => geppio_core::workbench::commands::move_view(
+                                &view,
+                                registry,
+                                v,
+                                &surfaces.surface(r),
+                                None,
+                                None,
+                                None,
+                                &disabled,
+                            )
+                            .is_some(),
+                            None => tile.available.contains(&a),
+                        };
+                        (!fits).then_some("Não há espaço disponível para os mínimos deste widget.")
+                    }
+                };
             text.map(crate::i18n::t)
         });
         Some(Destination {
@@ -1447,7 +1459,10 @@ impl Workbench {
         let before = self.frame_rects();
         let result = match &moving {
             Some(view) => self.session.transfer_view(view, r, None, &surfaces),
-            None => self.session.add_widget(id, r, None, &surfaces, &[]),
+            None => {
+                let disabled = self.plugin_disabled_owners();
+                self.session.add_widget(id, r, None, &surfaces, &disabled)
+            }
         };
         let after = self.frame_rects();
         self.edit.flips = flips_between(&before, &after, now, reduced, None);
@@ -2953,6 +2968,15 @@ impl Workbench {
                 .is_some(),
         ]);
         state["demo"] = serde_json::json!(self.session.demo_fixtures());
+        // The plugin manager (identities, phases, messages; never a folder path).
+        state["plugins"] = self.plugins_trace(cx);
+        state["notificationTitles"] = serde_json::json!(
+            self.panels
+                .notifications
+                .iter()
+                .map(|n| [n.title.clone(), n.message.clone()])
+                .collect::<Vec<_>>()
+        );
         state["theme"] = serde_json::json!(format!("{:?}", geppui::theme(cx).name));
         state["catalogTypes"] =
             serde_json::json!(self.tiles().iter().map(|t| t.id).collect::<Vec<_>>());

@@ -153,6 +153,8 @@ pub enum DialogButtonKind {
     Secondary,
     Primary,
     Destructive,
+    /// `.workspace-secondary.is-destructive`: the secondary box with the destructive text.
+    SecondaryDestructive,
 }
 
 #[derive(IntoElement)]
@@ -161,6 +163,7 @@ pub struct DialogButton {
     label: SharedString,
     kind: DialogButtonKind,
     disabled: bool,
+    shrink: bool,
     on_click: Option<ClickHandler>,
     focus: Option<FocusHandle>,
 }
@@ -175,6 +178,7 @@ pub fn dialog_button(
         label: label.into(),
         kind,
         disabled: false,
+        shrink: false,
         on_click: None,
         focus: None,
     }
@@ -183,6 +187,13 @@ pub fn dialog_button(
 impl DialogButton {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    /// A full action row shrinks the button and wraps its label (`flex: 0 1 auto`), as
+    /// `.workspace-dialog-actions` does. GPUI measures text unwrapped at min-content, so only
+    /// a multi-word label should take this: a one-word button keeps its width without it.
+    pub fn shrink(mut self) -> Self {
+        self.shrink = true;
         self
     }
     pub fn focus(mut self, handle: &FocusHandle) -> Self {
@@ -207,6 +218,12 @@ impl RenderOnce for DialogButton {
             DialogButtonKind::Secondary => {
                 (t.text, gpui::transparent_black(), t.border, t.control_hover)
             }
+            DialogButtonKind::SecondaryDestructive => (
+                t.destructive,
+                gpui::transparent_black(),
+                t.border,
+                t.control_hover,
+            ),
             DialogButtonKind::Primary => (
                 t.primary_foreground,
                 t.accent,
@@ -228,7 +245,8 @@ impl RenderOnce for DialogButton {
             .when(!self.disabled, |el| el.track_focus(&focus))
             .focus_visible(move |s| s.shadow(vec![ring(t, m)]))
             .flex()
-            .flex_none()
+            .when(!self.shrink, |el| el.flex_none().whitespace_nowrap())
+            .when(self.shrink, |el| el.flex_shrink_1().min_w_0().text_center())
             .items_center()
             .justify_center()
             .min_h(m.px(36.0))
@@ -242,7 +260,6 @@ impl RenderOnce for DialogButton {
             .text_size(m.px(12.0))
             .line_height(m.px(18.0))
             .font_weight(css_weight(600.0))
-            .whitespace_nowrap()
             .when(self.disabled, |el| el.opacity(0.5))
             .when(!self.disabled, |el| {
                 el.cursor_pointer().hover(move |s| s.bg(hover))

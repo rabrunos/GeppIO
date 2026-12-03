@@ -65,6 +65,8 @@ pub struct Tile {
     pub presences: Vec<(String, Area)>,
     /// Why no area can take it (`unavailable`).
     pub unavailable: SharedString,
+    /// Its plugin is paused (`disabledWidgetOwners`).
+    pub paused: bool,
 }
 
 pub fn glyph(id: &str) -> &'static str {
@@ -117,8 +119,26 @@ pub fn owner_name(owner: Option<&str>) -> SharedString {
     match owner {
         None => crate::i18n::t("Todos os plugins"),
         Some("host") => "GeppIO".into(),
-        Some(other) => other.to_owned().into(),
+        Some(other) => OWNER_NAMES.with(|names| {
+            names
+                .borrow()
+                .iter()
+                .find(|(owner, _)| owner == other)
+                .map_or_else(|| other.to_owned().into(), |(_, name)| name.clone().into())
+        }),
     }
+}
+
+thread_local! {
+    /// Plugin owners and their manifest names (`plugin.manifest.name`), set by the plugin
+    /// manager.
+    static OWNER_NAMES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Replaces the plugin owner names (`plugin:<id>` → name).
+pub fn set_owner_names(names: Vec<(String, String)>) {
+    OWNER_NAMES.with(|n| *n.borrow_mut() = names);
 }
 
 /// Accent- and case-insensitive search key (`normalizeSearch`: NFD without diacritics,
@@ -893,6 +913,41 @@ pub fn render(
         );
     }
     let (grid_opacity, grid_dx) = extra.motion.grid.unwrap_or((1.0, 0.0));
+    // `.plugins-paused-notice`: some type of the area filter belongs to a paused plugin.
+    let paused_notice = tiles
+        .iter()
+        .any(|tile| tile.paused && state.in_areas(tile))
+        .then(|| {
+            let manage = a.explore.clone();
+            div()
+                .mt(m.px(9.0))
+                .py(m.px(9.0))
+                .px(m.px(11.0))
+                .rounded(m.px(8.0))
+                .border(m.border(1.0))
+                .border_color(t.border)
+                .bg(t.accent_soft)
+                .text_size(m.px(12.0))
+                .text_color(t.text)
+                .child(
+                    div()
+                        .mb(m.px(3.0))
+                        .line_height(m.px(18.0))
+                        .child(crate::i18n::t(
+                            "Ative os plugins pausados para usar seus widgets.",
+                        )),
+                )
+                .child(
+                    div().flex().ml(m.px(-5.0)).child(
+                        geppui::text_action(
+                            "catalog-paused-manage",
+                            crate::i18n::t("Gerenciar plugins"),
+                        )
+                        .text(12.0, 18.0)
+                        .on_click(move |e, w, cx| manage(e, w, cx)),
+                    ),
+                )
+        });
     let empty = visible.is_empty().then(|| {
         let clear = a.clear_filters.clone();
         div()
@@ -1060,9 +1115,16 @@ pub fn render(
                                         .opacity(grid_opacity)
                                         .flex()
                                         .flex_col()
-                                        .gap(m.px(9.0))
-                                        .children(rows)
-                                        .children(empty),
+                                        // The notice sits right above the grid (no row gap).
+                                        .children(paused_notice)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(m.px(9.0))
+                                                .children(rows)
+                                                .children(empty),
+                                        ),
                                 ),
                         ),
                     ),
@@ -1150,6 +1212,7 @@ mod tests {
             allowed,
             presences: vec![],
             unavailable: SharedString::default(),
+            paused: false,
         }
     }
 

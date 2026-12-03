@@ -405,9 +405,10 @@ impl Workbench {
         // Inside Edit the bar joins the draft as one more intention (no new message, as in
         // the reference); outside it is saved at once and confirmed.
         let editing = self.session.editing();
+        let disabled = self.plugin_disabled_owners();
         let ok = self
             .session
-            .save_bar(&bar, &self.ports.surfaces, &[], &mut self.store)
+            .save_bar(&bar, &self.ports.surfaces, &disabled, &mut self.store)
             .is_ok();
         let now = geppui::now(cx);
         if ok {

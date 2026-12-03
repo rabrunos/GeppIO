@@ -26,6 +26,8 @@ pub struct ScrollArea {
     /// The classic bar takes its gutter only while the content overflows (`overflow: auto`).
     auto: bool,
     both: bool,
+    /// Sized by its content up to this height (a dialog) instead of filling its parent.
+    max_height: Option<Pixels>,
     /// Bars decided from known sizes (vertical, horizontal); otherwise from the last frame.
     bars: Option<(bool, bool)>,
     /// Keeps the offset but takes no wheel or drag (inert content while editing).
@@ -46,6 +48,7 @@ pub fn scroll_area(id: impl Into<SharedString>, handle: &ScrollHandle) -> Scroll
         thin: false,
         auto: false,
         both: false,
+        max_height: None,
         bars: None,
         locked: false,
         keyboard: None,
@@ -97,6 +100,12 @@ impl ScrollArea {
     /// overflows (read from the previous frame), like the thin platform bar.
     pub fn auto_gutter(mut self) -> Self {
         self.auto = true;
+        self
+    }
+    /// Takes its content's height up to `height` (CSS px are the caller's: pass device
+    /// pixels already scaled) and scrolls beyond it, as a `max-height` box does.
+    pub fn max_height(mut self, height: Pixels) -> Self {
+        self.max_height = Some(height);
         self
     }
     /// Chromium's thin platform scrollbar (widget contents).
@@ -376,7 +385,8 @@ impl RenderOnce for ScrollArea {
                         }
                     })
             })
-            .size_full()
+            .when_some(self.max_height, |el, h| el.w_full().max_h(h))
+            .when(self.max_height.is_none(), |el| el.size_full())
             .pr(if reserve { m.px(self.gutter) } else { px(0.0) })
             .pb(if reserve_x {
                 m.px(self.gutter)
@@ -401,31 +411,49 @@ impl RenderOnce for ScrollArea {
                 .children(self.children)
                 .overflow_y_scroll()
         };
-        div().relative().size_full().child(scroller).child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let p = Paint { bounds, ..paint };
-                    let gutter = f32::from(p.m.px(p.gutter));
-                    let (vertical, horizontal) = bars.unwrap_or((
-                        f32::from(handle.max_offset().y) > 0.5,
-                        both && f32::from(handle.max_offset().x) > 0.5,
-                    ));
-                    let corner = |shown: bool| if shown { gutter } else { 0.0 };
-                    // Decided bars paint only where a gutter was reserved.
-                    if bars.is_none_or(|(v, _)| v) {
-                        paint_scrollbar(&p, &handle, Axis::Vertical, corner(horizontal), window);
-                    }
-                    if both && horizontal {
-                        paint_scrollbar(&p, &handle, Axis::Horizontal, corner(vertical), window);
-                    }
-                },
+        let fit = self.max_height.is_some();
+        div()
+            .relative()
+            .when(fit, |el| el.w_full())
+            .when(!fit, |el| el.size_full())
+            .child(scroller)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let p = Paint { bounds, ..paint };
+                        let gutter = f32::from(p.m.px(p.gutter));
+                        let (vertical, horizontal) = bars.unwrap_or((
+                            f32::from(handle.max_offset().y) > 0.5,
+                            both && f32::from(handle.max_offset().x) > 0.5,
+                        ));
+                        let corner = |shown: bool| if shown { gutter } else { 0.0 };
+                        // Decided bars paint only where a gutter was reserved.
+                        if bars.is_none_or(|(v, _)| v) {
+                            paint_scrollbar(
+                                &p,
+                                &handle,
+                                Axis::Vertical,
+                                corner(horizontal),
+                                window,
+                            );
+                        }
+                        if both && horizontal {
+                            paint_scrollbar(
+                                &p,
+                                &handle,
+                                Axis::Horizontal,
+                                corner(vertical),
+                                window,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
     }
 }
 

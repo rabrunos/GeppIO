@@ -206,6 +206,38 @@ to ignored `.local/plugin-packages/*` using the existing TypeScript dependency. 
 through Settings; the core build never imports it. Adding another ready package needs no core edit
 or rebuild. The counter contributes a working button; pulse runs a disposable timer with zero widgets.
 
+## Native host: management without a runtime (0.1.0-alpha.125)
+
+By owner decision (2026-12-03) the native host only reproduces the reference's plugin
+appearance and usage. It reads manifests and persists an inventory. It never reads, imports,
+evaluates or runs plugin code. It has no WebView, API 3 surface or signature check. The plugin
+language and its security are designed after the Electron host is retired.
+
+- **Inventory:** `geppio_core::plugins` ports the `shared/plugins.ts` manifest rules (schema 1,
+  API 1/2/3, ids, widgets, surfaces, `compositionTemplates`, 16 KiB) with the reference texts.
+  It also holds the phases and the notifications. `plugins.v1.json` in the native profile
+  (`{"kind":"geppio-native-plugins","version":1,"developerMode",…,"plugins":[…]}`) keeps each
+  plugin's source, enabled state, order and accepted `plugin.json` text with its SHA-256.
+  Unusable records stay byte-for-byte as error cards until removed. The file is written to an
+  exclusive temp file, renamed and read back; a changed file blocks the write. Electron data
+  is never imported.
+- **External folders:** "Carregar pasta local" (developer mode, 32 plugins) opens the native
+  folder dialog and reads only `plugin.json`. It records the folder's identity chain, the
+  Explorer's (`store::inspect`), and adds the plugin disabled ("Carregar desativado"). Boot and
+  every activation verify the chain and the manifest bytes; a moved, replaced or missing folder
+  is unavailable or Falha. "Recarregar" accepts the folder's current manifest.
+- **Phases:** enabling shows Ativando, then Ativo with "Execução de plugins indisponível nesta
+  versão."; disabling shows Desativando, then Desativado. Developer mode off pauses external
+  folders with the reference text and keeps their data and positions.
+- **Signed packages:** "Instalar arquivo assinado" opens the `.gpp` file dialog and refuses:
+  "Pacotes assinados chegam com a nova linguagem de plugins. Nada foi instalado." No byte of
+  the package is read.
+- **Widgets and templates:** the registry follows the inventory (`widgetRegistry`). A plugin's
+  widgets are placeable while it is active; their body is a placeholder in the reference frame
+  ("Conteúdo do plugin indisponível nesta versão."). Paused or removed plugins follow the
+  reference's paused and recovery rules. Templates of available plugins appear under "Modelos
+  de plugins" in the composition library.
+
 ## Future design intent
 
 External service authentication belongs to its corresponding plugin. The proposed optional

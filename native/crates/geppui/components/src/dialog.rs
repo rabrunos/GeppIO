@@ -10,7 +10,7 @@ use gpui::{
     Window, deferred, div, prelude::FluentBuilder, px,
 };
 
-use crate::{css_weight, icon_button, metrics, popover::enter_progress};
+use crate::{css_weight, icon_button, metrics, popover::enter_progress, scroll_area};
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -105,6 +105,15 @@ impl RenderOnce for Dialog {
             },
         );
         let panel = state.read(cx).panel.clone();
+        let scroll = window
+            .use_keyed_state(
+                ElementId::Name(SharedString::from(format!("{}::scroll", self.id))),
+                cx,
+                |_, _| gpui::ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
+        let max_h = f32::from(viewport.height) - f32::from(m.px(18.0));
         if !state.read(cx).placed {
             state.update(cx, |s, _| s.placed = true);
             let (panel, initial) = (panel.clone(), self.initial_focus.clone());
@@ -155,9 +164,8 @@ impl RenderOnce for Dialog {
                         .relative()
                         .top(px(lift))
                         .w(px(width))
-                        .max_h(px(f32::from(viewport.height) - f32::from(m.px(18.0))))
-                        .py(m.px(18.0))
-                        .px(m.px(22.0))
+                        .max_h(px(max_h))
+                        .overflow_hidden()
                         .rounded(m.px(14.0))
                         .border(m.border(1.0))
                         .border_color(t.border)
@@ -170,22 +178,37 @@ impl RenderOnce for Dialog {
                         .when_some(dismiss_outside, |el, h| {
                             el.on_mouse_down_out(move |_: &MouseDownEvent, w, cx| h(w, cx))
                         })
+                        // `.profile-dialog.ui-scrollbar { overflow: auto }`: a taller dialog
+                        // (Settings with plugins) scrolls as a whole, with the 11px custom bar
+                        // inside the border only while it overflows.
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(m.px(11.0))
+                            scroll_area(format!("{}::scroller", self.id), &scroll)
+                                .gutter(11.0, 5.0)
+                                .arrows(true)
+                                .auto_gutter()
+                                .max_height(px(max_h - 2.0 * f32::from(m.border(1.0))))
                                 .child(
                                     div()
-                                        .text_size(m.px(18.0))
-                                        .line_height(m.px(28.0))
-                                        .font_weight(css_weight(600.0))
-                                        .child(self.title.clone()),
-                                )
-                                .child(close),
-                        )
-                        .children(self.children),
+                                        .py(m.px(18.0))
+                                        .px(m.px(22.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(m.px(11.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(m.px(18.0))
+                                                        .line_height(m.px(28.0))
+                                                        .font_weight(css_weight(600.0))
+                                                        .child(self.title.clone()),
+                                                )
+                                                .child(close),
+                                        )
+                                        .children(self.children),
+                                ),
+                        ),
                 ),
         )
         .with_priority(2)

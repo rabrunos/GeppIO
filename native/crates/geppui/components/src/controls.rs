@@ -89,7 +89,8 @@ impl RenderOnce for Switch {
             .border(m.border(1.0))
             .border_color(if on { t.accent } else { t.input_border })
             .bg(if on { t.accent } else { t.input })
-            .when(self.disabled, |el| el.opacity(0.5))
+            // `.workspace-switch` has no `:disabled` rule: a disabled switch looks the same
+            // (a paused plugin's card) and only stops taking input.
             .when(!self.disabled, |el| el.cursor_pointer())
             .when_some(handler, |el, h| el.on_click(move |_, w, cx| h(&!on, w, cx)))
             .child(

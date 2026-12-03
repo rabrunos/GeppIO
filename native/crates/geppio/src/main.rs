@@ -25,6 +25,8 @@ mod options;
 mod pairs_view;
 mod panels;
 mod platform;
+mod plugins_fs;
+mod plugins_view;
 mod prefs;
 mod presentations_view;
 mod quick_open_view;

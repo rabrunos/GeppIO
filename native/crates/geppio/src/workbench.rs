@@ -71,6 +71,7 @@ pub struct Workbench {
     pub(crate) profile_anchor: AnchorHandle,
     pub(crate) chevron: Transition,
     pub(crate) panels: Panels,
+    pub(crate) plugins: crate::plugins_view::PluginHost,
     pub(crate) bars: BarsUi,
     pub(crate) compositions: crate::compositions_view::CompositionsUi,
     /// The selected experience and GeppIO Code's presentation state.
@@ -220,10 +221,14 @@ impl Workbench {
             demo,
         };
         store.seed_demo_from_main();
+        // The plugin inventory is read and its folders verified first: its widget types are
+        // part of the registry the stored layout is parsed against.
+        let plugins = crate::plugins_view::PluginHost::boot(options.profile.as_deref());
+        let registry = plugins.registry(&widget_registry(&[], demo), &[], demo);
         // An unreadable file is kept and opens in recovery; only a missing one starts fresh.
         let mut session = match store.get() {
-            Ok(stored) => EditSession::open(widget_registry(&[], demo), stored.as_deref(), demo),
-            Err(_) => EditSession::open_unreadable(widget_registry(&[], demo), demo),
+            Ok(stored) => EditSession::open(registry, stored.as_deref(), demo),
+            Err(_) => EditSession::open_unreadable(registry, demo),
         };
         // Region chrome lives in the layout document (`organization.chrome`). The regions an
         // older host kept in preferences.json seed a document that still shows the default
@@ -331,6 +336,7 @@ impl Workbench {
             profile_anchor: AnchorHandle::default(),
             chevron: Transition::new(0.0),
             panels: Panels::new(cx),
+            plugins,
             bars: BarsUi::new(cx),
             compositions: crate::compositions_view::CompositionsUi::new(cx),
             apps: crate::app_host::AppHost::new(&chrome, cx),
@@ -392,6 +398,7 @@ impl Workbench {
             name_field,
             base_zoom: options.zoom,
         };
+        this.plugins_started(cx);
         this.automation.start(&mut this.regions, cx);
         if this.automation.trace.is_some() {
             // T5: the theme toggle's 140ms icon scale is traced with the frames.

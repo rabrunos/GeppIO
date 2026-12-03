@@ -4,7 +4,7 @@
 //! - the Settings dialog and its "Desenvolvimento e recuperação" page;
 //! - the notification center;
 //! - the project menu with its rename and information dialogs;
-//! - the plugins popover (the inventory is empty until the plugin runtime exists);
+//! - the plugins popover shell (its content lives in `plugins_view`);
 //! - the About dialog.
 //!
 //! Only one of them is open at a time, like the reference's `headerMenu`.
@@ -13,7 +13,7 @@ use geppio_core::workbench::notifications::{
     Notification, NotificationAction, reduce_notifications, unread,
 };
 use geppui::{
-    AnchorHandle, DialogButtonKind, Placement, TextField, ThemeName, checkbox, css_weight, dialog,
+    AnchorHandle, DialogButtonKind, TextField, ThemeName, checkbox, css_weight, dialog,
     dialog_button, icon, menu_item, popover, popover_heading, select, switch, text_action,
 };
 use gpui::{
@@ -42,6 +42,10 @@ pub enum Menu {
     OrganizeTabs,
     /// The editor's "Cópias de rascunhos" popover.
     DraftRecovery,
+    /// "Detalhes do plugin" (the plugins popover closes behind it).
+    PluginDetails,
+    /// The composition library's "Modelos de plugins".
+    PluginTemplates,
 }
 
 /// Header panel state that is not the open panel itself.
@@ -59,7 +63,6 @@ pub struct Panels {
     pub plugin_search: Entity<TextField>,
     pub plugin_sort: SharedString,
     pub plugin_filter: &'static str,
-    pub developer_mode: bool,
     /// Focus to return to when the panel closes (its trigger).
     pub trigger: Option<FocusHandle>,
 }
@@ -89,7 +92,6 @@ impl Panels {
             plugin_search,
             plugin_sort: "original".into(),
             plugin_filter: "all",
-            developer_mode: false,
             trigger: None,
         }
     }
@@ -114,7 +116,7 @@ fn divider(m: geppui::Metrics, t: geppui::Theme) -> Div {
 
 /// A filter chip (`[data-notification-filter]`, `.plugin-filters .ui-button`).
 #[allow(clippy::too_many_arguments)]
-fn chip(
+pub(crate) fn chip(
     id: impl Into<SharedString>,
     label: SharedString,
     count: Option<(usize, bool)>,
@@ -284,7 +286,10 @@ impl Workbench {
         cx.notify();
     }
 
-    fn close_handler(&self, cx: &Context<Self>) -> impl Fn(&mut Window, &mut App) + 'static {
+    pub(crate) fn close_handler(
+        &self,
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) + 'static {
         let view = cx.entity().downgrade();
         move |window, cx| {
             let _ = view.update(cx, |this, cx| this.set_menu(None, None, Some(window), cx));
@@ -328,8 +333,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Adds a notification (plugin events from stage E use this).
-    #[allow(dead_code)]
+    /// Adds a notification (the plugin manager's events).
     pub(crate) fn notify_event(&mut self, item: Notification, cx: &mut Context<Self>) {
         self.notification_action(NotificationAction::Add(item), cx);
     }
@@ -366,6 +370,8 @@ impl Workbench {
             Menu::Workspace => self.workspace_popover(m, window, cx),
             Menu::OrganizeTabs => self.document_organize_menu(m, cx),
             Menu::DraftRecovery => self.recovery_popover(m, window, cx),
+            Menu::PluginDetails => self.plugin_details_dialog(m, t, tr, cx),
+            Menu::PluginTemplates => self.plugin_templates_dialog(m, t, tr, cx),
         }]
     }
 
@@ -738,7 +744,6 @@ impl Workbench {
                 geppui::button(id).label(label).text(13.0, 400.0)
             };
             let message = tr.t(self.session.message());
-            let developer = self.panels.developer_mode;
             div()
                 .child(
                     text_action("settings-back", tr.t("Voltar às configurações")).on_click(
@@ -828,62 +833,7 @@ impl Workbench {
                                 .child(tr.t("Importar layout")),
                         ),
                 )
-                .child(
-                    // `PluginSettings`: the signed-package install and the local folder arrive
-                    // with the plugin runtime (stage E), as in the Plugins popover.
-                    div()
-                        .id("settings-plugins")
-                        .role(gpui::Role::Region)
-                        .aria_label("Plugins")
-                        .flex()
-                        .flex_col()
-                        .child(div().child("Plugins"))
-                        .child(div().child(tr.t(
-                            "Instale um arquivo .gpp assinado por uma chave autorizada para o plugin.",
-                        )))
-                        .child(
-                            div().flex().child(
-                                tool("settings-plugins-install", tr.t("Instalar arquivo assinado"))
-                                    .primary()
-                                    .disabled(true),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-developer-row")
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(m.px(11.0))
-                                .min_h(m.px(41.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.panels.developer_mode = !developer;
-                                    cx.notify();
-                                }))
-                                .child(tr.t("Modo desenvolvedor"))
-                                .child(
-                                    checkbox("settings-developer", developer)
-                                        .label(tr.t("Modo desenvolvedor"))
-                                        .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                                            this.panels.developer_mode = *on;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(div().child(tr.t(
-                            "As APIs 1 e 2 executam código local confiável. A API 3 usa superfícies isoladas com permissões de comunicação. Desligar o modo pausa as pastas e preserva seus dados e posições.",
-                        )))
-                        .when(developer, |el| {
-                            el.child(
-                                div().flex().child(
-                                    tool("settings-plugins-folder", tr.t("Carregar pasta local"))
-                                        .disabled(true),
-                                ),
-                            )
-                        })
-                        .child(div().child(tr.t("Nenhum plugin instalado."))),
-                )
+                .child(self.plugin_settings_section(m, t, tr, cx))
                 .into_any_element()
         };
         let _ = window;
@@ -1446,221 +1396,6 @@ impl Workbench {
                             )
                             .child(div().flex_1().min_w_0().child(v))
                     })),
-            )
-            .into_any_element()
-    }
-
-    fn plugins_popover(
-        &self,
-        m: geppui::Metrics,
-        t: geppui::Theme,
-        tr: Tr,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let heading = popover_heading(
-            "plugins-heading",
-            "Plugins",
-            Some(tr.t("As ferramentas que fazem parte do seu espaço.")),
-            tr.t("Fechar"),
-            self.close_handler(cx),
-            window,
-            cx,
-        )
-        .into_any_element();
-        let focused = self.panels.plugin_search.read(cx).is_focused(window);
-        self.panels
-            .plugin_search
-            .update(cx, |f, _| f.set_placeholder(tr.t("Buscar plugins…")));
-        let filter = self.panels.plugin_filter;
-        let mut filter_chips: Vec<gpui::AnyElement> = Vec::new();
-        for (id, label) in [
-            ("all", "Todos"),
-            ("active", "Ativos"),
-            ("disabled", "Desativados"),
-        ] {
-            let el = chip(
-                SharedString::from(format!("plugin-filter-{id}")),
-                tr.t(label),
-                Some((0, false)),
-                filter == id,
-                true,
-                m,
-                t,
-                cx,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.panels.plugin_filter = id;
-                cx.notify();
-            }));
-            filter_chips.push(el.into_any_element());
-        }
-        let developer = self.panels.developer_mode;
-        let clear_focus =
-            geppui::button::registered_focus(&SharedString::from("plugins-clear-filters"), cx);
-        popover("plugins", &self.panels.plugins_anchor)
-            .placement(Placement::Below)
-            .width(650.0)
-            .height(620.0)
-            .contained()
-            .on_dismiss(self.close_handler(cx))
-            .on_escape(self.close_handler(cx))
-            .child(heading)
-            .child(
-                div()
-                    .flex()
-                    .gap(m.px(11.0))
-                    .child(div().flex_1().child(search_box(
-                        &self.panels.plugin_search,
-                        focused,
-                        m,
-                        t,
-                    )))
-                    .child(
-                        div().w(m.px(145.0)).child(
-                            select(
-                                "plugins-sort",
-                                vec![
-                                    ("original".into(), tr.t("Ordem original")),
-                                    ("name".into(), tr.t("Nome (A–Z)")),
-                                ],
-                                self.panels.plugin_sort.clone(),
-                            )
-                            .label(tr.t("Ordenar plugins"))
-                            .metrics(36.0, 11.0, 15.0)
-                            .on_change(cx.listener(
-                                |this, v: &SharedString, _, cx| {
-                                    this.panels.plugin_sort = v.clone();
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("plugins-developer-row")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .min_h(m.px(41.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.panels.developer_mode = !developer;
-                        cx.notify();
-                    }))
-                    .child(tr.t("Modo desenvolvedor"))
-                    .child(
-                        switch("plugins-developer", developer)
-                            .label(tr.t("Modo desenvolvedor"))
-                            .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                                this.panels.developer_mode = *on;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .my(m.px(9.0))
-                    .flex()
-                    .gap(m.px(4.0))
-                    .children(filter_chips),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .px(m.px(11.0))
-                    .py(m.px(28.0))
-                    .text_size(m.px(12.0))
-                    .text_color(t.text_muted)
-                    .child(
-                        div()
-                            .mb(m.px(9.0))
-                            .child(tr.t("Nenhum plugin encontrado. Tente outra busca ou filtro.")),
-                    )
-                    .child(
-                        div()
-                            .id("plugins-clear-filters")
-                            .role(gpui::Role::Button)
-                            .aria_label(tr.t("Limpar filtros"))
-                            .track_focus(&clear_focus)
-                            .focus_visible(move |s| {
-                                s.shadow(vec![
-                                    gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), t.ring)
-                                        .spread_radius(gpui::px(2.0)),
-                                ])
-                            })
-                            .px(m.px(6.0))
-                            .py(m.px(4.0))
-                            .rounded(m.px(6.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.control_hover).text_color(t.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.panels.plugin_filter = "all";
-                                this.panels
-                                    .plugin_search
-                                    .update(cx, |f, cx| f.set_text("", cx));
-                                cx.notify();
-                            }))
-                            .child(tr.t("Limpar filtros")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(m.px(11.0))
-                    .mt(m.px(9.0))
-                    .pt(m.px(9.0))
-                    .border_t(m.border(1.0))
-                    .border_color(t.border)
-                    .text_size(m.px(11.0))
-                    .text_color(t.text_muted)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(tr.f("{0} de {1} plugins", &["0", "0"]))
-                            .child(
-                                div()
-                                    .mt(m.px(3.0))
-                                    .text_size(m.px(10.0))
-                                    .child(tr.f("{0} plugins ativos", &["0"])),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(m.px(4.0))
-                            .child(
-                                text_action("plugins-manage", tr.t("Gerenciar widgets")).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_menu(None, None, Some(window), cx);
-                                        this.begin_edit(cx);
-                                    }),
-                                ),
-                            )
-                            // The signed-package install arrives with the plugin runtime (stage E).
-                            .child(
-                                text_action("plugins-install", tr.t("Instalar arquivo assinado"))
-                                    .disabled(true),
-                            )
-                            .when(developer, |el| {
-                                el.child(
-                                    text_action(
-                                        "plugins-load-folder",
-                                        tr.t("Carregar pasta local"),
-                                    )
-                                    .disabled(true),
-                                )
-                            }),
-                    ),
             )
             .into_any_element()
     }
