@@ -289,6 +289,7 @@ impl Workbench {
         let search = cx.new(|cx| {
             TextField::new(cx)
                 .font(12.0, 16.0)
+                .search()
                 .placeholder(crate::i18n::t("Buscar widgets…"))
                 .label(crate::i18n::t("Buscar widgets ou plugins"))
         });

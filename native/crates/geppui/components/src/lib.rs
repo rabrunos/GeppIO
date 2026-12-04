@@ -44,7 +44,7 @@ pub use editor::{CodeEditor, CodeEditorEvent, EditorColors, EditorStyle};
 pub use icon::{Icon, icon};
 pub use metrics::{Metrics, Placed, Rect, UI_FONT, css_weight};
 pub use motion::{CubicBezier, Transition, Tween};
-pub use outline::{dashed_outline, outline_geometry};
+pub use outline::{css_dashed_border, dashed_outline, outline_geometry};
 pub use popover::{Placement, Popover, menu_item, popover, popover_heading};
 pub use scroll::{ScrollArea, bars_needed, scroll_area};
 pub use text::{SpacedText, spaced_text};

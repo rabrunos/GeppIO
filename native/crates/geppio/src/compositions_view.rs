@@ -148,7 +148,12 @@ pub struct CompositionsUi {
 
 impl CompositionsUi {
     pub fn new(cx: &mut Context<Workbench>) -> Self {
-        let search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0).max_length(1024));
+        let search = cx.new(|cx| {
+            TextField::new(cx)
+                .font(12.0, 16.0)
+                .max_length(1024)
+                .search()
+        });
         let name_field = cx.new(|cx| TextField::new(cx).max_length(40).font(13.0, 18.0));
         let import_name = cx.new(|cx| {
             TextField::new(cx)
@@ -1938,20 +1943,9 @@ impl Workbench {
                                     .absolute()
                                     .top(m.px(5.0))
                                     .right(m.px(5.0))
-                                    .opacity(
-                                        controls_opacity.max(
-                                            if self
-                                                .compositions
-                                                .options
-                                                .as_ref()
-                                                .is_some_and(|(o, _)| *o == id)
-                                            {
-                                                1.0
-                                            } else {
-                                                0.0
-                                            },
-                                        ),
-                                    )
+                                    // Shown on the card's hover or its own focus only: an
+                                    // open menu holds the focus, so the button hides with it.
+                                    .opacity(controls_opacity)
                                     .child(geppui::titled(
                                         tile_control(
                                             SharedString::from(format!(

@@ -144,6 +144,56 @@ pub fn dashed_outline(width: f64, height: f64, m: Metrics, color: Hsla) -> impl 
     .size_full()
 }
 
+/// Chromium's `border: 1px dashed` around a rounded box of corner `radius` (CSS px): 3px
+/// dashes and 2px gaps (as measured on the reference's `.layout-empty-slot`), butt caps,
+/// following the corners. Paints over its own bounds.
+pub fn css_dashed_border(radius: f32, m: Metrics, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let half = f32::from(m.px(1.0)) / 2.0;
+            let (x, y) = (
+                f32::from(bounds.origin.x) + half,
+                f32::from(bounds.origin.y) + half,
+            );
+            let (right, bottom) = (
+                f32::from(bounds.origin.x + bounds.size.width) - half,
+                f32::from(bounds.origin.y + bounds.size.height) - half,
+            );
+            let r = f32::from(m.px(radius))
+                .min((right - x) / 2.0)
+                .min((bottom - y) / 2.0)
+                .max(0.0);
+            let at = |px_: f32, py: f32| point(px(px_), px(py));
+            let corner = point(px(r), px(r));
+            let mut path = PathBuilder::stroke(m.px(1.0))
+                .with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: f32::from(m.px(1.0)),
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Miter,
+                    miter_limit: 4.0,
+                }))
+                .dash_array(&[m.px(3.0), m.px(2.0)]);
+            path.move_to(at(x + r, y));
+            path.line_to(at(right - r, y));
+            path.arc_to(corner, px(0.0), false, true, at(right, y + r));
+            path.line_to(at(right, bottom - r));
+            path.arc_to(corner, px(0.0), false, true, at(right - r, bottom));
+            path.line_to(at(x + r, bottom));
+            path.arc_to(corner, px(0.0), false, true, at(x, bottom - r));
+            path.line_to(at(x, y + r));
+            path.arc_to(corner, px(0.0), false, true, at(x + r, y));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

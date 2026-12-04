@@ -93,6 +93,9 @@ pub struct RailDrag {
     pub pointer_x: f32,
     pub pointer_y: f32,
     pub started: bool,
+    /// The pointer's offset below the bar's top when pressed: the bar follows the pointer
+    /// with it (`translateY(py - offset - natural)`).
+    pub offset: f32,
     /// Custom bars in their provisional order.
     pub order: Vec<String>,
 }
@@ -132,8 +135,8 @@ pub struct BarsUi {
 impl BarsUi {
     pub fn new(cx: &mut Context<Workbench>) -> Self {
         let name_field = cx.new(|cx| TextField::new(cx).max_length(40).font(13.0, 18.0));
-        let widget_search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0));
-        let library_search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0));
+        let widget_search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0).search());
+        let library_search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0).search());
         cx.subscribe(&name_field, |this, _, event, cx| match event {
             geppui::TextFieldEvent::Submitted => this.submit_bar(cx),
             geppui::TextFieldEvent::Changed => cx.notify(),
@@ -485,12 +488,16 @@ impl Workbench {
             return;
         }
         let order: Vec<String> = self.custom_bars().into_iter().map(|b| b.id).collect();
+        let index = order.iter().position(|b| b == id).unwrap_or(0);
+        let top =
+            self.rail_top() + TOOLS_TOP + 9.0 - self.rail_scrolled() + index as f32 * BAR_PITCH;
         self.bars.reorder = Some(RailDrag {
             id: id.to_owned(),
             origin_y: y,
             pointer_x: 0.0,
             pointer_y: y,
             started: false,
+            offset: (y - top).clamp(0.0, 32.0),
             order,
         });
     }
@@ -507,7 +514,7 @@ impl Workbench {
             }
             if drag.started {
                 // Provisional order: the dragged bar goes before the first sibling whose
-                // midpoint is below the pointer.
+                // midpoint, where it sits now, is below the pointer (`insertBefore(next)`).
                 let first = rail_top + TOOLS_TOP + 9.0 - scrolled;
                 let index = drag.order.iter().position(|b| *b == drag.id).unwrap_or(0);
                 let others: Vec<String> = drag
@@ -516,8 +523,13 @@ impl Workbench {
                     .filter(|b| **b != drag.id)
                     .cloned()
                     .collect();
-                let slot = ((pos.1 - first - 16.0) / BAR_PITCH + 0.5).floor().max(0.0) as usize;
-                let slot = slot.min(others.len());
+                let slot = drag
+                    .order
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| **b != drag.id)
+                    .position(|(i, _)| pos.1 < first + i as f32 * BAR_PITCH + 16.0)
+                    .unwrap_or(others.len());
                 if slot != index {
                     let before: HashMap<String, usize> = drag
                         .order
@@ -722,7 +734,7 @@ impl Workbench {
             .reorder
             .as_ref()
             .filter(|d| d.started)
-            .map(|d| (d.id.clone(), d.pointer_y));
+            .map(|d| (d.id.clone(), d.pointer_y - d.offset, d.pointer_y));
         let rail_top = self.rail_top();
         let scrolled = self.rail_scrolled();
         // `.sidebar-rail-tools` padding (9px top and bottom) around 32px buttons with 9px gaps.
@@ -739,6 +751,8 @@ impl Workbench {
             .size(size, glyph_size)
             .color(t.text_muted)
             .selected(current)
+            // The dragged bar holds the pointer: the bars it passes show no hover.
+            .hoverable(dragging.is_none())
             .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
                 // Pointer clicks select on release via the reorder gesture in Edit.
                 if !(this.editing() && id != HOME && e.standard_click()) || e.is_keyboard() {
@@ -756,8 +770,8 @@ impl Workbench {
                 // Position inside the scrolling column; on screen it is offset by the scroll.
                 let natural = 9.0 + i as f32 * BAR_PITCH;
                 let (dy, dragged) = match &dragging {
-                    Some((d, py)) if *d == bar.id => {
-                        (*py - rail_top - TOOLS_TOP + scrolled - natural - 16.0, true)
+                    Some((d, top, _)) if *d == bar.id => {
+                        (*top - rail_top - TOOLS_TOP + scrolled - natural, true)
                     }
                     _ => (flip.get(&bar.id).copied().unwrap_or(0.0), false),
                 };
@@ -817,7 +831,7 @@ impl Workbench {
                     .into_any_element()
             })
             .collect();
-        let reorder_zone = dragging.as_ref().map(|(_, py)| {
+        let reorder_zone = dragging.as_ref().map(|(_, _, py)| {
             let over = self.rail_tools_contains(*py, rail_top);
             let h = (rail.h as f32) * 2.0 / 3.0 - TOOLS_TOP - 4.0;
             div()

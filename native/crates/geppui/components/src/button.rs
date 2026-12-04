@@ -274,6 +274,8 @@ pub struct IconButton {
     pressed: Option<bool>,
     destructive: bool,
     disabled: bool,
+    /// Shows its hover state (off while another element holds the pointer).
+    hoverable: bool,
     on_click: Option<ClickHandler>,
     focus: Option<FocusHandle>,
 }
@@ -293,6 +295,7 @@ pub fn icon_button(id: impl Into<SharedString>, icon: impl Into<SharedString>) -
         pressed: None,
         destructive: false,
         disabled: false,
+        hoverable: true,
         on_click: None,
         focus: None,
     }
@@ -341,6 +344,12 @@ impl IconButton {
         self.destructive = true;
         self
     }
+    /// `false` drops the hover look, as the page does while a pointer capture elsewhere
+    /// (a drag) keeps `:hover` off this button.
+    pub fn hoverable(mut self, hoverable: bool) -> Self {
+        self.hoverable = hoverable;
+        self
+    }
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -364,7 +373,7 @@ impl RenderOnce for IconButton {
         let t = crate::theme(cx);
         let m = metrics(window, cx);
         let (state, hovered, progress) = hover_state(&self.id, window, cx);
-        let hovered = hovered && !self.disabled;
+        let hovered = hovered && !self.disabled && self.hoverable;
         let quiet = state.read(cx).pressed;
         let rest = self.color.unwrap_or(t.text);
         let (bg, fg) = match (hovered, self.selected, self.destructive) {
@@ -378,7 +387,7 @@ impl RenderOnce for IconButton {
             (false, true, _) => (Some(t.accent_soft), t.accent),
             (false, false, _) => (None, rest),
         };
-        let scale = if self.disabled {
+        let scale = if self.disabled || !self.hoverable {
             1.0
         } else {
             1.0 + 0.1 * progress

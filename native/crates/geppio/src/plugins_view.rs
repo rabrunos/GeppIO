@@ -1362,8 +1362,9 @@ impl Workbench {
                                                                 .spread_radius(gpui::px(2.0)),
                                                             ])
                                                         })
+                                                        // A bare `.ui-button`: no vertical
+                                                        // padding, 9px under the message.
                                                         .px(m.px(6.0))
-                                                        .py(m.px(4.0))
                                                         .rounded(m.px(6.0))
                                                         .cursor_pointer()
                                                         .hover(move |s| {

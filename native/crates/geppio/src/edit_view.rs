@@ -405,6 +405,10 @@ impl Workbench {
                         ..catalog.clone()
                     }));
                 }
+                // The reference focuses the search in the same effect that switches to the
+                // Widgets tab: while that tab is still `hidden` (Composições was showing, as
+                // after choosing a format), `focus()` does nothing and focus stays put.
+                let search_shown = catalog.tab == CatalogTab::Widgets;
                 catalog.slot = Some(id);
                 catalog.tab = CatalogTab::Widgets;
                 catalog.search.clear();
@@ -417,7 +421,9 @@ impl Workbench {
                 if !self.edit.catalog_open {
                     self.edit.set_catalog(true, now, reduced);
                 }
-                self.edit.focus = Some(FocusRequest::Search);
+                if search_shown {
+                    self.edit.focus = Some(FocusRequest::Search);
+                }
                 self.edit.slot_motion = (!reduced).then_some(now);
             }
         }
@@ -1857,9 +1863,9 @@ impl Workbench {
                         div()
                             .absolute()
                             .size_full()
-                            .child(geppui::dashed_outline(
-                                slot.width,
-                                slot.height,
+                            // `.layout-empty-slot { border: 1px dashed; border-radius: 11px }`.
+                            .child(geppui::css_dashed_border(
+                                11.0,
                                 m,
                                 if selected { t.accent } else { t.text_muted },
                             ))
@@ -1871,7 +1877,7 @@ impl Workbench {
                             .size_full()
                             .opacity(0.0)
                             .group_hover(group.clone(), |s| s.opacity(1.0))
-                            .child(geppui::dashed_outline(slot.width, slot.height, m, t.accent)),
+                            .child(geppui::css_dashed_border(11.0, m, t.accent)),
                     )
                     .child(
                         div()
@@ -2515,7 +2521,6 @@ impl Workbench {
                     .bg(t.surface)
                     .opacity(0.25)
                     .hover(|s| s.opacity(1.0))
-                    .focus(|s| s.opacity(1.0))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         let now = geppui::now(cx);
@@ -2537,7 +2542,18 @@ impl Workbench {
                 t,
                 window,
                 cx,
-            );
+            )
+            // `:is(:hover, :focus-visible)`: the focus Edit moves here after a pointer action
+            // keeps it faint (this replaces the ring style `focusable` set, so both are here).
+            .focus_visible({
+                let ring = t.ring;
+                move |s| {
+                    s.opacity(1.0).shadow(vec![
+                        gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), ring)
+                            .spread_radius(gpui::px(2.0)),
+                    ])
+                }
+            });
             below_header.push(
                 geppui::titled(
                     toggle,

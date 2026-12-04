@@ -1016,7 +1016,10 @@ impl Workbench {
                     bar: !shown,
                     vertical,
                     free_bar: free && !shown,
-                    floating: overlay,
+                    // No outer shadow: the reference's overlay `box-shadow: 0 15px 50px #0005`
+                    // never shows, because `.freeform-layer .widget-frame` has
+                    // `content-visibility: auto`, whose paint containment clips the frame's
+                    // ink overflow (S33 measures the plain region around the frame).
                     locked: editing,
                     ..Default::default()
                 },

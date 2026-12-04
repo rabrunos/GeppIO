@@ -118,6 +118,9 @@ pub struct ExplorerUi {
     /// The tree viewport, shared by the activity and the widget (one shows at a time).
     pub scroll: ScrollHandle,
     pub git_scroll: ScrollHandle,
+    /// Where "Atualizar" sits after the Git message, measured on the last frame: its x and
+    /// its line when it fits after the message's last line (inline flow), `None` otherwise.
+    pub git_inline: std::rc::Rc<std::cell::Cell<Option<(f32, usize)>>>,
     /// Folders a project may not contain (the app profile).
     protected: Vec<PathBuf>,
     /// The project popover's status (`WorkspaceStatus`); `None` until the first read.
@@ -155,11 +158,7 @@ impl ExplorerUi {
         profile: Option<PathBuf>,
         cx: &mut Context<Workbench>,
     ) -> Self {
-        let form_field = cx.new(|cx| {
-            TextField::new(cx)
-                .font(13.0, 18.0)
-                .weight(gpui::FontWeight::SEMIBOLD)
-        });
+        let form_field = cx.new(|cx| TextField::new(cx).font(13.0, 18.0));
         cx.subscribe(&form_field, |this, _, event, cx| match event {
             geppui::TextFieldEvent::Submitted => this.explorer_form_submit(cx),
             geppui::TextFieldEvent::Changed => cx.notify(),
@@ -178,6 +177,7 @@ impl ExplorerUi {
             tree_focused: false,
             scroll: ScrollHandle::new(),
             git_scroll: ScrollHandle::new(),
+            git_inline: std::rc::Rc::default(),
             protected,
             workspace: None,
             form: None,
@@ -1176,7 +1176,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let session = &self.explorer.session;
-        let disabled = self.explorer.busy || locked;
+        // `disabled = state.busy || editor.busy || session.locked`: a pending document
+        // operation (closing a dirty tab, a save) disables the whole Explorer too.
+        let disabled = self.explorer_disabled() || locked;
         let live = interactive && !locked;
         let rows = tree::rows(session);
         let focused = tree::focused(&rows, session.focus());
@@ -1341,6 +1343,19 @@ impl Workbench {
             let line = git::labels::explorer_line(git.busy, git.error.as_deref(), status);
             let title = git::labels::explorer_title(git.error.as_deref());
             let max = (height * 0.2).min(64.0);
+            let refresh = button("explorer-git-refresh")
+                .plain()
+                .label("Atualizar")
+                .accessible_name("Atualizar Git no Explorador")
+                .text(11.0, 400.0)
+                .foreground(t.text_muted)
+                .disabled(git.busy || disabled || !live)
+                .on_click(cx.listener(|this, _, _, cx| this.git_refresh(cx)));
+            let (inline, own_line) = match self.explorer.git_inline.get() {
+                Some((x, row)) => (Some((x, row, refresh)), None),
+                None => (None, Some(refresh)),
+            };
+            let line = SharedString::from(line);
             panel = panel.child(titled(
                 div()
                     .id("explorer-git-status")
@@ -1365,27 +1380,32 @@ impl Workbench {
                                     // so a line that just fits there (S80 at 125 %) fits here.
                                     .pr(m.px(8.0) - m.device_px(1.0))
                                     .py(m.px(3.0))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_end()
-                                    // The message and "Atualizar" flow like inline text:
-                                    // the button stays on the line while both fit, and
-                                    // a longer message wraps with the button below it.
-                                    .child(div().min_w_0().flex_shrink(1.0).child(line))
+                                    // The message and "Atualizar" flow like inline text: the
+                                    // button follows the message's last line while it fits
+                                    // there (measured on the last frame), else it starts the
+                                    // next line.
                                     .child(
-                                        div().ml(m.px(6.0)).child(
-                                            button("explorer-git-refresh")
-                                                .plain()
-                                                .label("Atualizar")
-                                                .accessible_name("Atualizar Git no Explorador")
-                                                .text(11.0, 400.0)
-                                                .foreground(t.text_muted)
-                                                .disabled(git.busy || disabled || !live)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.git_refresh(cx)
-                                                })),
-                                        ),
-                                    ),
+                                        div()
+                                            .relative()
+                                            .child(git_inline_probe(
+                                                line.clone(),
+                                                self.explorer.git_inline.clone(),
+                                                m,
+                                            ))
+                                            .child(line)
+                                            .when_some(inline, |el, (x, row, refresh)| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(x))
+                                                        .top(m.px(15.0) * row as f32)
+                                                        .child(refresh),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(own_line, |el, refresh| {
+                                        el.child(div().flex().ml(m.px(6.0)).child(refresh))
+                                    }),
                             ),
                     ),
                 "explorer-git-status",
@@ -1813,7 +1833,7 @@ impl Workbench {
         };
         let ring = t.ring;
         // `.explorer-name-form`: a grid with `gap: .7rem`; the label is a grid with
-        // `gap: .3rem`. The reference's dialog text renders semibold.
+        // `gap: .3rem`. Its text, the label and the field are regular weight.
         let body = div()
             .id("explorer-name-form")
             .flex()
@@ -1821,7 +1841,7 @@ impl Workbench {
             .gap(m.px(11.2))
             .text_size(m.px(13.0))
             .line_height(m.px(18.0))
-            .font_weight(css_weight(600.0))
+            .font_weight(css_weight(400.0))
             .child(div().whitespace_normal().child(format!(
                 "{}{}",
                 operation.location(),
@@ -1863,8 +1883,9 @@ impl Workbench {
                         .child(message),
                 )
             });
+        // The footer is the form's last grid item: its 22px margin adds to the 11.2px gap.
         let footer = div()
-            .mt(m.px(22.0))
+            .mt(m.px(22.0 + 11.2))
             .flex()
             .justify_end()
             .items_center()
@@ -1910,6 +1931,65 @@ fn close_warns(remembered: bool, memory_error: bool, profile_warning: bool) -> b
 /// (the close waited for another operation), did not update the memory.
 fn deadline_remembered(closing: Closing, save_needed: bool) -> bool {
     closing == Closing::Waiting && !save_needed
+}
+
+/// Measures where "Atualizar" goes after the Git message (`.explorer-git-status` is inline
+/// text with an inline button, `margin-left: 6px`): the message is wrapped at the block's
+/// width as its text element wraps it, and the button follows the last line when it fits
+/// there. A change is stored for the next frame, which is requested.
+fn git_inline_probe(
+    line: SharedString,
+    cell: std::rc::Rc<std::cell::Cell<Option<(f32, usize)>>>,
+    m: Metrics,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let run = |len| gpui::TextRun {
+                len,
+                font: gpui::Font {
+                    family: geppui::UI_FONT.into(),
+                    features: gpui::FontFeatures::default(),
+                    fallbacks: None,
+                    weight: gpui::FontWeight::NORMAL,
+                    style: gpui::FontStyle::Normal,
+                },
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let size = m.px(11.0);
+            let width = bounds.size.width;
+            let text = window.text_system();
+            let button = f32::from(
+                text.shape_line("Atualizar".into(), size, &[run(9)], None)
+                    .width,
+            );
+            let placed = text
+                .shape_text(line.clone(), size, &[run(line.len())], Some(width), None)
+                .ok()
+                .and_then(|lines| {
+                    let rows: usize = lines.iter().map(|l| l.wrap_boundaries.len() + 1).sum();
+                    let last = lines.last()?;
+                    let layout = &last.unwrapped_layout;
+                    let start = last.wrap_boundaries.last().map_or(0.0, |b| {
+                        f32::from(layout.runs[b.run_ix].glyphs[b.glyph_ix].position.x)
+                    });
+                    let end = f32::from(layout.width) - start;
+                    let x = end + f32::from(m.px(6.0));
+                    (x + button <= f32::from(width) + 0.01).then_some((x, rows - 1))
+                });
+            if cell.get() != placed {
+                cell.set(placed);
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 #[cfg(test)]

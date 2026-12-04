@@ -1106,8 +1106,12 @@ pub fn render(
                     )
                     .child(
                         div().flex_1().min_w_0().min_h_0().child(
+                            // `.widget-browser-content.ui-scrollbar` with
+                            // `scrollbar-gutter: stable`: the 11px custom bar's gutter is
+                            // always kept, so three columns pitch 100px at the reference width.
                             geppui::scroll_area("catalog-grid", &extra.grid_scroll)
-                                .thin()
+                                .gutter(11.0, 5.0)
+                                .arrows(true)
                                 .child(
                                     div()
                                         .relative()

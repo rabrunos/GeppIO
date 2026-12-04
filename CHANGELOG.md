@@ -2,6 +2,25 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.127] — 2026-12-04
+
+- **Native host: differences from the final side-by-side sweep against the reference (#75).** No new crate.
+  - **Widget card titles** wrap as the reference's do ("Explorador de / arquivos"), so the body starts where the reference's does. Only bar headings keep the one-line ellipsis.
+  - **Explorer:**
+    - In a folder without Git, "Atualizar" follows the notice's last line when it fits, 6px after it, as the reference's inline button does. The notice no longer adds a hidden fifth line.
+    - While a file operation is pending, the whole Explorer is disabled: header icons, Renomear, tree rows and Atualizar.
+    - "Criar arquivo" and "Renomear arquivo" have the reference's height and field-to-buttons gap, with regular-weight body text and field.
+  - **Notification center:** with many entries the panel grows up to the window's top margin, as the reference's popover does, and scrolls inside with the 11px custom bar. Nothing is clipped. "Você está em dia" is bold.
+  - **Search fields:** `geppui::TextField::search` adds Chromium's clear button for `type="search"`. It shows at the right end while there is text and the field is focused or hovered, and it clears the text, keeps focus and records undo. It is used by the widget catalog, the bar widget and library searches, the composition search and the plugin search.
+  - **Overlay presentation:** the frame no longer has a shadow. The reference's shadow is clipped by the paint containment of its layer (`content-visibility: auto`), and the measured luminance next to the frame equals the plain background.
+  - **Bar reorder:** the dragged rail icon follows the pointer from where it was pressed. Its new slot follows the reference's rule: before the first other bar whose midpoint is below the pointer. The bars it passes show no hover (`geppui::IconButton::hoverable`).
+  - **Catalog:** the grid keeps the reference's stable 11px scrollbar gutter, so tiles have its column pitch and label wraps.
+  - **Slot picker:** choosing a slot no longer moves focus to a hidden catalog search. Empty-slot outlines use Chromium's 3px dash and 2px gap (`geppui::css_dashed_border`). The catalog toggle shows its focus ring only for keyboard focus.
+  - **Composition tile:** the "⋮" button hides with the tile's controls while its menu is open, as the reference's does.
+  - **Plugins:** "Limpar filtros" lost an extra 4px vertical padding.
+  - **Terminal:** `ESC [ 2 J` erases the screen in place, as xterm.js does by default, instead of scrolling it into the history. The blank line that ConPTY's startup clear pushed into the history is gone, and with it the scrollbar shown when there was nothing to scroll.
+  - **Already matching:** the editor's current-line frame when unfocused (S65), the focus after sorting plugins (S134, a capture-method difference), the Settings plugin scroll (S139) and the search panel scroll after a replacement preview (S89/S90): the reference's captures scroll with `scrollIntoView`, which the product does not do.
+
 ## [0.1.0-alpha.126] — 2026-12-03
 
 - **Corrective delivery for the CI of 125.**

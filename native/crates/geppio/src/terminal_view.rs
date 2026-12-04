@@ -41,6 +41,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+
 use geppio_core::explorer::{DirectoryStore, NodeId};
 use geppio_core::terminal::{
     self as model, InputBudget, Phase, Shell, TerminalState,
@@ -62,6 +63,7 @@ use gpui::{
 };
 
 use crate::platform::PtySpec;
+use crate::terminal_ed::XtermHandler;
 use crate::terminal_session::{Process, Queued, Signal};
 use crate::workbench::Workbench;
 
@@ -580,12 +582,13 @@ impl Terminal {
                 self.feedback = Some(model::OUTPUT_DROPPED.to_owned());
             }
             self.mouse_modes.feed(page.data.as_bytes());
-            self.parser.advance(&mut self.term, page.data.as_bytes());
+            self.parser
+                .advance(&mut XtermHandler(&mut self.term), page.data.as_bytes());
             cx.notify();
         }
         let deadline = self.parser.sync_timeout().sync_timeout();
         if deadline.is_some_and(|d| d <= Instant::now()) {
-            self.parser.stop_sync(&mut self.term);
+            self.parser.stop_sync(&mut XtermHandler(&mut self.term));
             cx.notify();
         }
         self.answer();
@@ -2408,5 +2411,26 @@ mod tests {
             parser.advance(&mut term, b"x\r\n");
         }
         assert_eq!(term.grid().history_size(), model::SCROLLBACK);
+    }
+
+    #[test]
+    fn erase_in_display_keeps_the_history_as_xterm_does() {
+        let mut term = emulator(20, 3, Listener::default());
+        let mut parser: Processor = Processor::new();
+        // ConPTY clears the empty screen when a shell starts: nothing reaches the history
+        // (alacritty alone pushes one blank line, which showed a scrollbar).
+        parser.advance(&mut XtermHandler(&mut term), b"\x1b[2J\x1b[H");
+        assert_eq!(term.grid().history_size(), 0);
+        // A full screen is erased in place; the cursor stays where it was.
+        parser.advance(&mut XtermHandler(&mut term), b"a\r\nb\r\nc\x1b[2J");
+        assert_eq!(term.grid().history_size(), 0);
+        assert_eq!(term.grid().cursor.point, GridPoint::new(Line(2), Column(1)));
+        let text: String = (0..3).map(|l| term.grid()[Line(l)][Column(0)].c).collect();
+        assert_eq!(text, "   ");
+        // Scrolled lines still reach the history, and `ESC [ 3 J` clears it.
+        parser.advance(&mut XtermHandler(&mut term), b"\r\nd\r\ne");
+        assert_eq!(term.grid().history_size(), 2);
+        parser.advance(&mut XtermHandler(&mut term), b"\x1b[3J");
+        assert_eq!(term.grid().history_size(), 0);
     }
 }

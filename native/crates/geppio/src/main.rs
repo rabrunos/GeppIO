@@ -35,6 +35,7 @@ mod regions;
 mod replace_fs;
 mod search_fs;
 mod search_view;
+mod terminal_ed;
 mod terminal_session;
 mod terminal_view;
 mod tools_fs;

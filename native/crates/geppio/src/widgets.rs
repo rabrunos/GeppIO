@@ -205,8 +205,6 @@ pub struct FrameLook {
     pub locked: bool,
     /// A closed panel: only its 31px bar (`[data-panel-open="false"]`).
     pub bar: bool,
-    /// A floating panel's shadow (`box-shadow: 0 15px 50px #0005`).
-    pub floating: bool,
     /// A closed panel on the left or right edge: a 31px column whose title runs down
     /// (`writing-mode: vertical-rl`; GPUI cannot rotate text, so the letters stack).
     pub vertical: bool,
@@ -255,12 +253,6 @@ pub fn frame(
             ])
         })
         .bg(t.surface)
-        .when(look.floating, |el| {
-            el.shadow(vec![
-                gpui::BoxShadow::new(m.px(0.0), m.px(15.0), gpui::hsla(0.0, 0.0, 0.0, 0.33))
-                    .blur_radius(m.px(50.0)),
-            ])
-        })
         .when(look.vertical, |el| {
             let name = crate::i18n::t(title(id));
             el.child(
@@ -301,12 +293,14 @@ pub fn frame(
                     .line_height(m.px(title_line))
                     .font_weight(css_weight(650.0))
                     .text_color(t.text)
+                    // `.widget-heading > strong` wraps a long title ("Explorador de /
+                    // arquivos") and the heading grows; a closed panel's 31px bar keeps one line.
                     .child(
                         div()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
+                            .when(look.bar, |el| {
+                                el.overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            })
                             .child(crate::i18n::t(title(id))),
                     ),
             )

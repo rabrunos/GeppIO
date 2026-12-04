@@ -21,7 +21,7 @@ use gpui::{
 
 use crate::{
     AnchorHandle, appearance, button::focus_handle, button::hover_state, css_weight, icon,
-    icon_button, metrics, motion,
+    icon_button, metrics, motion, scroll_area,
 };
 
 /// Where a popover opens.
@@ -48,6 +48,7 @@ pub struct Popover {
     max_height: Option<f32>,
     fixed_height: bool,
     contained: bool,
+    scrollbar: bool,
     menu: Vec<SharedString>,
     radius: f32,
     children: Vec<AnyElement>,
@@ -66,6 +67,7 @@ pub fn popover(id: impl Into<SharedString>, anchor: &AnchorHandle) -> Popover {
         max_height: None,
         fixed_height: false,
         contained: false,
+        scrollbar: false,
         menu: Vec::new(),
         radius: 14.0,
         children: Vec::new(),
@@ -112,6 +114,12 @@ impl Popover {
     /// The panel clips instead of scrolling; an inner viewport scrolls (the bars library).
     pub fn contained(mut self) -> Self {
         self.contained = true;
+        self
+    }
+    /// `.ui-scrollbar`: while the content overflows, the panel scrolls with the 11px custom
+    /// bar inside its border (5px thumb, end arrows), which takes its gutter from the content.
+    pub fn scrollbar(mut self) -> Self {
+        self.scrollbar = true;
         self
     }
     /// Corner radius (CSS px; 14 by default, `.presentation-menu` uses 6).
@@ -226,16 +234,29 @@ impl RenderOnce for Popover {
         if height.is_none() {
             window.request_animation_frame();
         }
+        let max_height = self.max_height.map(|max| f32::from(m.px(max)));
+        // A free panel measures its whole content, so a panel too tall for the space below
+        // flips above its anchor and then scrolls, as the reference positions a box first
+        // measured under `--popover-available-height: innerHeight - 2 × edge`.
+        let placed_height = if self.contained {
+            height.unwrap_or(0.0)
+        } else {
+            let mut h = height.unwrap_or(0.0).min((vh - 2.0 * edge).max(0.0));
+            if let Some(max) = max_height {
+                h = h.min(max);
+            }
+            h
+        };
         let (left, top) = place(
             self.placement,
             self.anchor.bounds(),
-            (width, height.unwrap_or(0.0)),
+            (width, placed_height),
             (vw, vh),
             scale,
         );
         let mut available = vh - top - edge;
-        if let Some(max) = self.max_height {
-            available = available.min(f32::from(m.px(max)));
+        if let Some(max) = max_height {
+            available = available.min(max);
         }
         // Menus focus their first item once, when they open.
         if let Some(first) = self.menu.first() {
@@ -256,6 +277,44 @@ impl RenderOnce for Popover {
         let dismiss = self.on_dismiss.clone();
         let escape = self.on_escape.clone();
         let probe = measured.clone();
+        let border = f32::from(m.border(1.0));
+        let contained = self.contained;
+        let scrollbar = self.scrollbar && !contained;
+        let probe_canvas = move |extra: f32| {
+            let probe = probe.clone();
+            canvas(
+                move |bounds, _, _| probe.set(Some(f32::from(bounds.size.height) + extra)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        // A contained panel lays out its children itself; a free one wraps them in a padded
+        // block whose full height is measured (scrolling never clips the measure).
+        let (children, inner) = if contained {
+            (self.children, None)
+        } else {
+            let inner = div()
+                .relative()
+                .py(m.px(self.padding.0))
+                .px(m.px(self.padding.1))
+                .children(self.children)
+                .child(probe_canvas(2.0 * border));
+            (Vec::new(), Some(inner))
+        };
+        let scroll = scrollbar.then(|| {
+            window
+                .use_keyed_state(
+                    ElementId::Name(SharedString::from(format!("{}::scroll", self.id))),
+                    cx,
+                    |_, _| gpui::ScrollHandle::new(),
+                )
+                .read(cx)
+                .clone()
+        });
+        let scroller_id = format!("{}::scroller", self.id);
         deferred(
             anchored().position(point(px(left), px(top + lift))).child(
                 div()
@@ -265,8 +324,9 @@ impl RenderOnce for Popover {
                     .w(px(width))
                     .max_h(px(available))
                     .when(self.fixed_height, |el| el.h(px(available)))
-                    .when(self.contained, |el| el.flex().flex_col().overflow_hidden())
-                    .when(!self.contained, |el| el.overflow_y_scroll())
+                    .when(contained, |el| el.flex().flex_col().overflow_hidden())
+                    .when(!contained && scroll.is_none(), |el| el.overflow_y_scroll())
+                    .when(scroll.is_some(), |el| el.overflow_hidden())
                     .on_key_down(move |e: &KeyDownEvent, window, cx| {
                         let key = e.keystroke.key.as_str();
                         if key == "escape" {
@@ -293,18 +353,11 @@ impl RenderOnce for Popover {
                             window.focus(&items[i], cx);
                         }
                     })
-                    .child(
-                        canvas(
-                            move |bounds, _, _| probe.set(Some(f32::from(bounds.size.height))),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
-                    .py(m.px(self.padding.0))
-                    .px(m.px(self.padding.1))
+                    .when(contained, |el| {
+                        el.child(probe_canvas(0.0))
+                            .py(m.px(self.padding.0))
+                            .px(m.px(self.padding.1))
+                    })
                     .rounded(m.px(self.radius))
                     .border(m.border(1.0))
                     .border_color(t.border)
@@ -320,7 +373,18 @@ impl RenderOnce for Popover {
                             handler(window, cx)
                         })
                     })
-                    .children(self.children),
+                    .children(children)
+                    .when_some(inner, |el, inner| match scroll {
+                        Some(handle) => el.child(
+                            scroll_area(scroller_id, &handle)
+                                .gutter(11.0, 5.0)
+                                .arrows(true)
+                                .auto_gutter()
+                                .max_height(px((available - 2.0 * border).max(0.0)))
+                                .child(inner),
+                        ),
+                        None => el.child(inner),
+                    }),
             ),
         )
         .with_priority(1)

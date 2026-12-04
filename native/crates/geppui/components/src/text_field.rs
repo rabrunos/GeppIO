@@ -61,6 +61,10 @@ pub struct TextField {
     redo: Vec<(String, Range<usize>)>,
     /// The last edit typed at the caret: the next one joins its undo step.
     typing: bool,
+    /// `type="search"`: Chromium's clear button ends the line (see [`TextField::search`]).
+    search: bool,
+    /// The pointer is over the field (the clear button shows on hover or focus).
+    hovered: bool,
 }
 
 /// Undo steps a field keeps (each typing run at the caret is one step).
@@ -226,7 +230,17 @@ impl TextField {
             undo: Vec::new(),
             redo: Vec::new(),
             typing: false,
+            search: false,
+            hovered: false,
         }
+    }
+    /// `input[type=search]`: Chromium's clear button (`::-webkit-search-cancel-button`, a
+    /// 1em box at the line's end, its space always kept) shows an "×" while the field has
+    /// text and is focused or hovered. A click clears the text as an edit (one undo step,
+    /// [`TextFieldEvent::Changed`]) and keeps the focus in the field.
+    pub fn search(mut self) -> Self {
+        self.search = true;
+        self
     }
     pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
         self.placeholder = text.into();
@@ -692,8 +706,75 @@ impl Render for TextField {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(TextLine { field: cx.entity() })
+            .when(!self.search, |el| el.child(TextLine { field: cx.entity() }))
+            .when(self.search, |el| {
+                let m = metrics(window, cx);
+                let shown = !self.text.is_empty() && (focused || self.hovered);
+                let dark = crate::theme(cx).name == crate::ThemeName::Dark;
+                el.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.hovered != *hovered {
+                        this.hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(TextLine { field: cx.entity() }),
+                )
+                .child(
+                    div()
+                        .id("geppui-text-field-clear")
+                        .flex_none()
+                        .ml(m.px(1.0))
+                        .size(m.px(self.size))
+                        .when(shown, |el| {
+                            el.cursor_default()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus, cx);
+                                        let all = 0..this.text.len();
+                                        this.replace(all, "", cx);
+                                    }),
+                                )
+                                .child(clear_glyph(dark, m))
+                        }),
+                )
+            })
     }
+}
+
+/// Chromium's search clear "×": two strokes over the box's middle 7/12, white on a dark
+/// colour scheme and the reference's measured navy on a light one.
+fn clear_glyph(dark: bool, m: crate::Metrics) -> impl IntoElement {
+    let color: gpui::Hsla = if dark {
+        gpui::rgb(0xfbfbfb).into()
+    } else {
+        gpui::rgb(0x2b4c81).into()
+    };
+    let stroke = f32::from(m.px(1.5));
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let side = f32::from(bounds.size.width);
+            let (a, b) = (side * 2.5 / 12.0, side * 9.5 / 12.0);
+            for (from, to) in [((a, a), (b, b)), ((b, a), (a, b))] {
+                let mut path = gpui::PathBuilder::stroke(px(stroke));
+                path.move_to(point(px(x + from.0), px(y + from.1)));
+                path.line_to(point(px(x + to.0), px(y + to.1)));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size_full()
 }
 
 struct TextLine {

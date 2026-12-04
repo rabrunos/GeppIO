@@ -70,7 +70,7 @@ pub struct Panels {
 impl Panels {
     pub fn new(cx: &mut Context<Workbench>) -> Self {
         let rename_field = cx.new(|cx| TextField::new(cx).max_length(60).font(13.0, 18.0));
-        let plugin_search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0));
+        let plugin_search = cx.new(|cx| TextField::new(cx).font(12.0, 16.0).search());
         cx.subscribe(&rename_field, |this, _, event, cx| {
             if *event == geppui::TextFieldEvent::Submitted {
                 this.submit_rename(cx);
@@ -976,6 +976,7 @@ impl Workbench {
         let entries: Vec<_> = entries.collect();
         popover("notifications", &self.panels.bell_anchor)
             .width(378.0)
+            .scrollbar()
             .on_dismiss(self.close_handler(cx))
             .on_escape(self.close_handler(cx))
             .child(heading)
@@ -1060,6 +1061,7 @@ impl Workbench {
                         .child(
                             div()
                                 .text_size(m.px(13.0))
+                                .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(t.text)
                                 .child(tr.t("Você está em dia")),
                         )
