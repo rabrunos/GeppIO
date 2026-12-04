@@ -2,6 +2,11 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.128] — 2026-12-04
+
+- **Corrective delivery for the CI of 127.**
+  - **Supply chain:** GHSA-hrxw-jjj6-2g2j (DOMPurify <3.5.0, another `SAFE_FOR_TEMPLATES` bypass, where nested tags reassemble a template expression on reparse) was published after 126. The `pnpm-workspace.yaml` override moves Monaco's declared dependency from 3.4.18 to 3.5.1, the current release of the same package, with the same license text. `pnpm audit` is clean. Monaco's ESM bundle keeps its vendored 3.4.17, which is not affected because Monaco never enables `SAFE_FOR_TEMPLATES`. No native change.
+
 ## [0.1.0-alpha.127] — 2026-12-04
 
 - **Native host: differences from the final side-by-side sweep against the reference (#75).** No new crate.

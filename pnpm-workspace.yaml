@@ -11,9 +11,9 @@ strictPeerDependencies: true
 strictDepBuilds: true
 # Security override: cross-spawn <7.1.0 has GHSA-ghv9-86vm-4v8m (command injection on Windows
 # when spawning batch files); it only reaches the dev toolchain through eslint.
-# Security override: dompurify <3.4.18 has GHSA-qm7q-q8h9-jg8q (a SAFE_FOR_TEMPLATES bypass);
-# it reaches the editor only as Monaco's declared dependency. Monaco's ESM bundle vendors its own
-# DOMPurify 3.4.17 and never enables SAFE_FOR_TEMPLATES, so that copy is not affected.
+# Security override: dompurify <3.5.0 has GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j (SAFE_FOR_TEMPLATES
+# bypasses); it reaches the editor only as Monaco's declared dependency. Monaco's ESM bundle vendors
+# its own DOMPurify 3.4.17 and never enables SAFE_FOR_TEMPLATES, so that copy is not affected.
 overrides:
   cross-spawn: 7.1.2
-  dompurify: 3.4.18
+  dompurify: 3.5.1
