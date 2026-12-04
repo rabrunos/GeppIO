@@ -1,5 +1,6 @@
-//! The main screen: global header, context row, concave workspace corner, rail, Sidebar
-//! (docked, collapse, floating peek), Bottom, splitters, status bar and the Main area.
+//! The main screen: the compact title bar (project chip, app switcher, actions and window
+//! controls; Issue #79), concave workspace corner, rail, Sidebar (docked, collapse, floating
+//! peek), Bottom, splitters, status bar and the Main area.
 //! Geometry comes from `geppio_core::shell`; the animated tracks from [`Regions`].
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -14,7 +15,7 @@ use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
-    Window, WindowControlArea, div, img, prelude::FluentBuilder,
+    Window, WindowControlArea, div, prelude::FluentBuilder,
 };
 
 use geppio_core::layout::Region;
@@ -68,7 +69,9 @@ pub struct Workbench {
     pub(crate) prefs: Prefs,
     pub(crate) regions: Regions,
     pub(crate) menu: Option<Menu>,
+    /// The rail's profile avatar (the profile menu opens beside it).
     pub(crate) profile_anchor: AnchorHandle,
+    /// The "Todos os aplicativos" chevron's turn (0 down, 1 up while the list is open).
     pub(crate) chevron: Transition,
     pub(crate) panels: Panels,
     pub(crate) plugins: crate::plugins_view::PluginHost,
@@ -147,13 +150,15 @@ pub struct Workbench {
     base_zoom: f32,
 }
 
-/// Focus handles of the header and context triggers.
+/// Focus handles of the title bar and rail triggers.
 pub struct Triggers {
     pub plugins: FocusHandle,
     pub bell: FocusHandle,
+    /// The rail's profile avatar.
     pub profile: FocusHandle,
-    pub more: FocusHandle,
-    /// The header's project name (breadcrumb).
+    /// The switcher's "Todos os aplicativos" chevron.
+    pub apps: FocusHandle,
+    /// The title bar's project chip.
     pub project: FocusHandle,
 }
 
@@ -361,8 +366,8 @@ impl Workbench {
             triggers: Triggers {
                 plugins: cx.focus_handle(),
                 bell: cx.focus_handle(),
-                profile: cx.focus_handle(),
-                more: cx.focus_handle(),
+                profile: cx.focus_handle().tab_stop(true),
+                apps: cx.focus_handle(),
                 project: cx.focus_handle().tab_stop(true),
             },
             pending_text_focus: None,
@@ -402,8 +407,11 @@ impl Workbench {
         this.plugins_started(cx);
         this.automation.start(&mut this.regions, cx);
         if this.automation.trace.is_some() {
-            // T5: the theme toggle's 140ms icon scale is traced with the frames.
-            geppui::button::probe_hover("toggle-theme", cx);
+            // T5: an icon button's 140ms icon scale is traced with the frames (the rail's
+            // Settings gear since the theme toggle left the rail).
+            geppui::button::probe_hover("rail-settings", cx);
+            // The app switcher's pill, per frame.
+            geppui::segmented::probe_indicator(crate::app_host::SWITCHER, cx);
         }
         let local = this.local_json(cx);
         this.session.change_local(local);
@@ -1037,16 +1045,14 @@ struct Ctx {
 }
 
 impl Workbench {
+    /// The 34px title bar (Issue #79): a three-column grid whose centre stays centred while
+    /// the sides have room. Left: the product glyph and the project chip (its menu holds the
+    /// project folder and the layout's options). Centre: the app switcher and, while copies
+    /// wait, the draft-recovery notice. Right: Plugins, the edit pencil (Workbench only), the
+    /// bell, a separator and the window controls.
     fn header(&self, c: &Ctx, cx: &mut Context<Self>) -> Div {
         let (m, t) = (c.m, c.t);
-        let crumb_size = if c.r.narrow { 12.0 } else { 13.0 };
-        let separator = || {
-            div()
-                .w(m.border(1.0))
-                .h(m.px(18.0))
-                .bg(t.border)
-                .flex_none()
-        };
+        let tr = crate::i18n::tr(cx);
         let view = cx.entity().downgrade();
         let window_button = |id: &'static str,
                              glyph: &'static str,
@@ -1083,8 +1089,252 @@ impl Workbench {
             });
             div().occlude().window_control_area(area).child(b)
         };
-        let chevron_turn = self.chevron.value(geppui::now(cx)) as f32;
-        let profile_open = self.menu == Some(Menu::Profile);
+        let name = self.shown_project_name();
+        let initial: String = name
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        let project_open = self.menu == Some(Menu::Project);
+        let ring = t.ring;
+        let chip = div()
+            .id("project-chip")
+            .role(gpui::Role::Button)
+            .aria_label(tr.f("Projeto atual: {0}", &[&name]))
+            .aria_expanded(project_open)
+            .track_focus(&self.triggers.project)
+            .focus_visible(move |s| {
+                s.shadow(vec![
+                    gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), ring)
+                        .spread_radius(gpui::px(2.0)),
+                ])
+            })
+            .occlude()
+            .relative()
+            .flex()
+            .flex_shrink(1.0)
+            .items_center()
+            .gap(m.px(8.0))
+            .min_w_0()
+            .max_w(m.px(340.0))
+            .h(m.px(26.0))
+            .pl(m.px(3.0))
+            .pr(m.px(8.0))
+            .rounded(m.px(8.0))
+            .cursor_pointer()
+            .when(project_open, |el| el.bg(t.chrome_hover))
+            .hover(move |s| s.bg(t.chrome_hover))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.menu == Some(Menu::Project) {
+                    this.set_menu(None, None, Some(window), cx)
+                } else {
+                    let trigger = this.triggers.project.clone();
+                    this.set_menu(Some(Menu::Project), Some(trigger), None, cx)
+                }
+            }))
+            .child(anchor_probe(&self.panels.project_anchor))
+            // The mark: the name's first letter on the accent.
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(m.px(20.0))
+                    .rounded(m.px(6.0))
+                    .border(m.border(1.0))
+                    .border_color(t.accent_border)
+                    .bg(t.accent_soft)
+                    .text_color(t.accent)
+                    .text_size(m.px(11.0))
+                    .line_height(m.px(14.0))
+                    .font_weight(css_weight(750.0))
+                    .child(initial),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(m.px(13.0))
+                    .line_height(m.px(normal_line(13.0)))
+                    .font_weight(css_weight(700.0))
+                    .text_color(t.text)
+                    .child(name),
+            )
+            .child(icon("chevron-down", m).size(16.0).color(t.text_muted));
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .gap(m.px(6.0))
+            .pl(m.px(12.0))
+            .child(
+                div()
+                    .id("product-glyph")
+                    .role(gpui::Role::Image)
+                    .aria_label("GeppIO")
+                    .flex_none()
+                    .size(m.px(18.0))
+                    .mr(m.px(4.0))
+                    .child(icon("workspace", m).size(18.0).color(t.text_muted)),
+            )
+            .child(chip);
+        let center = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(m.px(8.0))
+            .child(self.app_switcher(m, t, cx))
+            .children(
+                self.title_recovery_notice(cx)
+                    .map(|notice| div().occlude().child(notice)),
+            );
+        let editing = self.editing();
+        let unread = self.unread_notifications();
+        let right = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .justify_end()
+            .gap(m.px(4.0))
+            .pr(m.px(shell::SPACE_X as f32))
+            .child(
+                div()
+                    .occlude()
+                    .relative()
+                    .mr(m.px(4.0))
+                    .child(anchor_probe(&self.panels.plugins_anchor))
+                    .child(
+                        button("plugins")
+                            .label(tr.t("Plugins"))
+                            .icon("squares-2x2", 14.0)
+                            .height(24.0, 7.0)
+                            .accent()
+                            .expanded(self.menu == Some(Menu::Plugins))
+                            .padding_x(9.0)
+                            .gap(6.0)
+                            .text(12.0, 650.0)
+                            .focus(&self.triggers.plugins)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.menu == Some(Menu::Plugins) {
+                                    this.set_menu(None, None, Some(window), cx)
+                                } else {
+                                    let trigger = this.triggers.plugins.clone();
+                                    this.set_menu(Some(Menu::Plugins), Some(trigger), None, cx)
+                                }
+                            })),
+                    ),
+            )
+            // "Editar layout" while the Workbench shows: Edit outside it, the catalog inside.
+            .when(!self.code_active(), |el| {
+                el.child(
+                    div().occlude().child(
+                        icon_button("edit-layout", "pencil-square")
+                            .label(tr.t("Editar layout"))
+                            .size(28.0, 17.0)
+                            .color(t.text)
+                            .hover_bg(t.chrome_hover)
+                            .selected(editing)
+                            .pressed(editing)
+                            .disabled(self.session.recovery() && !editing)
+                            .focus(&self.edit_focus)
+                            .on_click(cx.listener(|this, _, _, cx| this.begin_edit(cx))),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .occlude()
+                    .relative()
+                    .child(anchor_probe(&self.panels.bell_anchor))
+                    .child(
+                        icon_button("bell", "bell")
+                            .label(if unread > 0 {
+                                tr.f("Notificações, {0} não lidas", &[&unread.to_string()])
+                            } else {
+                                tr.t("Notificações")
+                            })
+                            .size(28.0, 20.0)
+                            .color(t.text)
+                            .hover_bg(t.chrome_hover)
+                            .focus(&self.triggers.bell)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.menu == Some(Menu::Notifications) {
+                                    this.set_menu(None, None, Some(window), cx)
+                                } else {
+                                    let trigger = this.triggers.bell.clone();
+                                    this.set_menu(
+                                        Some(Menu::Notifications),
+                                        Some(trigger),
+                                        None,
+                                        cx,
+                                    )
+                                }
+                            })),
+                    )
+                    .when(unread > 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(m.px(2.0))
+                                .right(m.px(2.0))
+                                .size(m.px(13.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(t.notification)
+                                .text_color(t.primary_foreground)
+                                .text_size(m.px(8.0))
+                                .child(unread.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(m.border(1.0))
+                    .h(m.px(16.0))
+                    .mx(m.px(4.0))
+                    .bg(t.border)
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .id("window-controls")
+                    .role(gpui::Role::Group)
+                    .aria_label(tr.t("Controles da janela"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h_full()
+                    .gap(m.px(1.0))
+                    .ml(m.px(-9.0))
+                    .child(window_button(
+                        "window-min",
+                        "minus",
+                        tr.t("Minimizar"),
+                        WindowControlArea::Min,
+                    ))
+                    .child(window_button(
+                        "window-max",
+                        "stop",
+                        tr.t("Maximizar"),
+                        WindowControlArea::Max,
+                    ))
+                    .child(window_button(
+                        "window-close",
+                        "x-mark",
+                        tr.t("Fechar"),
+                        WindowControlArea::Close,
+                    )),
+            );
         div()
             .absolute()
             .left_0()
@@ -1092,370 +1342,17 @@ impl Workbench {
             .w_full()
             .h(m.px(shell::HEADER as f32))
             .bg(t.region)
-            // Tab order follows the reference's DOM: header, context bar, rail, regions,
-            // status bar (GPUI orders by paint; the header is painted late).
+            // Tab order follows the reference's DOM: title bar, rail, regions, status bar
+            // (GPUI orders by paint; the title bar is painted late).
             .tab_group()
             .tab_index(-4)
             .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .id("breadcrumbs")
-                    .role(gpui::Role::Navigation)
-                    .aria_label(crate::i18n::t("Caminho do projeto"))
-                    .flex()
-                    .items_center()
-                    .gap(m.px(11.0))
-                    .pl(m.px(11.0))
-                    .text_size(m.px(crumb_size))
-                    .line_height(m.px(normal_line(crumb_size)))
-                    .text_color(t.text)
-                    .whitespace_nowrap()
-                    .child(
-                        div()
-                            .size(m.px(23.0))
-                            .flex_none()
-                            .child(icon("workspace", m).size(20.0).color(t.text)),
-                    )
-                    .child(
-                        icon("chevron-right", m)
-                            .size(14.0)
-                            .color(t.breadcrumb_muted),
-                    )
-                    .child(
-                        div()
-                            .mt(m.half_pixel_nudge(14.5))
-                            .child(crate::i18n::t("Projetos")),
-                    )
-                    .child(
-                        icon("chevron-right", m)
-                            .size(14.0)
-                            .color(t.breadcrumb_muted),
-                    )
-                    .child(
-                        div()
-                            .id("project-current")
-                            .role(gpui::Role::Button)
-                            .aria_label(self.shown_project_name())
-                            .track_focus(&self.triggers.project)
-                            .focus_visible(move |s| {
-                                s.shadow(vec![
-                                    gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), t.ring)
-                                        .spread_radius(gpui::px(2.0)),
-                                ])
-                            })
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .gap(m.px(11.0))
-                            .font_weight(css_weight(700.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let trigger = this.triggers.project.clone();
-                                this.set_menu(Some(Menu::Project), Some(trigger), None, cx)
-                            }))
-                            .child(
-                                div()
-                                    .mt(m.half_pixel_nudge(14.5))
-                                    .child(self.shown_project_name()),
-                            )
-                            .child(icon("chevron-down", m).size(18.0).color(t.text)),
-                    )
-                    .child(
-                        div()
-                            .occlude()
-                            .relative()
-                            .ml(m.px(11.0))
-                            .child(anchor_probe(&self.panels.plugins_anchor))
-                            .child(
-                                button("plugins")
-                                    .label(crate::i18n::t("Plugins"))
-                                    .icon("squares-2x2", 16.0)
-                                    .height(30.0, 8.0)
-                                    .accent()
-                                    .expanded(self.menu == Some(Menu::Plugins))
-                                    .padding_x(8.0)
-                                    .text(13.0, 650.0)
-                                    .focus(&self.triggers.plugins)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.menu == Some(Menu::Plugins) {
-                                            this.set_menu(None, None, Some(window), cx)
-                                        } else {
-                                            let trigger = this.triggers.plugins.clone();
-                                            this.set_menu(
-                                                Some(Menu::Plugins),
-                                                Some(trigger),
-                                                None,
-                                                cx,
-                                            )
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h_full()
-                    .gap(m.px(11.0))
-                    .pr(m.px(11.0))
-                    .child({
-                        let unread = self.unread_notifications();
-                        let tr = crate::i18n::tr(cx);
-                        div()
-                            .occlude()
-                            .relative()
-                            .child(anchor_probe(&self.panels.bell_anchor))
-                            .child(
-                                icon_button("bell", "bell")
-                                    .label(if unread > 0 {
-                                        tr.f("Notificações, {0} não lidas", &[&unread.to_string()])
-                                    } else {
-                                        tr.t("Notificações")
-                                    })
-                                    .size(32.0, 24.0)
-                                    .color(t.text)
-                                    .hover_bg(t.chrome_hover)
-                                    .focus(&self.triggers.bell)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.menu == Some(Menu::Notifications) {
-                                            this.set_menu(None, None, Some(window), cx)
-                                        } else {
-                                            let trigger = this.triggers.bell.clone();
-                                            this.set_menu(
-                                                Some(Menu::Notifications),
-                                                Some(trigger),
-                                                None,
-                                                cx,
-                                            )
-                                        }
-                                    })),
-                            )
-                            .when(unread > 0, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(m.px(3.0))
-                                        .right(m.px(3.0))
-                                        .size(m.px(13.0))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(t.notification)
-                                        .text_color(t.primary_foreground)
-                                        .text_size(m.px(8.0))
-                                        .child(unread.to_string()),
-                                )
-                            })
-                    })
-                    .child(separator())
-                    .child(
-                        div()
-                            .id("profile")
-                            .role(gpui::Role::Button)
-                            .aria_label(crate::i18n::t("Abrir menu do perfil"))
-                            .aria_expanded(profile_open)
-                            .occlude()
-                            .relative()
-                            .mt(m.half_pixel_nudge(3.5))
-                            .flex()
-                            .items_center()
-                            .gap(m.px(11.0))
-                            .px(m.px(8.0))
-                            .py(m.px(4.0))
-                            .rounded(m.px(10.0))
-                            .text_size(m.px(12.0))
-                            .text_color(t.text)
-                            .cursor_pointer()
-                            .track_focus(&self.triggers.profile)
-                            .when(profile_open, |el| el.bg(t.chrome_hover))
-                            .hover(move |s| s.bg(t.chrome_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.menu == Some(Menu::Profile) {
-                                    this.set_menu(None, None, Some(window), cx)
-                                } else {
-                                    let trigger = this.triggers.profile.clone();
-                                    this.set_menu(Some(Menu::Profile), Some(trigger), None, cx)
-                                }
-                            }))
-                            .child(anchor_probe(&self.profile_anchor))
-                            .child(
-                                img("avatar.png")
-                                    .w(m.px(30.0))
-                                    .h(m.px(31.0))
-                                    .rounded_full()
-                                    .flex_none(),
-                            )
-                            .when(!c.r.compact_header, |el| {
-                                el.child(crate::i18n::tr(cx).t("Olá, Dev!"))
-                            })
-                            .child(
-                                icon("chevron-down", m)
-                                    .size(15.0)
-                                    .color(t.text)
-                                    .rotate_half_turns(chevron_turn),
-                            ),
-                    )
-                    .child(separator())
-                    .child(
-                        div()
-                            .id("window-controls")
-                            .role(gpui::Role::Group)
-                            .aria_label(crate::i18n::t("Controles da janela"))
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .gap(m.px(1.0))
-                            .ml(m.px(-9.0))
-                            .child(window_button(
-                                "window-min",
-                                "minus",
-                                crate::i18n::t("Minimizar"),
-                                WindowControlArea::Min,
-                            ))
-                            .child(window_button(
-                                "window-max",
-                                "stop",
-                                crate::i18n::t("Maximizar"),
-                                WindowControlArea::Max,
-                            ))
-                            .child(window_button(
-                                "window-close",
-                                "x-mark",
-                                crate::i18n::t("Fechar"),
-                                WindowControlArea::Close,
-                            )),
-                    ),
-            )
-    }
-
-    fn context(&self, c: &Ctx, s: &ShellLayout, cx: &mut Context<Self>) -> Div {
-        let (m, t) = (c.m, c.t);
-        let editing = self.editing();
-        let explorer = if c.r.compact_header {
-            button("explorer")
-                .icon("folder-open", 24.0)
-                .width(36.0)
-                .tooltip(crate::i18n::t("Ver arquivos"))
-        } else {
-            button("explorer")
-                .icon("folder-open", 24.0)
-                .label(crate::i18n::t("Ver arquivos"))
-                .width(152.0)
-        };
-        abs(m, s.project.into())
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(m.px(11.0))
-            .pt(m.px(9.0) + m.half_pixel_nudge(57.5))
-            .pr(m.px(11.0))
-            .pl(m.px(25.0))
-            // `.project-text { min-width: 0 }`: the title and subtitle shrink with an ellipsis.
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink(1.0)
-                    .min_w_0()
-                    .overflow_hidden()
-                    .mt(m.half_pixel_nudge(56.5))
-                    // A row, so the title shrinks horizontally and ends with "…".
-                    .child(
-                        div().flex().min_w_0().child(
-                            spaced_text(self.shown_project_name(), m)
-                                .size(18.0, 22.0)
-                                .weight(css_weight(700.0))
-                                .color(t.text)
-                                .letter_spacing_em(-0.25 / 18.0)
-                                .truncate(),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_size(m.px(12.0))
-                            .line_height(m.px(16.0))
-                            .text_color(t.text_muted)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(if self.explorer.root_name().is_some() {
-                                SharedString::from("Projeto local · arquivos e abas")
-                            } else {
-                                crate::i18n::t("Nenhuma pasta de projeto aberta")
-                            }),
-                    ),
-            )
-            .child(self.experience_switch(m, cx))
-            .child(self.workspace_control(m, cx))
-            .child(
-                button("terminal")
-                    .label("Mostrar Terminal")
-                    .disabled(editing)
-                    .on_click(cx.listener(|this, _, window, cx| this.reveal_terminal(window, cx))),
-            )
-            // `DraftRecoveryNotice` while the Workbench shows and recovery copies wait.
-            .when(!self.code_active(), |el| {
-                el.children(self.recovery_notice(cx))
-            })
-            // `.project-actions` is hidden while an App presents (`showLayoutActions`).
-            .when(!self.code_active(), |el| {
-                el.child(self.project_actions(m, c.r.narrow, explorer, cx))
-            })
-    }
-
-    /// The project's Git chips (an open project, wider than 1100px), "Ver arquivos",
-    /// "Editar layout" and "Mais opções do projeto" (Workbench only).
-    fn project_actions(
-        &self,
-        m: Metrics,
-        narrow: bool,
-        explorer: geppui::Button,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let editing = self.editing();
-        div()
-            .flex()
-            .items_center()
-            .when(!narrow, |el| el.children(self.git_chips(m)))
-            .child(explorer.on_click(cx.listener(|this, _, _, cx| this.browse_project(cx))))
-            .child(
-                div().ml(m.px(11.0)).child(
-                    button("edit-layout")
-                        .icon("pencil-square", 24.0)
-                        .width(36.0)
-                        .tooltip(crate::i18n::t("Editar layout"))
-                        .when(editing, |b| b.accent())
-                        .disabled(self.session.recovery() && !editing)
-                        .focus(&self.edit_focus)
-                        .on_click(cx.listener(|this, _, _, cx| this.begin_edit(cx))),
-                ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .ml(m.px(6.0))
-                    .child(anchor_probe(&self.panels.project_anchor))
-                    .child(
-                        button("project-more")
-                            .icon("ellipsis-horizontal", 24.0)
-                            .width(36.0)
-                            .tooltip(crate::i18n::t("Mais opções do projeto"))
-                            .focus(&self.triggers.more)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.menu == Some(Menu::Project) {
-                                    this.set_menu(None, None, Some(window), cx)
-                                } else {
-                                    let trigger = this.triggers.more.clone();
-                                    this.set_menu(Some(Menu::Project), Some(trigger), None, cx)
-                                }
-                            })),
-                    ),
-            )
+            .text_color(t.text)
+            .child(left)
+            .child(center)
+            .child(right)
     }
 
     fn empty_region(&self, c: &Ctx, id: &'static str, cx: &mut Context<Self>) -> Div {
@@ -1542,9 +1439,10 @@ impl Workbench {
                 .map(|b| self.bar_label(b, tr))
                 .unwrap_or_default()
         };
-        // Docked header: 50px with 9px top padding. Floating: 40px with 4.5px.
-        let header_h = if floating { 40.0 } else { 50.0 };
-        let (pin_top, heading_top) = if floating { (3.5, 4.5) } else { (13.5, 9.0) };
+        // The heading: 40px in both (`SIDEBAR_HEADER`), with 9px top padding docked and 4.5px
+        // floating; the pin is centred in what the padding leaves.
+        let header_h = shell::SIDEBAR_HEADER as f32;
+        let (pin_top, heading_top) = if floating { (3.5, 4.5) } else { (8.5, 9.0) };
         let label = if floating {
             crate::i18n::t("Fixar barra lateral")
         } else {
@@ -1703,9 +1601,9 @@ impl Workbench {
                     m,
                     rect(
                         s.sidebar_clip.right(),
-                        s.context.y,
+                        s.work.y,
                         10.0,
-                        s.status.y - s.context.y,
+                        s.status.y - s.work.y,
                     ),
                 )
                 .id("sidebar-splitter")
@@ -1797,8 +1695,9 @@ impl Workbench {
         out
     }
 
-    /// The status bar (`StatusBar.tsx`, both experiences): the document and terminal
-    /// summaries; the terminal item opens GeppIO Code's terminal like "Mostrar Terminal".
+    /// The status bar (`StatusBar.tsx`, both experiences): the project's Git (while a folder
+    /// is open; Issue #79 moved it here from the context bar), the document and terminal
+    /// summaries; the terminal item opens GeppIO Code's terminal.
     fn status_bar(&self, c: &Ctx, s: &ShellLayout, cx: &mut Context<Self>) -> Stateful<Div> {
         let (m, t) = (c.m, c.t);
         let gap = if c.r.narrow { 5.0 } else { 10.0 };
@@ -1813,6 +1712,7 @@ impl Workbench {
             Some(title.into()),
         );
         let document_items = self.document_status_items(m, t, locked, cx);
+        let git = self.git_status_item(m, t);
         let (label, terminal_title, failed) = self.terminal_status(cx);
         // `.status-terminal`: a borderless 23px button; its focus outline is 1px inside;
         // `[data-failed="true"]` shows a failure in the danger colour.
@@ -1861,6 +1761,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap(m.px(gap))
+                    .children(git)
                     .child(document)
                     .child(terminal),
             )
@@ -1975,14 +1876,24 @@ impl Render for Workbench {
             }
             // The theme toggle's icon hover (GeppUI's own animation frames): its progress
             // joins the frame lines, and it alone also writes them.
-            let hover = geppui::button::probed_hover("toggle-theme", now, cx);
+            let hover = geppui::button::probed_hover("rail-settings", now, cx);
             let hover_animating = hover.is_some_and(|(_, a)| a);
             let hover: Vec<(&str, f32)> = hover
-                .map(|(p, _)| ("toggle-theme", p))
+                .map(|(p, _)| ("rail-settings", p))
                 .into_iter()
                 .collect();
+            // The app switcher's pill (x and width from the track's inner edge, CSS px).
+            let pill = geppui::segmented::probed_indicator(crate::app_host::SWITCHER, now, cx);
+            let pill_animating = pill.is_some_and(|p| p.animating);
             if let Some(trace) = self.automation.trace.as_mut() {
-                trace.frame(now, &frame, animating || hover_animating, &motion, &hover);
+                trace.frame(
+                    now,
+                    &frame,
+                    animating || hover_animating || pill_animating,
+                    &motion,
+                    &hover,
+                    pill.map(|p| (p.x, p.width)),
+                );
             }
         }
         let (w, h) = self.viewport;
@@ -2027,7 +1938,7 @@ impl Render for Workbench {
         let (edit_below, edit_top) = self.edit_layers(&s, m, t, now, window, cx);
         let floating_port = (
             (s.floating.w - 2.0 - 30.0) as f32,
-            (s.floating.h - 2.0 - 40.0 - 18.0) as f32,
+            (s.floating.h - 2.0 - shell::SIDEBAR_HEADER - 18.0) as f32,
         );
         let (floating_frames, floating_world) = if self.regions.floating && !code {
             self.floating_frames(floating_port.0, floating_port.1, m, t, cx)
@@ -2041,7 +1952,7 @@ impl Render for Workbench {
         let gutter = (15.0 * m.device()).floor() / m.device();
         let docked_port = (
             self.regions.shown_sidebar_width() as f32 - 15.0 - gutter,
-            (s.sidebar_clip.h - 50.0 - 18.0) as f32,
+            (s.sidebar_clip.h - shell::SIDEBAR_HEADER - 18.0) as f32,
         );
         let (mut docked_code, mut floating_code) = (None, None);
         if code {
@@ -2065,12 +1976,6 @@ impl Render for Workbench {
             abs(m, s.workspace.into())
                 .bg(t.workspace)
                 .rounded_tl(m.px(shell::WORKSPACE_RADIUS as f32))
-                .into_any_element(),
-        );
-        layers.push(
-            self.context(&c, &s, cx)
-                .tab_group()
-                .tab_index(-3)
                 .into_any_element(),
         );
         // Main region.
@@ -2382,7 +2287,7 @@ impl Render for Workbench {
             self.trace_edit_state(now, window, cx);
         }
         let floating = s.floating;
-        let (context_rect, status_rect) = (s.context, s.status);
+        let status_rect = s.status;
         let peek_open = self.regions.peek;
         div()
             .id("workbench")
@@ -2475,7 +2380,6 @@ impl Render for Workbench {
                         && y >= shell::HEADER
                         && x > shell::RAIL + shell::FLOATING_GAP
                         && !floating.contains(x, y)
-                        && !context_rect.contains(x, y)
                         && !status_rect.contains(x, y)
                     {
                         this.regions.close_peek();

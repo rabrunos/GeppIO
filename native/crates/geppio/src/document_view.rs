@@ -91,7 +91,7 @@ pub struct DocumentUi {
     /// change events, which GPUI delivers after the update, are not edits.
     ignored: HashSet<(DocumentId, u64)>,
     /// The window close asks about each draft.
-    closing: bool,
+    pub(crate) closing: bool,
     /// Every draft was resolved for the window close.
     close_resolved: bool,
     /// Folders a Save As destination may not lie in (the app profiles).
@@ -1420,7 +1420,7 @@ impl Workbench {
                         let standalone = this.documents.registry.active_id();
                         this.release_project_excluding(standalone, cx);
                     }
-                    if this.menu == Some(crate::panels::Menu::Workspace) {
+                    if this.menu == Some(crate::panels::Menu::Project) {
                         this.set_menu(None, None, None, cx);
                     }
                     this.browse_project(cx);

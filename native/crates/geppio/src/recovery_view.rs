@@ -695,8 +695,8 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// `DraftRecoveryNotice` in the context bar while the Workbench shows and copies wait:
-    /// it opens GeppIO Code.
+    /// `DraftRecoveryNotice` beside the title bar's app switcher while the Workbench shows
+    /// and copies wait (compact, to fit the 34px bar): it opens GeppIO Code.
     pub(crate) fn recovery_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notice = controls::notice(
             self.documents.recovery.editor.view(),
@@ -705,6 +705,9 @@ impl Workbench {
         Some(
             button("draft-recovery-notice")
                 .label(notice.label)
+                .height(24.0, 7.0)
+                .padding_x(9.0)
+                .text(12.0, 600.0)
                 .disabled(!notice.enabled)
                 .when_some(notice.title, |b, title| b.tooltip(title))
                 .on_click(cx.listener(|this, _, _, cx| {

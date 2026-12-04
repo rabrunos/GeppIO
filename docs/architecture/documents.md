@@ -324,7 +324,7 @@ seconds for that write and warns with "Sessão local" when the profile could not
 The control shows the core label and `recovery.phase` in the test trace; its popover restores a
 copy as an untitled document ("Feche uma aba para recuperar." at eight documents), and disabling
 or clearing asks through a task dialog with the reference's texts. While copies wait and the
-Workbench shows, the context bar offers "Ver rascunhos no Code ({n})". No path reaches the UI or
+Workbench shows, the title bar offers "Ver rascunhos no Code ({n})" beside the app switcher. No path reaches the UI or
 the trace.
 
 Disk work runs off the UI thread, one operation at a time, in `document_fs.rs`:

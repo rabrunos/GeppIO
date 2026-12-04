@@ -1,9 +1,11 @@
 //! Header panels of the reference (`Header.tsx`, `Settings.tsx`, `Notifications.tsx`,
 //! `ProjectMenu.tsx`, `PluginManager.tsx`):
-//! - the profile menu with Settings, theme and language;
+//! - the profile menu (account only: theme, language and About) beside the rail;
 //! - the Settings dialog and its "Desenvolvimento e recuperação" page;
 //! - the notification center;
-//! - the project menu with its rename and information dialogs;
+//! - the project menu under the title bar's project chip (the project folder and its
+//!   recovery, then the layout's options) with its rename and information dialogs;
+//! - the "Aplicativos" list of the app switcher (in `app_host`);
 //! - the plugins popover shell (its content lives in `plugins_view`);
 //! - the About dialog.
 //!
@@ -36,8 +38,8 @@ pub enum Menu {
     Rename,
     Info,
     Plugins,
-    /// "Projeto local e recuperação" (the project and loose-file popover).
-    Workspace,
+    /// "Aplicativos": every app with its pin, under the switcher's chevron.
+    Apps,
     /// The editor's "Organizar abas" menu.
     OrganizeTabs,
     /// The editor's "Cópias de rascunhos" popover.
@@ -273,15 +275,12 @@ impl Workbench {
             self.pending_text_focus = Some(self.panels.plugin_search.clone());
         }
         self.menu = menu;
-        let d = geppui::appearance(cx).duration(geppui::motion::duration::ICON_HOVER);
+        // The "Todos os aplicativos" chevron turns up while its list is open (200ms).
+        let d = geppui::appearance(cx).duration(200.0);
         self.chevron.request(
-            if menu == Some(Menu::Profile) {
-                1.0
-            } else {
-                0.0
-            },
+            if menu == Some(Menu::Apps) { 1.0 } else { 0.0 },
             d,
-            geppui::motion::EASE,
+            geppui::motion::REGION,
         );
         cx.notify();
     }
@@ -367,7 +366,7 @@ impl Workbench {
             Menu::Rename => self.rename_dialog(m, t, tr, window, cx),
             Menu::Info => self.info_dialog(m, t, tr, cx),
             Menu::Plugins => self.plugins_popover(m, t, tr, window, cx),
-            Menu::Workspace => self.workspace_popover(m, window, cx),
+            Menu::Apps => self.apps_popover(m, t, cx),
             Menu::OrganizeTabs => self.document_organize_menu(m, cx),
             Menu::DraftRecovery => self.recovery_popover(m, window, cx),
             Menu::PluginDetails => self.plugin_details_dialog(m, t, tr, cx),
@@ -390,11 +389,11 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_language(value, cx)))
         };
         popover("profile-menu", &self.profile_anchor)
+            .placement(geppui::Placement::Rail)
             .width(248.0)
             .padding(9.0, 11.0)
             .menu(
                 [
-                    "menu-settings",
                     "menu-theme",
                     "menu-locale-auto",
                     "menu-locale-pt",
@@ -428,18 +427,8 @@ impl Workbench {
                             .text_size(m.px(12.0))
                             .line_height(m.px(16.0))
                             .text_color(t.text_muted)
-                            .child(tr.t("Seu espaço no GeppIO")),
+                            .child(tr.t("Sua conta no GeppIO")),
                     ),
-            )
-            .child(
-                menu_item("menu-settings", tr.t("Configurações"))
-                    .aria(tr.t("Abrir configurações"))
-                    .icon("cog-6-tooth")
-                    .trailing("chevron-right")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let trigger = this.panels.trigger.clone();
-                        this.set_menu(Some(Menu::Settings), trigger, Some(window), cx)
-                    })),
             )
             .child(
                 menu_item(
@@ -1096,6 +1085,10 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// The project chip's menu (Issue #79): the project folder section (the former
+    /// "Projeto local e recuperação" popover), a divider, then the layout's options
+    /// (`ProjectMenu.tsx`): rename, copy path, information, export and, while the Workbench
+    /// shows, the Git, search and reports windows.
     fn project_menu(
         &self,
         m: geppui::Metrics,
@@ -1104,6 +1097,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let layout_only = self.explorer.root_name().is_some();
+        let windows = !self.code_active();
         let demo = |this: &mut Self, text: &str, cx: &mut Context<Self>| {
             this.menu = None;
             this.panels.return_focus = true;
@@ -1111,23 +1105,43 @@ impl Workbench {
             this.edit.toast(&message, geppui::now(cx));
             cx.notify();
         };
+        let (section, mut items) = self.project_section(m, t, cx);
+        items.extend(
+            [
+                "project-rename",
+                "project-copy-path",
+                "project-info",
+                "project-export",
+            ]
+            .map(SharedString::from),
+        );
+        if windows {
+            items.extend(
+                [
+                    "project-git-window",
+                    "project-search-window",
+                    "project-tools-window",
+                ]
+                .map(SharedString::from),
+            );
+        }
         popover("project-menu", &self.panels.project_anchor)
             .width(260.0)
             .padding(9.0, 11.0)
-            .menu(
-                [
-                    "project-rename",
-                    "project-copy-path",
-                    "project-info",
-                    "project-export",
-                    "project-git-window",
-                    "project-search-window",
-                ]
-                .map(SharedString::from)
-                .to_vec(),
-            )
+            .scrollbar()
+            .menu(items)
             .on_dismiss(self.close_handler(cx))
             .on_escape(self.close_handler(cx))
+            .child(
+                div()
+                    .id("project-folder")
+                    .role(gpui::Role::Group)
+                    .aria_label("Projeto local")
+                    .flex()
+                    .flex_col()
+                    .children(section),
+            )
+            .child(divider(m, t))
             .child(
                 div()
                     .flex()
@@ -1207,41 +1221,43 @@ impl Workbench {
                         demo(this, &text, cx)
                     })),
             )
-            // The shared views' windows (`openWindow`).
-            .child(
-                menu_item("project-git-window", geppio_core::git::OPEN_WINDOW)
-                    .icon("git")
+            // The shared views' windows (`openWindow`), while the Workbench shows.
+            .when(windows, |el| {
+                el.child(
+                    menu_item("project-git-window", geppio_core::git::OPEN_WINDOW)
+                        .icon("git")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = None;
+                            // The window owns the focus; closing it returns to the chip.
+                            let opener = this.triggers.project.clone();
+                            this.floating_open(crate::floating::Kind::Git, Some(opener), cx);
+                        })),
+                )
+                .child(
+                    menu_item(
+                        "project-search-window",
+                        geppio_core::search::texts::OPEN_WINDOW,
+                    )
+                    .icon("magnifying-glass")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
-                        // The window owns the focus; closing it returns to "Mais opções".
-                        let opener = this.triggers.more.clone();
-                        this.floating_open(crate::floating::Kind::Git, Some(opener), cx);
+                        let opener = this.triggers.project.clone();
+                        this.floating_open(crate::floating::Kind::Search, Some(opener), cx);
                     })),
-            )
-            .child(
-                menu_item(
-                    "project-search-window",
-                    geppio_core::search::texts::OPEN_WINDOW,
                 )
-                .icon("magnifying-glass")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.menu = None;
-                    let opener = this.triggers.more.clone();
-                    this.floating_open(crate::floating::Kind::Search, Some(opener), cx);
-                })),
-            )
-            .child(
-                menu_item(
-                    "project-tools-window",
-                    geppio_core::workspace_tools::texts::OPEN_WINDOW,
+                .child(
+                    menu_item(
+                        "project-tools-window",
+                        geppio_core::workspace_tools::texts::OPEN_WINDOW,
+                    )
+                    .icon("document-chart-bar")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        let opener = this.triggers.project.clone();
+                        this.floating_open(crate::floating::Kind::Tools, Some(opener), cx);
+                    })),
                 )
-                .icon("document-chart-bar")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.menu = None;
-                    let opener = this.triggers.more.clone();
-                    this.floating_open(crate::floating::Kind::Tools, Some(opener), cx);
-                })),
-            )
+            })
             .into_any_element()
     }
 

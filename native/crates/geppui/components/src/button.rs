@@ -210,7 +210,7 @@ pub fn tooltip_view(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     cx.new(|_| TooltipView { text }).into()
 }
 
-fn tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub(crate) fn tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| cx.new(|_| TooltipView { text: text.clone() }).into()
 }
 
@@ -272,6 +272,10 @@ pub struct IconButton {
     selected: bool,
     /// `aria-pressed` without a visual state of its own.
     pressed: Option<bool>,
+    /// `aria-expanded` of a popup trigger.
+    expanded: Option<bool>,
+    /// Icon rotation in half turns (a disclosure chevron).
+    rotation: f32,
     destructive: bool,
     disabled: bool,
     /// Shows its hover state (off while another element holds the pointer).
@@ -293,6 +297,8 @@ pub fn icon_button(id: impl Into<SharedString>, icon: impl Into<SharedString>) -
         hover_color: None,
         selected: false,
         pressed: None,
+        expanded: None,
+        rotation: 0.0,
         destructive: false,
         disabled: false,
         hoverable: true,
@@ -337,6 +343,16 @@ impl IconButton {
     /// styles only `aria-current` (the Code activity rail) keep the rest colours.
     pub fn pressed(mut self, pressed: bool) -> Self {
         self.pressed = Some(pressed);
+        self
+    }
+    /// Whether the popup this button opens is shown (`aria-expanded`).
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
+        self
+    }
+    /// Rotates the icon by `turns` half turns (1.0 = 180°), e.g. an open disclosure chevron.
+    pub fn rotate_half_turns(mut self, turns: f32) -> Self {
+        self.rotation = turns;
         self
     }
     /// Close-button variant: destructive background and white glyph on hover.
@@ -403,6 +419,7 @@ impl RenderOnce for IconButton {
             .when_some(self.pressed, |el, pressed| {
                 el.aria_toggled(toggled(pressed))
             })
+            .when_some(self.expanded, |el, expanded| el.aria_expanded(expanded))
             .when(!self.disabled, |el| el.track_focus(&focus))
             .focus_visible(move |s| {
                 s.shadow(vec![
@@ -441,7 +458,8 @@ impl RenderOnce for IconButton {
                 icon(&self.icon, m)
                     .size(self.icon_size)
                     .color(fg)
-                    .scale(scale),
+                    .scale(scale)
+                    .rotate_half_turns(self.rotation),
             )
     }
 }
@@ -464,6 +482,8 @@ pub struct Button {
     text_size: f32,
     weight: f32,
     padding_x: f32,
+    /// Space between the icon and the label (11 by default).
+    gap: f32,
     foreground: Option<Hsla>,
     disabled: bool,
     tooltip: Option<SharedString>,
@@ -492,6 +512,7 @@ pub fn button(id: impl Into<SharedString>) -> Button {
         text_size: 13.0,
         weight: 400.0,
         padding_x: 11.0,
+        gap: 11.0,
         foreground: None,
         disabled: false,
         tooltip: None,
@@ -557,6 +578,11 @@ impl Button {
         self.padding_x = padding;
         self
     }
+    /// Space between the icon and the label in CSS pixels (11 by default).
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
     /// Font size and CSS weight of the label.
     pub fn text(mut self, size: f32, weight: f32) -> Self {
         self.text_size = size;
@@ -601,7 +627,7 @@ impl Button {
 }
 
 /// `aria-pressed` as an accessibility toggle state.
-fn toggled(pressed: bool) -> gpui::Toggled {
+pub(crate) fn toggled(pressed: bool) -> gpui::Toggled {
     if pressed {
         gpui::Toggled::True
     } else {
@@ -678,7 +704,7 @@ impl RenderOnce for Button {
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(m.px(11.0))
+            .gap(m.px(self.gap))
             .when(!self.plain, |el| {
                 el.h(m.px(self.height))
                     .when_some(self.width, |el, w| el.w(m.px(w)))

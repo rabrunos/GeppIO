@@ -16,7 +16,7 @@
 //!   focuses the close button; closing returns focus to the opener (or the kind's fallback)
 //!   when it was inside. A press on a background window's close button closes it without
 //!   moving the focus.
-use geppio_core::shell::{CONTEXT, HEADER, RAIL, STATUS};
+use geppio_core::shell::{HEADER, RAIL, STATUS};
 use geppui::{Metrics, Theme, icon_button};
 use gpui::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -262,12 +262,12 @@ impl Workbench {
         cx.notify();
     }
 
-    /// `focusAvailable(opener)`: the opener is still on screen. The project menu's trigger
-    /// shows on the Workbench only, a panel's window button only with its activity shown.
+    /// `focusAvailable(opener)`: the opener is still on screen. The project chip always
+    /// shows, a panel's window button only with its activity shown.
     fn floating_opener_shown(&self, opener: &FocusHandle, cx: &mut Context<Self>) -> bool {
         use geppio_core::apps::code::{CodeActivity, SidebarPresence};
-        if *opener == self.triggers.more {
-            return !self.code_active();
+        if *opener == self.triggers.project {
+            return true;
         }
         let shown = |activity: CodeActivity| {
             self.code_active()
@@ -286,10 +286,10 @@ impl Workbench {
     }
 
     /// The control a closing window gives focus to when its opener is gone: the project
-    /// menu's trigger on the Workbench, the view's rail control in GeppIO Code.
+    /// chip on the Workbench, the view's rail control in GeppIO Code.
     pub(crate) fn floating_fallback(&self, kind: Kind, cx: &mut Context<Self>) -> FocusHandle {
         if !self.code_active() {
-            return self.triggers.more.clone();
+            return self.triggers.project.clone();
         }
         let id = match kind {
             Kind::Git => "code-activity-git",
@@ -303,7 +303,7 @@ impl Workbench {
     /// rail, in window CSS px.
     pub(crate) fn floating_area(&self) -> (f32, f32, f32, f32) {
         let (w, h) = self.viewport;
-        let top = (HEADER + CONTEXT) as f32;
+        let top = HEADER as f32;
         (
             RAIL as f32,
             top,

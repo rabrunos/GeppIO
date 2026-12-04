@@ -1,21 +1,26 @@
 //! The App Host (reference `apps/AppHost.tsx` and its wiring in `App.tsx`): which experience
-//! the shell shows, the experience switch, the guarded transition, the shell paths into
-//! GeppIO Code ("Ver arquivos", "Mostrar Terminal", the status bar's terminal item) and the
-//! project controls both experiences share (`files-editor/WorkspaceControls.tsx`).
+//! the shell shows, the title bar's app switcher (Issue #79: the Bancada, the pinned apps and
+//! the "Aplicativos" list), the guarded transition, the shell paths into GeppIO Code ("Ver
+//! arquivos", the status bar's terminal item) and the project controls both experiences share
+//! (`files-editor/WorkspaceControls.tsx`), now the first section of the project menu.
 //!
-//! The registry and the transition rule live in `geppio_core::apps`. While an App is active
-//! the Workbench hides its own content and hands the Sidebar port, Main and the Bottom tray
-//! to the App's presentation ([`crate::code_view`]); the header, splitters and status bar
-//! stay.
+//! The registry, the transition rule and the pin rules live in `geppio_core::apps`. While an
+//! App is active the Workbench hides its own content and hands the Sidebar port, Main and the
+//! Bottom tray to the App's presentation ([`crate::code_view`]); the title bar, splitters and
+//! status bar stay.
 use geppio_core::apps::{
     self, Experience, ExperienceTransition, Presentation,
     code::{ActivityRequest, CodeActivity, CodePresentation, SidebarPresence},
+    pins::{self, PinState, SwitchIntent},
 };
 use geppio_core::workbench::WorkbenchChrome;
-use geppui::{AnchorHandle, Metrics, anchor_probe, button, checkbox, css_weight, popover};
+use geppui::{
+    AnchorHandle, Metrics, Segment, Theme, anchor_probe, checkbox, css_weight, icon, icon_button,
+    menu_item, popover, segmented,
+};
 use gpui::{
-    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 
 use crate::{code_view::CodeUi, panels::Menu, workbench::Workbench};
@@ -24,6 +29,21 @@ use crate::{code_view::CodeUi, panels::Menu, workbench::Workbench};
 const CHANGE_REFUSED: &str = "Conclua ou cancele a operação atual antes de trocar de experiência.";
 /// The switch's tooltip while Edit is open (only then).
 const SWITCH_LOCKED: &str = "Conclua ou cancele a edição do layout antes de trocar de experiência.";
+/// The switcher's segmented control id (also the trace probe's).
+pub(crate) const SWITCHER: &str = "app-switcher";
+/// How long a switch waits after the click before the experience changes, so the pill's
+/// slide starts before the content switch (the Electron prototype waits 300 ms because the
+/// reference froze the slide halfway). At most 300; 0 switches in the click's frame. Reduced
+/// motion never waits.
+pub(crate) const SWITCH_DEFER_MS: u64 = 300;
+
+/// The icon of an experience's segment and list row.
+pub(crate) fn app_icon(experience: Experience) -> &'static str {
+    match experience.presentation() {
+        None => "workspace",
+        Some(Presentation::Code) => "code-bracket",
+    }
+}
 
 /// The selected experience and the presentation state that outlives it (`useAppHost`).
 pub struct AppHost {
@@ -33,9 +53,12 @@ pub struct AppHost {
     pub code: CodePresentation,
     /// GeppIO Code's panel state.
     pub ui: CodeUi,
-    /// "Projeto / arquivo avulso": anchor and focus of the popover trigger.
-    pub workspace_anchor: AnchorHandle,
-    pub workspace_trigger: FocusHandle,
+    /// Where the switcher's pill heads while a deferred switch waits.
+    pub intent: SwitchIntent,
+    /// The deferred switch's generation: a newer click or a switch from elsewhere voids it.
+    switch_seq: u64,
+    /// "Todos os aplicativos" (the chevron beside the switcher).
+    pub apps_anchor: AnchorHandle,
 }
 
 impl AppHost {
@@ -44,8 +67,9 @@ impl AppHost {
             experience: apps::DEFAULT_EXPERIENCE,
             code: CodePresentation::new(chrome),
             ui: CodeUi::new(cx),
-            workspace_anchor: AnchorHandle::default(),
-            workspace_trigger: cx.focus_handle().tab_stop(true),
+            intent: SwitchIntent::default(),
+            switch_seq: 0,
+            apps_anchor: AnchorHandle::default(),
         }
     }
 }
@@ -134,6 +158,8 @@ impl Workbench {
             ExperienceTransition::Unchanged => true,
             ExperienceTransition::Changed(next) => {
                 self.apps.experience = next;
+                self.apps.intent.settle();
+                self.apps.switch_seq += 1;
                 self.maximize_clear();
                 // The rail's bar menus belong to the Workbench rail.
                 self.bars.library = false;
@@ -181,21 +207,113 @@ impl Workbench {
         }
     }
 
+    /// A segment or a row of the "Aplicativos" list (`choose`): the pill heads to the app at
+    /// once; the experience switches now, or after [`SWITCH_DEFER_MS`], through the guarded
+    /// transition, and the pill follows the experience then shown (a refused switch slides
+    /// it back).
+    pub(crate) fn switcher_select(&mut self, id: &str, cx: &mut Context<Self>) {
+        if Experience::parse(id).is_none() {
+            return;
+        }
+        let current = self.apps.experience.id();
+        self.apps.switch_seq += 1;
+        if !self.apps.intent.request(id, current) {
+            cx.notify();
+            return;
+        }
+        if let Some(trace) = self.automation.trace.as_mut() {
+            trace.event(geppui::now(cx), &format!("switch:{id}"));
+        }
+        let reduced = geppui::appearance(cx).reduced_motion;
+        if SWITCH_DEFER_MS == 0 || reduced || self.experience_blocked() {
+            self.select_experience(id, cx);
+            self.apps.intent.settle();
+            cx.notify();
+            return;
+        }
+        let seq = self.apps.switch_seq;
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(SWITCH_DEFER_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.apps.switch_seq != seq {
+                    return;
+                }
+                // A window close (its unsaved-documents dialog) or a document operation that
+                // began during the deferral voids the switch: the pill returns to the
+                // experience still shown.
+                if this.documents.closing || this.documents.busy {
+                    this.apps.intent.settle();
+                    cx.notify();
+                    return;
+                }
+                this.select_experience(&id, cx);
+                this.apps.intent.settle();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Fixar" / "Fixado" in the "Aplicativos" list: saved at once in preferences.json.
+    pub(crate) fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pinned = self.prefs.pinned();
+        let Ok(next) = pins::toggle(&pinned, id, &apps::official_ids()) else {
+            return;
+        };
+        self.prefs.pinned_apps = Some(next);
+        if !self.save_prefs(cx) {
+            self.edit.toast(
+                "Preferência alterada somente nesta sessão.",
+                geppui::now(cx),
+            );
+        }
+        cx.notify();
+    }
+
     // ---- rendering -------------------------------------------------------------------------
 
-    /// The experience switch (`ExperienceSwitch`): a group of pressed toggles, disabled in
-    /// Edit with an explanation.
-    pub(crate) fn experience_switch(&self, m: Metrics, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The title bar's centre: the app switcher (a GeppUI segmented control named
+    /// "Aplicativos": the Bancada, the pinned apps and a temporary segment for an active app
+    /// that is not pinned) and the "Todos os aplicativos" chevron. Both are disabled in Edit.
+    pub(crate) fn app_switcher(&self, m: Metrics, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let disabled = self.editing();
         let current = self.apps.experience;
+        let pinned = self.prefs.pinned();
+        let shown = self.apps.intent.shown(current.id()).to_owned();
+        let entries: Vec<(Experience, bool)> = pins::segments(&pinned, current.id(), &shown)
+            .into_iter()
+            .filter_map(|s| Experience::parse(&s.id).map(|e| (e, s.temporary)))
+            .collect();
+        let tr = crate::i18n::tr(cx);
+        let segments = entries
+            .iter()
+            .map(|(e, temporary)| {
+                Segment::new(
+                    SharedString::from(format!("app-{}", e.id())),
+                    e.short_name(),
+                )
+                .icon(app_icon(*e))
+                .name(tr.t(e.name()))
+                .italic(*temporary)
+            })
+            .collect();
+        let selected = entries.iter().position(|(e, _)| e.id() == shown);
+        let pressed = entries.iter().position(|(e, _)| *e == current);
+        let ids: Vec<&'static str> = entries.iter().map(|(e, _)| e.id()).collect();
+        let view = cx.entity().downgrade();
+        let open = self.menu == Some(Menu::Apps);
+        let turn = self.chevron.value(geppui::now(cx)) as f32;
         div()
-            .id("experience-switch")
-            .role(gpui::Role::Group)
-            .aria_label("Experiência de trabalho")
+            .id("app-switcher-group")
+            .occlude()
             .flex()
             .flex_none()
+            .items_center()
             .gap(m.px(4.0))
-            .mx(m.px(14.0))
             // A press the guard would refuse keeps focus where it is (`preventDefault` on
             // mousedown): a pending splitter adjustment is not committed by a blur.
             .capture_any_mouse_down(cx.listener(|this, _, window, _| {
@@ -203,79 +321,299 @@ impl Workbench {
                     window.prevent_default();
                 }
             }))
-            .children(apps::experiences().map(|experience| {
-                let id = experience.id();
-                button(SharedString::from(format!("experience-{id}")))
-                    .label(experience.name())
-                    .pressed(current == experience)
-                    .disabled(disabled)
-                    .when(disabled, |b| b.tooltip(SWITCH_LOCKED))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_experience(id, cx);
-                    }))
-            }))
-    }
-
-    /// "Projeto / arquivo avulso" (`WorkspaceControls`): named "Projeto local", it opens the
-    /// "Projeto local e recuperação" popover. It stays enabled in Edit; its actions do not.
-    /// The label names the open project, else the remembered one ("Retomar · …"); the
-    /// remembered name is also its tooltip (`title`).
-    pub(crate) fn workspace_control(&self, m: Metrics, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.menu == Some(Menu::Workspace);
-        let recovery = self
-            .explorer
-            .workspace
-            .as_ref()
-            .and_then(|status| status.recovery.as_ref())
-            .map(|recovery| recovery.name.clone());
-        let label = match (self.explorer.root_name(), recovery.as_deref()) {
-            (Some(name), _) => SharedString::from(format!("Projeto · {name}")),
-            (None, Some(name)) => SharedString::from(format!("Retomar · {name}")),
-            (None, None) => SharedString::from("Projeto / arquivo avulso"),
-        };
-        // `.workspace-controls { max-width: 230px; min-width: 0 }`.
-        div()
-            .relative()
-            .flex()
-            .flex_shrink(1.0)
-            .min_w_0()
-            .max_w(m.px(230.0))
-            .child(anchor_probe(&self.apps.workspace_anchor))
             .child(
-                button("project-local")
-                    .label(label)
-                    .when_some(recovery, |b, name| b.tooltip(name))
-                    .accessible_name("Projeto local")
-                    .expanded(open)
-                    .max_width(230.0)
-                    .text(12.0, 400.0)
-                    .focus(&self.apps.workspace_trigger)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.menu == Some(Menu::Workspace) {
-                            this.set_menu(None, None, Some(window), cx)
-                        } else {
-                            let trigger = this.apps.workspace_trigger.clone();
-                            this.set_menu(Some(Menu::Workspace), Some(trigger), None, cx)
-                        }
-                    })),
+                segmented(SWITCHER, segments)
+                    .label(tr.t("Aplicativos"))
+                    .selected(selected)
+                    .pressed(pressed)
+                    .disabled(disabled)
+                    .disabled_tooltip(SWITCH_LOCKED)
+                    .on_select(move |i, _, cx| {
+                        let id = ids[i];
+                        let _ = view.update(cx, |this, cx| this.switcher_select(id, cx));
+                    }),
             )
+            .child(
+                div()
+                    .relative()
+                    .child(anchor_probe(&self.apps.apps_anchor))
+                    .child(
+                        icon_button("apps-all", "chevron-down")
+                            .label(tr.t("Todos os aplicativos"))
+                            .size(24.0, 14.0)
+                            .radius(7.0)
+                            .color(t.text_muted)
+                            .hover_bg(t.chrome_hover)
+                            .expanded(open)
+                            .rotate_half_turns(turn)
+                            .disabled(disabled)
+                            .focus(&self.triggers.apps)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.menu == Some(Menu::Apps) {
+                                    this.set_menu(None, None, Some(window), cx)
+                                } else {
+                                    let trigger = this.triggers.apps.clone();
+                                    this.set_menu(Some(Menu::Apps), Some(trigger), None, cx)
+                                }
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
-    /// The "Projeto local e recuperação" popover: the open folder (or none), open or switch,
-    /// close, the loose file, the notes, the "Lembrar" preference, the
-    /// remembered project and its restoration, "Esquecer recuperação local" and the status
-    /// line. Its actions are disabled in Edit and while the Explorer works.
-    pub(crate) fn workspace_popover(
+    /// "Aplicativos": every app of the registry with its pin. A row opens its app and closes
+    /// the list; the pin toggle does not open it. Arrow keys move through rows and pins,
+    /// Escape returns focus to the chevron.
+    pub(crate) fn apps_popover(&self, m: Metrics, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let tr = crate::i18n::tr(cx);
+        let current = self.apps.experience;
+        let pinned = self.prefs.pinned();
+        let mut items: Vec<SharedString> = Vec::new();
+        let rows: Vec<AnyElement> = apps::experiences()
+            .map(|e| {
+                let id = e.id();
+                let open_id = SharedString::from(format!("apps-open-{id}"));
+                let pin_id = SharedString::from(format!("apps-pin-{id}"));
+                let is_current = e == current;
+                let state = pins::state(&pinned, id);
+                items.push(open_id.clone());
+                if matches!(state, PinState::Pinned | PinState::Available) {
+                    items.push(pin_id.clone());
+                }
+                let focus = geppui::button::registered_focus(&open_id, cx);
+                let ring = t.ring;
+                let tile = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(m.px(30.0))
+                    .rounded(m.px(8.0))
+                    .border(m.border(1.0))
+                    .border_color(if is_current {
+                        t.accent_border
+                    } else {
+                        t.border
+                    })
+                    .bg(t.workspace)
+                    .child(icon(app_icon(e), m).size(16.0).color(if is_current {
+                        t.accent
+                    } else {
+                        t.text
+                    }));
+                let text = div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(m.px(1.0))
+                    .child(
+                        div()
+                            .text_size(m.px(12.5))
+                            .line_height(m.px(16.0))
+                            .font_weight(css_weight(650.0))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(tr.t(e.name())),
+                    )
+                    .child(
+                        div()
+                            .text_size(m.px(11.0))
+                            .line_height(m.px(14.0))
+                            .text_color(t.text_muted)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(tr.t(e.description())),
+                    );
+                let opener = div()
+                    .id(open_id)
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(tr.t(e.name()))
+                    .when(is_current, |el| el.aria_selected(true))
+                    .track_focus(&focus)
+                    .focus_visible(move |s| {
+                        s.shadow(vec![
+                            gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), ring)
+                                .spread_radius(gpui::px(2.0)),
+                        ])
+                    })
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(m.px(10.0))
+                    .px(m.px(8.0))
+                    .py(m.px(7.0))
+                    .rounded(m.px(9.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.chrome_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_menu(None, None, Some(window), cx);
+                        this.switcher_select(id, cx);
+                    }))
+                    .child(tile)
+                    .child(text)
+                    .when(is_current, |el| {
+                        el.child(
+                            div()
+                                .ml_auto()
+                                .flex_none()
+                                .child(icon("check", m).size(15.0).color(t.accent)),
+                        )
+                    });
+                let trailing = |el: gpui::Stateful<gpui::Div>| {
+                    el.flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .min_w(m.px(58.0))
+                        .h(m.px(24.0))
+                        .px(m.px(6.0))
+                        .rounded(m.px(7.0))
+                        .text_size(m.px(11.0))
+                        .line_height(m.px(14.0))
+                        .font_weight(css_weight(600.0))
+                };
+                let pin = match state {
+                    PinState::Always => trailing(div().id(pin_id))
+                        .text_color(t.text_muted)
+                        .child(tr.t("Sempre"))
+                        .into_any_element(),
+                    _ => {
+                        let on = state == PinState::Pinned;
+                        let full = state == PinState::Full;
+                        let tip = if full {
+                            tr.f(
+                                "Máximo de {0} fixos. Desafixe um para trocar.",
+                                &[&pins::MAX_PINNED.to_string()],
+                            )
+                        } else if on {
+                            tr.t("Remover do topo")
+                        } else {
+                            tr.t("Fixar no topo")
+                        };
+                        let label = tr.t(if on { "Fixado" } else { "Fixar" });
+                        let pin_focus = geppui::button::registered_focus(&pin_id, cx);
+                        geppui::titled(
+                            trailing(div().id(pin_id.clone()))
+                                .role(gpui::Role::Button)
+                                .aria_label(label.clone())
+                                .aria_toggled(if on {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                                .when(!full, |el| el.track_focus(&pin_focus))
+                                .focus_visible(move |s| {
+                                    s.shadow(vec![
+                                        gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), ring)
+                                            .spread_radius(gpui::px(2.0)),
+                                    ])
+                                })
+                                .border(m.border(1.0))
+                                .border_color(if on { t.accent_border } else { t.input_border })
+                                .text_color(if on { t.accent } else { t.text_muted })
+                                .when(on, |el| el.bg(t.accent_soft))
+                                .when(full, |el| el.opacity(0.45))
+                                .when(!full, |el| {
+                                    el.cursor_pointer()
+                                        .when(!on, |el| {
+                                            el.hover(move |s| {
+                                                s.bg(t.chrome_hover).text_color(t.text)
+                                            })
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_pin(id, cx)
+                                        }))
+                                })
+                                .child(label),
+                            pin_id,
+                            Some(tip),
+                        )
+                        .into_any_element()
+                    }
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(m.px(6.0))
+                    .pr(m.px(6.0))
+                    .rounded(m.px(9.0))
+                    .when(is_current, |el| el.bg(t.accent_soft))
+                    .child(opener)
+                    .child(pin)
+                    .into_any_element()
+            })
+            .collect();
+        popover("apps-list", &self.apps.apps_anchor)
+            .width(340.0)
+            .menu(items)
+            .on_dismiss(self.close_handler(cx))
+            .on_escape(self.close_handler(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(m.px(2.0))
+                    .px(m.px(14.0))
+                    .pt(m.px(12.0))
+                    .pb(m.px(8.0))
+                    .child(
+                        div()
+                            .font_weight(css_weight(700.0))
+                            .child(tr.t("Aplicativos")),
+                    )
+                    .child(
+                        div()
+                            .text_size(m.px(11.0))
+                            .line_height(m.px(14.0))
+                            .text_color(t.text_muted)
+                            .child(tr.f(
+                                "Fixe até {0} ao lado da Bancada",
+                                &[&pins::MAX_PINNED.to_string()],
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("apps-rows")
+                    .role(gpui::Role::Menu)
+                    .aria_label(tr.t("Aplicativos"))
+                    .flex()
+                    .flex_col()
+                    .gap(m.px(2.0))
+                    .px(m.px(6.0))
+                    .pb(m.px(6.0))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// The draft-recovery notice beside the switcher while the Workbench shows and copies
+    /// wait (`DraftRecoveryNotice`): a compact button that fits the title bar.
+    pub(crate) fn title_recovery_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.code_active() {
+            return None;
+        }
+        self.recovery_notice(cx)
+    }
+
+    /// The project menu's first section (`ProjectActions` and the former "Projeto local e
+    /// recuperação" popover): the open folder's actions, "Lembrar projeto e abas salvas", the
+    /// remembered project with its restoration, "Esquecer recuperação local" and the status
+    /// line, with their existing rules. Returns the elements and the ids its arrow keys
+    /// visit.
+    pub(crate) fn project_section(
         &self,
         m: Metrics,
-        window: &mut Window,
+        t: Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (Vec<AnyElement>, Vec<SharedString>) {
         let locked = self.explorer_disabled();
         // `editor.tabs.length`: a restoration never replaces open documents.
         let tabs_open = !self.documents.registry.is_empty();
-        let root = self.explorer.root_name().map(str::to_owned);
-        let open = root.is_some();
+        let open = self.explorer.root_name().is_some();
         let workspace = self.explorer.workspace.clone();
         // `state.error ?? workspace.error ?? workspace.notice`.
         let status = self
@@ -289,6 +627,7 @@ impl Workbench {
                     .and_then(|w| w.error.map(str::to_owned).or_else(|| w.notice.clone()))
             });
         let remember = workspace.as_ref().is_none_or(|w| w.remember);
+        let remember_locked = locked || workspace.is_none();
         let recovery = workspace
             .as_ref()
             .and_then(|w| w.recovery.clone())
@@ -296,142 +635,179 @@ impl Workbench {
         let forgettable = workspace
             .as_ref()
             .is_some_and(|w| w.recovery.is_some() || w.error.is_some() || !w.remember);
-        let view = cx.entity().downgrade();
-        let close = move |window: &mut Window, cx: &mut App| {
-            let _ = view.update(cx, |this, cx| this.set_menu(None, None, Some(window), cx));
+        let standalone_locked = locked || self.documents_disabled();
+        let mut ids: Vec<SharedString> = Vec::new();
+        let mut push = |id: &'static str, enabled: bool| {
+            if enabled {
+                ids.push(id.into());
+            }
         };
+        push("project-open", !locked);
+        push("project-browse", open);
+        push("project-standalone", !standalone_locked);
+        push("project-close", open && !locked);
+        push("workspace-remember", !remember_locked);
+        push(
+            "workspace-restore",
+            recovery.is_some() && !locked && !tabs_open,
+        );
+        push("workspace-forget", forgettable && !locked);
         let note = |text: &'static str| {
             div()
-                .text_size(m.px(12.0))
-                .line_height(m.px(12.0 * 1.45))
+                .px(m.px(11.0))
+                .text_size(m.px(11.0))
+                .line_height(m.px(11.0 * 1.45))
+                .text_color(t.text_muted)
                 .whitespace_normal()
                 .child(text)
         };
-        popover("workspace-session", &self.apps.workspace_anchor)
-            .on_dismiss(close.clone())
-            .on_escape(close.clone())
-            .child(geppui::popover_heading(
-                "workspace-session",
-                "Projeto local e recuperação",
-                None,
-                crate::i18n::t("Fechar"),
-                close,
-                window,
-                cx,
-            ))
-            .child(
+        let mut out: Vec<AnyElement> = Vec::new();
+        out.push(
+            div()
+                .px(m.px(11.0))
+                .pt(m.px(24.0))
+                .pb(m.px(13.0))
+                .child(
+                    geppui::spaced_text(
+                        if open {
+                            "PASTA DO PROJETO"
+                        } else {
+                            "SEM PASTA ABERTA"
+                        },
+                        m,
+                    )
+                    .size(10.0, 16.0)
+                    .weight(css_weight(650.0))
+                    .color(t.text_muted)
+                    .letter_spacing_em(0.09),
+                )
+                .into_any_element(),
+        );
+        out.push(
+            menu_item(
+                "project-open",
+                if open {
+                    "Trocar projeto…"
+                } else {
+                    "Abrir projeto…"
+                },
+            )
+            .icon("folder-open")
+            .disabled(locked)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_menu(None, None, Some(window), cx);
+                this.select_project_folder(true, cx)
+            }))
+            .into_any_element(),
+        );
+        if open {
+            out.push(
+                menu_item("project-browse", crate::i18n::tr(cx).t("Ver arquivos"))
+                    .icon("document-text")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_menu(None, None, Some(window), cx);
+                        this.browse_project(cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        // `standalone`: a picked file opens; then the project closes.
+        out.push(
+            menu_item("project-standalone", "Abrir arquivo avulso…")
+                .icon("document-plus")
+                .disabled(standalone_locked)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_menu(None, None, Some(window), cx);
+                    this.document_open(true, cx)
+                }))
+                .into_any_element(),
+        );
+        if open {
+            out.push(
+                menu_item("project-close", "Fechar projeto")
+                    .icon("x-mark")
+                    .disabled(locked)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_menu(None, None, Some(window), cx);
+                        this.release_project(cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(m.px(8.0))
+                .px(m.px(11.0))
+                .py(m.px(6.0))
+                .child(
+                    checkbox("workspace-remember", remember)
+                        .label("Lembrar projeto e abas salvas")
+                        .disabled(remember_locked)
+                        .on_toggle(cx.listener(move |this, _, _, cx| {
+                            this.workspace_configure(!remember, cx)
+                        })),
+                )
+                .child("Lembrar projeto e abas salvas")
+                .into_any_element(),
+        );
+        // `.workspace-recovery`: the remembered project while none is open.
+        if let Some(recovery) = recovery {
+            out.push(
                 div()
-                    .id("workspace-actions")
-                    .role(gpui::Role::Region)
-                    .aria_label("Projeto local e recuperação")
                     .flex()
                     .flex_col()
-                    .gap(m.px(8.0))
-                    .p(m.px(12.0))
-                    .child(
-                        div()
-                            .font_weight(css_weight(700.0))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(root.unwrap_or_else(|| "Sem projeto aberto".to_owned())),
-                    )
-                    .child(
-                        button("workspace-open-project")
-                            .label(if open { "Trocar projeto" } else { "Abrir projeto" })
-                            .disabled(locked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_project_folder(true, cx)
-                            })),
-                    )
-                    .when(open, |el| {
-                        el.child(
-                            button("workspace-close-project")
-                                .label("Fechar projeto")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, _, cx| this.release_project(cx))),
-                        )
+                    .gap(m.px(6.0))
+                    .mt(m.px(3.0))
+                    .pt(m.px(8.0))
+                    .border_t(m.border(1.0))
+                    .border_color(t.border)
+                    .child(div().px(m.px(11.0)).child(format!(
+                        "Último projeto: {} · {} aba(s)",
+                        recovery.name, recovery.tabs
+                    )))
+                    .when(recovery.unsaved > 0, |el| {
+                        el.child(note(
+                            "Havia rascunhos não salvos. Consulte as cópias no editor. Restaurar o projeto abre os arquivos do disco.",
+                        ))
                     })
-                    // `standalone`: a picked file opens; then the project closes.
                     .child(
-                        button("workspace-standalone")
-                            .label("Abrir arquivo avulso")
-                            .disabled(locked || self.documents_disabled())
-                            .on_click(cx.listener(|this, _, _, cx| this.document_open(true, cx))),
+                        menu_item("workspace-restore", "Restaurar projeto anterior")
+                            .icon("arrow-path")
+                            .disabled(locked || tabs_open)
+                            .on_click(cx.listener(|this, _, _, cx| this.workspace_restore(cx))),
                     )
-                    .child(note(
-                        "Trocar ou fechar projeto mantém as abas e o Terminal abertos. Salve os rascunhos antes de sair.",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(m.px(8.0))
-                            .child(
-                                checkbox("workspace-remember", remember)
-                                    .label("Lembrar projeto e abas salvas")
-                                    .disabled(locked || workspace.is_none())
-                                    .on_toggle(cx.listener(move |this, _, _, cx| {
-                                        this.workspace_configure(!remember, cx)
-                                    })),
-                            )
-                            .child("Lembrar projeto e abas salvas"),
-                    )
-                    .child(note(
-                        "A lembrança do projeto guarda a pasta, os nomes e a visualização. Consulte as cópias locais de rascunhos no editor.",
-                    ))
-                    // `.workspace-recovery`: the remembered project while none is open.
-                    .when_some(recovery, |el, recovery| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(m.px(8.0))
-                                .pt(m.px(8.0))
-                                .border_t(m.border(1.0))
-                                .border_color(geppui::theme(cx).border)
-                                .child(format!(
-                                    "Último projeto: {} · {} aba(s)",
-                                    recovery.name, recovery.tabs
-                                ))
-                                .when(recovery.unsaved > 0, |el| {
-                                    el.child(note(
-                                        "Havia rascunhos não salvos. Consulte as cópias no editor. Restaurar o projeto abre os arquivos do disco.",
-                                    ))
-                                })
-                                .child(
-                                    button("workspace-restore")
-                                        .label("Restaurar projeto anterior")
-                                        .disabled(locked || tabs_open)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.workspace_restore(cx)),
-                                        ),
-                                )
-                                .when(tabs_open, |el| {
-                                    el.child(note(
-                                        "A recuperação não substitui os arquivos já abertos. Abra uma pasta explicitamente para continuar com essas abas.",
-                                    ))
-                                }),
-                        )
+                    .when(tabs_open, |el| {
+                        el.child(note(
+                            "A recuperação não substitui os arquivos já abertos. Abra uma pasta explicitamente para continuar com essas abas.",
+                        ))
                     })
-                    .when(forgettable, |el| {
-                        el.child(
-                            button("workspace-forget")
-                                .label("Esquecer recuperação local")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, _, cx| this.workspace_forget(cx))),
-                        )
-                    })
-                    // `<p role="status">`: the Explorer's message, else the remembered
-                    // project's error or notice.
-                    .when_some(status, |el, status| {
-                        el.child(
-                            div()
-                                .id("workspace-status")
-                                .role(gpui::Role::Status)
-                                .child(note_text(status, m)),
-                        )
-                    }),
-            )
-            .into_any_element()
+                    .into_any_element(),
+            );
+        }
+        if forgettable {
+            out.push(
+                menu_item("workspace-forget", "Esquecer recuperação local")
+                    .icon("archive-box")
+                    .disabled(locked)
+                    .on_click(cx.listener(|this, _, _, cx| this.workspace_forget(cx)))
+                    .into_any_element(),
+            );
+        }
+        // `<p role="status">`: the Explorer's message, else the remembered project's error
+        // or notice.
+        if let Some(status) = status {
+            out.push(
+                div()
+                    .id("workspace-status")
+                    .role(gpui::Role::Status)
+                    .px(m.px(11.0))
+                    .pt(m.px(4.0))
+                    .child(note_text(status, m))
+                    .into_any_element(),
+            );
+        }
+        (out, ids)
     }
 }

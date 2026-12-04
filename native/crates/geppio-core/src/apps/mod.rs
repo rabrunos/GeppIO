@@ -5,9 +5,11 @@
 //! The Workbench is the default experience and is not an App. Each official App declares a
 //! presentation (how the shell shows it) and the capabilities it borrows from the shared
 //! sessions; the host renders a presentation without knowing which App asked for it.
-//! [`code`] holds the GeppIO Code presentation state.
+//! [`code`] holds the GeppIO Code presentation state; [`pins`] the app switcher's pinned
+//! apps and segments.
 
 pub mod code;
+pub mod pins;
 
 /// How the shell presents an official App.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +45,11 @@ impl Capability {
 pub struct OfficialApp {
     pub id: &'static str,
     pub name: &'static str,
+    /// The app switcher's segment label; the full [`Self::name`] is its tooltip and
+    /// accessible name.
+    pub short_name: &'static str,
+    /// The one-line description of the "Aplicativos" list.
+    pub description: &'static str,
     pub presentation: Presentation,
     pub capabilities: &'static [Capability],
 }
@@ -51,6 +58,8 @@ pub struct OfficialApp {
 pub const GEPPIO_CODE: OfficialApp = OfficialApp {
     id: "geppio-code",
     name: "GeppIO Code",
+    short_name: "Code",
+    description: "Arquivos, editor, Git e terminal",
     presentation: Presentation::Code,
     capabilities: &[
         Capability::Documents,
@@ -63,6 +72,11 @@ pub const GEPPIO_CODE: OfficialApp = OfficialApp {
 
 /// The closed registry: only these identities can become an experience.
 pub const OFFICIAL_APPS: &[OfficialApp] = &[GEPPIO_CODE];
+
+/// The ids of the official Apps, in registry order (the Workbench is not one).
+pub fn official_ids() -> Vec<&'static str> {
+    OFFICIAL_APPS.iter().map(|app| app.id).collect()
+}
 
 /// The official App with exactly this id (case-sensitive, no inherited names).
 pub fn official_app(id: &str) -> Option<&'static OfficialApp> {
@@ -95,6 +109,20 @@ impl Experience {
         match self {
             Self::Workbench => "Bancada de Trabalho",
             Self::App(app) => app.name,
+        }
+    }
+    /// The app switcher's segment label ("Bancada", "Code").
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Workbench => "Bancada",
+            Self::App(app) => app.short_name,
+        }
+    }
+    /// The one-line description of the "Aplicativos" list.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Workbench => "Seus widgets e ferramentas",
+            Self::App(app) => app.description,
         }
     }
     /// The official App behind the experience; none for the Workbench.
@@ -172,6 +200,22 @@ mod tests {
             experiences().map(Experience::name).collect::<Vec<_>>(),
             ["Bancada de Trabalho", "GeppIO Code"]
         );
+        assert_eq!(
+            experiences()
+                .map(Experience::short_name)
+                .collect::<Vec<_>>(),
+            ["Bancada", "Code"]
+        );
+        assert_eq!(
+            experiences()
+                .map(Experience::description)
+                .collect::<Vec<_>>(),
+            [
+                "Seus widgets e ferramentas",
+                "Arquivos, editor, Git e terminal"
+            ]
+        );
+        assert_eq!(official_ids(), ["geppio-code"]);
         let code = official_app("geppio-code").unwrap();
         assert_eq!(code.id, "geppio-code");
         assert_eq!(code.name, "GeppIO Code");

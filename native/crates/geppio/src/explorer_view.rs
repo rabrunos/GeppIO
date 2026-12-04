@@ -266,7 +266,7 @@ impl Workbench {
             || self.git.index_writing()
     }
 
-    /// The name the header and the context bar show: the open folder, else the layout name.
+    /// The name the project chip shows: the open folder, else the layout name.
     pub(crate) fn shown_project_name(&self) -> SharedString {
         self.explorer
             .root_name()
@@ -524,7 +524,7 @@ impl Workbench {
             self.explorer.scroll.set_offset(point(px(0.0), px(0.0)));
         }
         if changed && matches!(after, After::Done | After::Restored) {
-            if self.menu == Some(Menu::Workspace) {
+            if self.menu == Some(Menu::Project) {
                 self.set_menu(None, None, None, cx);
             }
             self.browse_project(cx);

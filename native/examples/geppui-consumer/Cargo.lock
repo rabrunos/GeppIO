@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "geppui"
-version = "0.1.0-alpha.128"
+version = "0.1.0-alpha.129"
 dependencies = [
  "geppui-board",
  "gpui",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "geppui-board"
-version = "0.1.0-alpha.128"
+version = "0.1.0-alpha.129"
 
 [[package]]
 name = "geppui-consumer"

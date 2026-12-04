@@ -1,5 +1,6 @@
 //! A host that knows nothing about GeppIO: theme switch, buttons, a popover, a dialog,
-//! a scroll area and an interruptible transition, and a widget board with a free area and a
+//! a scroll area, an interruptible transition, a segmented control with a sliding indicator,
+//! and a widget board with a free area and a
 //! vertical stack (drag, resize, transfer with refusals, undo/redo and keyboard move),
 //! through GeppUI's public API only.
 #![forbid(unsafe_code)]
@@ -15,10 +16,10 @@ use geppui::board_view::{
     Scene, WidgetFrame, geometry,
 };
 use geppui::{
-    AnchorHandle, Appearance, GeppuiAssets, Metrics, Rect, ThemeName, Transition, anchor_probe,
-    button, dialog, icon_button, menu_item,
+    AnchorHandle, Appearance, GeppuiAssets, Metrics, Rect, Segment, ThemeName, Transition,
+    anchor_probe, button, dialog, icon_button, menu_item,
     motion::{self, duration},
-    popover, scroll_area, spaced_text,
+    popover, scroll_area, segmented, spaced_text,
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds as WindowRect, Context, FocusHandle, InteractiveElement,
@@ -300,6 +301,8 @@ struct Demo {
     dialog: bool,
     anchor: AnchorHandle,
     slide: Transition,
+    /// The segmented control's selection.
+    view_mode: usize,
     scroll: ScrollHandle,
     focus: FocusHandle,
     model: Model,
@@ -505,6 +508,29 @@ impl Render for Demo {
                         ),
                     ),
             )
+            // A segmented control: the pill slides (interruptible) and its accent label
+            // travels with it.
+            .child({
+                let modes = view.clone();
+                segmented(
+                    "view-mode",
+                    vec![
+                        Segment::new("mode-list", "Lista").icon("queue-list"),
+                        Segment::new("mode-grid", "Grade").icon("squares-2x2"),
+                        Segment::new("mode-stack", "Pilha")
+                            .icon("rectangle-stack")
+                            .name("Pilha de cartões"),
+                    ],
+                )
+                .label("Visualização")
+                .selected(Some(self.view_mode))
+                .on_select(move |i, _, cx| {
+                    let _ = modes.update(cx, |this, cx| {
+                        this.view_mode = i;
+                        cx.notify();
+                    });
+                })
+            })
             .child(
                 div().relative().h(m.px(40.0)).child(
                     div()
@@ -928,6 +954,7 @@ fn main() {
                             dialog: false,
                             anchor: AnchorHandle::default(),
                             slide: Transition::new(0.0),
+                            view_mode: 0,
                             scroll: ScrollHandle::new(),
                             focus,
                             model: Model::new(),

@@ -92,6 +92,8 @@ pub const FLIGHT: CubicBezier = CubicBezier::new(0.2, 0.8, 0.2, 1.0);
 pub const EASE: CubicBezier = CubicBezier::new(0.25, 0.1, 0.25, 1.0);
 /// CSS `ease-out`.
 pub const EASE_OUT: CubicBezier = CubicBezier::new(0.0, 0.0, 0.58, 1.0);
+/// A gentle spring with a small overshoot: the segmented control's sliding indicator.
+pub const SPRING: CubicBezier = CubicBezier::new(0.34, 1.22, 0.52, 1.0);
 
 /// Durations of the reference, in milliseconds.
 pub mod duration {
@@ -106,6 +108,8 @@ pub mod duration {
     pub const PICKUP: f64 = 220.0;
     pub const SPLITTER: f64 = 150.0;
     pub const DROP_ZONE: f64 = 140.0;
+    /// The segmented control's indicator slide.
+    pub const SEGMENTED: f64 = 420.0;
 }
 
 /// Reduced motion as the reference implements it: CSS durations become 1 ms.
@@ -290,6 +294,22 @@ mod tests {
         assert_eq!(REGION.ease(1.0), 1.0);
         // cubic-bezier(.25,.1,.25,1) at x=.5 is 0.8024 (Chromium/WebKit reference).
         assert!((EASE.ease(0.5) - 0.8024).abs() < 1e-3);
+    }
+
+    #[test]
+    fn spring_overshoots_and_settles() {
+        let peak = (1..100)
+            .map(|i| SPRING.ease(i as f64 / 100.0))
+            .fold(0.0, f64::max);
+        assert!(peak > 1.0 && peak < 1.1, "{peak}");
+        assert_eq!(SPRING.ease(1.0), 1.0);
+        // Monotonic in time up to the overshoot: no jump.
+        let mut last = 0.0;
+        for i in 1..=60 {
+            let v = SPRING.ease(i as f64 / 60.0);
+            assert!((v - last).abs() < 0.08, "step {i}: {last} -> {v}");
+            last = v;
+        }
     }
 
     #[test]

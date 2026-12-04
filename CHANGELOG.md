@@ -2,6 +2,29 @@
 
 Integrated source changes, not a publication ledger. Version comes from package.json.
 
+## [0.1.0-alpha.129] — 2026-12-04
+
+- **Native host: compact title bar and app switcher (#79).** This is an owner-approved redesign and an intentional difference from the Electron reference, which is unchanged. No new crate.
+  - **Shell:**
+    - The title bar is 34px and the 50px context row is gone, so the content gains 62px of height.
+    - The Sidebar heading is 40px, inside the Sidebar column only.
+  - **Title bar:**
+    - **Left:** the product glyph and the project chip. The chip shows the folder name, or the layout name when no folder is open; it is at most 340px and ellipsizes. Its menu joins the project folder actions, "Lembrar projeto e abas salvas", restoration, "Esquecer recuperação local" and the former "⋯" options.
+    - **Centre:** the app switcher. The Bancada is always first, followed by up to two pinned apps and a temporary italic segment for an unpinned active app. A chevron opens the "Aplicativos" list with "Sempre", "Fixar" and "Fixado".
+    - **Right:** Plugins, the edit pencil (Bancada only), the bell and the window controls.
+    - **Removed from the chrome:** "Bancada de Trabalho" and "GeppIO Code", "Projeto/arquivo avulso", "Mostrar Terminal", "Ver arquivos" and "⋯".
+  - **Switcher motion:**
+    - The pill slides in 420ms on `cubic-bezier(0.34, 1.22, 0.52, 1)`. It is interruptible, and the accent label colour travels with it.
+    - The content switches 300ms after the click, as in the approved prototype.
+    - Measured on the release build: the slide runs at a median of about 10–12ms per frame. The few slower frames (17–26ms) fall at 230–310ms, when the pill is already within 1px of its target, with or without the delay.
+    - With reduced motion, the switch is instant with no delay.
+  - **Rail and status bar:**
+    - The rail footer has the profile avatar and the Settings gear, shared by the Bancada and GeppIO Code. The profile menu is account-only ("Sua conta no GeppIO") and the rail theme toggle is gone.
+    - With a folder open, the status bar shows Git (branch and state) at the left.
+  - **GeppUI:** `geppui::segmented` is a generic segmented control with a sliding indicator, a clipped accent copy of the labels and toggle-button accessibility. It is shown in `examples/geppui-consumer`.
+  - **Data:** `preferences.json` gains the optional `pinnedApps` (at most two ids from the official registry, default `["geppio-code"]`). Unknown and repeated ids are dropped on read.
+  - **Test hooks:** `GEPPIO_NATIVE_TEST_SCRIPT=app-switch` and the pill's per-frame `[x, width]` in the frame trace.
+
 ## [0.1.0-alpha.128] — 2026-12-04
 
 - **Corrective delivery for the CI of 127.**

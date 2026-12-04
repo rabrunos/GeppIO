@@ -66,6 +66,8 @@ pub enum Script {
     PeekInterrupt,
     Bottom,
     Theme,
+    /// Bancada → GeppIO Code and back through the app switcher.
+    AppSwitch,
 }
 
 impl Script {
@@ -77,6 +79,7 @@ impl Script {
             "peek-interrupt" => Self::PeekInterrupt,
             "bottom" => Self::Bottom,
             "theme" => Self::Theme,
+            "app-switch" => Self::AppSwitch,
             _ => return None,
         })
     }
@@ -500,5 +503,6 @@ mod tests {
             assert_eq!(parse_freeze(bad), None, "{bad}");
         }
         assert_eq!(Script::parse("unknown"), None);
+        assert_eq!(Script::parse("app-switch"), Some(Script::AppSwitch));
     }
 }

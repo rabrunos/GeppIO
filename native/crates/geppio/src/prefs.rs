@@ -12,6 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use geppio_core::apps::{self, pins};
 use geppio_core::shell::{BOTTOM_LIMITS, SIDEBAR_LIMITS};
 use geppui::ThemeName;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,11 @@ pub struct Prefs {
     /// Page zoom level of the default menu's Zoom In / Zoom Out / Actual Size (Chromium
     /// keeps it per origin across launches): factor 1.2^level, 0 is 100%.
     pub zoom_level: f64,
+    /// The apps pinned beside the Bancada in the title bar's switcher (Issue #79), at most
+    /// two ids of the official registry. Missing means the default (`["geppio-code"]`);
+    /// unknown and repeated ids are dropped on read. Written only once the person chose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_apps: Option<Vec<String>>,
     /// The file on disk was not a readable v1 document; keep its bytes before replacing it.
     #[serde(skip)]
     pub unrecognized: bool,
@@ -65,6 +71,7 @@ impl Default for Prefs {
             horizontal_expansion: false,
             project_name: String::new(),
             zoom_level: 0.0,
+            pinned_apps: None,
             unrecognized: false,
         }
     }
@@ -140,7 +147,14 @@ impl Prefs {
         }
         self.project_name = valid_name(&self.project_name).unwrap_or_default();
         self.zoom_level = within(self.zoom_level, ZOOM_LEVELS.0, ZOOM_LEVELS.1, 0.0);
+        self.pinned_apps = self
+            .pinned_apps
+            .map(|stored| pins::read(Some(stored.as_slice()), &apps::official_ids()));
         self
+    }
+    /// The switcher's pinned apps (the default while none was chosen).
+    pub fn pinned(&self) -> Vec<String> {
+        pins::read(self.pinned_apps.as_deref(), &apps::official_ids())
     }
     /// The page zoom factor of the stored level.
     pub fn zoom_factor(&self) -> f32 {
@@ -318,6 +332,49 @@ mod tests {
             (false, 283.0, 200.0)
         );
         assert_eq!(Prefs::parse(br#"{"version":1}"#).legacy_chrome(), None);
+    }
+
+    #[test]
+    fn pinned_apps_are_an_optional_additive_field() {
+        // Without the field: the default, and nothing is written for it.
+        let plain = Prefs::parse(br#"{"version":1,"theme":"light"}"#);
+        assert_eq!(
+            (
+                plain.pinned_apps.clone(),
+                plain.pinned(),
+                plain.unrecognized
+            ),
+            (None, vec!["geppio-code".to_owned()], false)
+        );
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("pinnedApps"), "{text}");
+        // With it: unknown, repeated and Workbench ids are dropped on read.
+        let chosen = Prefs::parse(
+            br#"{"version":1,"pinnedApps":["workbench","motion","geppio-code","geppio-code"]}"#,
+        );
+        assert_eq!(chosen.pinned_apps, Some(vec!["geppio-code".to_owned()]));
+        assert_eq!(chosen.pinned(), ["geppio-code"]);
+        // An empty list is a choice and round-trips.
+        let none = Prefs::parse(br#"{"version":1,"pinnedApps":[]}"#);
+        assert_eq!(
+            (none.pinned_apps.clone(), none.pinned()),
+            (Some(vec![]), vec![])
+        );
+        let text = serde_json::to_string(&none).unwrap();
+        assert!(text.contains(r#""pinnedApps":[]"#), "{text}");
+        // A field of another type is a corrupt file: defaults, kept aside on write.
+        let wrong = Prefs::parse(br#"{"version":1,"theme":"light","pinnedApps":"code"}"#);
+        assert!(wrong.unrecognized);
+        assert_eq!((wrong.theme(), wrong.pinned_apps), (ThemeName::Dark, None));
+        // Written and read back through a profile.
+        let dir = temp_profile("pins");
+        let mut prefs = Prefs {
+            pinned_apps: Some(vec![]),
+            ..Prefs::default()
+        };
+        prefs.save(Some(&dir)).unwrap();
+        assert_eq!(Prefs::load(Some(&dir)).pinned_apps, Some(vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

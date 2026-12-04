@@ -51,20 +51,15 @@ pub struct Ports {
 
 impl Ports {
     /// Each port is its region's container inset by the region's area inset
-    /// (`geppio_core::layout::regions`): Main's padded region, the Sidebar's list below the
-    /// context row at the requested width, and the Bottom tray with its border.
+    /// (`geppio_core::layout::regions`): Main's padded region, the Sidebar's list below its
+    /// 40px heading at the requested width, and the Bottom tray with its border.
     pub fn of(s: &ShellLayout, sidebar_width: f64) -> Self {
         let port = |region: Region, x: f64, y: f64, w: f64, h: f64| {
             board_view::port(x, y, w, h, regions::area(region).inset)
         };
         let main = port(Region::Main, s.main.x, s.main.y, s.main.w, s.main.h);
-        let sidebar = port(
-            Region::Sidebar,
-            shell::RAIL,
-            shell::HEADER + shell::CONTEXT,
-            sidebar_width,
-            s.sidebar_clip.h - shell::CONTEXT,
-        );
+        let body = s.sidebar_body;
+        let sidebar = port(Region::Sidebar, body.x, body.y, sidebar_width, body.h);
         let tray = s.bottom_surface;
         let bottom = port(Region::Bottom, tray.x, tray.y, tray.w, tray.h);
         let size = |p: Rect| Size::new(p.w as f64, p.h as f64);
@@ -2769,9 +2764,8 @@ impl Workbench {
             ("trigger:plugins", &self.triggers.plugins),
             ("trigger:bell", &self.triggers.bell),
             ("trigger:profile", &self.triggers.profile),
-            ("trigger:more", &self.triggers.more),
+            ("trigger:apps", &self.triggers.apps),
             ("edit-layout", &self.edit_focus),
-            ("trigger:workspace", &self.apps.workspace_trigger),
             ("save-layout", &self.save_focus),
             ("sidebar-scroll", &self.sidebar_scroll_focus),
             ("main-port", &self.main_port_focus),
@@ -3076,9 +3070,9 @@ mod tests {
             r(s.main_port.x, s.main_port.y, s.main_port.w, s.main_port.h),
             r(
                 shell::RAIL + shell::SIDEBAR_INSET,
-                shell::HEADER + shell::CONTEXT + shell::SPACE_Y,
+                shell::HEADER + shell::SIDEBAR_HEADER + shell::SPACE_Y,
                 sidebar_width - 2.0 * shell::SIDEBAR_INSET,
-                s.sidebar_clip.h - shell::CONTEXT - 2.0 * shell::SPACE_Y,
+                s.sidebar_clip.h - shell::SIDEBAR_HEADER - 2.0 * shell::SPACE_Y,
             ),
             r(
                 tray.x + 1.0 + shell::SPACE_X,

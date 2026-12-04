@@ -71,8 +71,11 @@ pub fn bar_icon(name: &str) -> &'static str {
 }
 
 /// Rail geometry (CSS px, relative to the rail panel): the tools column starts under the
-/// 52px header cell with 9px padding; bar buttons are 32px with 9px gaps.
-pub const TOOLS_TOP: f32 = 52.0;
+/// 42px header cell with 9px padding; bar buttons are 32px with 9px gaps.
+pub const TOOLS_TOP: f32 = 42.0;
+/// The rail's first button (Home, or the Explorer activity) from the rail's top: the rail
+/// header follows the 40px Sidebar heading (Issue #79; 13.5 under the reference's 50px).
+pub const HOME_TOP: f32 = 10.5;
 pub const BAR_PITCH: f32 = 41.0;
 
 /// An open bar form.
@@ -657,7 +660,9 @@ impl Workbench {
         if pos.0 < 0.0 || pos.0 > geppio_core::shell::RAIL as f32 {
             return None;
         }
-        if (7.0..=41.0).contains(&pos.0) && (rail_top + 13.5..=rail_top + 47.5).contains(&pos.1) {
+        if (7.0..=41.0).contains(&pos.0)
+            && (rail_top + HOME_TOP..=rail_top + HOME_TOP + 34.0).contains(&pos.1)
+        {
             return self
                 .bars_now()
                 .organization
@@ -874,7 +879,7 @@ impl Workbench {
                 .id("rail-home")
                 .absolute()
                 .left(m.px(7.0))
-                .top(m.px(13.5))
+                .top(m.px(HOME_TOP))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -885,7 +890,7 @@ impl Workbench {
                 .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                     let k = &e.keystroke;
                     if k.key == "f10" && k.modifiers.shift {
-                        let y = rail_top + 13.5;
+                        let y = rail_top + HOME_TOP;
                         let p = point(this.metrics.px(48.0 - 8.0), this.metrics.px(y));
                         this.bars.context = Some((HOME.to_owned(), p));
                         cx.stop_propagation();
@@ -895,7 +900,7 @@ impl Workbench {
                 .child(b)
                 .into_any_element()
         });
-        let footer = vec![
+        let mut footer = vec![
             div()
                 .relative()
                 .child(anchor_probe(&self.bars.library_anchor))
@@ -923,8 +928,8 @@ impl Workbench {
                 .disabled(too_many || !can_restore)
                 .on_click(cx.listener(|this, _, _, cx| this.new_bar(cx)))
                 .into_any_element(),
-            self.theme_toggle(t, tr, cx).into_any_element(),
         ];
+        footer.extend(self.rail_account(m, t, tr, cx));
         let zones: Vec<AnyElement> = reorder_zone
             .into_iter()
             .chain(restore_zone)
@@ -943,22 +948,78 @@ impl Workbench {
         )
     }
 
-    /// "Alternar tema", the one footer control both rails share.
-    pub(crate) fn theme_toggle(
+    /// The account controls at the foot of both rails (Issue #79): the profile avatar, which
+    /// opens the profile menu beside the rail, and the Settings gear, pressed while Settings
+    /// is open. The theme toggle left the rail: theme lives in the profile menu and Settings.
+    pub(crate) fn rail_account(
         &self,
+        m: geppui::Metrics,
         t: geppui::Theme,
         tr: Tr,
         cx: &mut Context<Self>,
-    ) -> geppui::IconButton {
-        let theme_icon = if t.name == geppui::ThemeName::Dark {
-            "moon"
-        } else {
-            "sun"
-        };
-        icon_button("toggle-theme", theme_icon)
-            .label(tr.t("Alternar tema"))
-            .color(t.text)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+    ) -> [AnyElement; 2] {
+        let profile_open = self.menu == Some(crate::panels::Menu::Profile);
+        let settings_open = self.menu == Some(crate::panels::Menu::Settings);
+        let ring = t.ring;
+        let accent_ring = t.accent_border;
+        let avatar = geppui::titled(
+            div()
+                .id("rail-profile")
+                .role(gpui::Role::Button)
+                .aria_label(tr.t("Abrir menu do perfil"))
+                .aria_expanded(profile_open)
+                .track_focus(&self.triggers.profile)
+                .relative()
+                .mt(m.px(2.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(m.px(32.0))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.control_hover))
+                .when(profile_open, |el| {
+                    el.shadow(vec![
+                        gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), accent_ring)
+                            .spread_radius(m.px(2.0)),
+                    ])
+                })
+                .focus_visible(move |s| {
+                    s.shadow(vec![
+                        gpui::BoxShadow::new(gpui::px(0.0), gpui::px(0.0), ring)
+                            .spread_radius(gpui::px(2.0)),
+                    ])
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.menu == Some(crate::panels::Menu::Profile) {
+                        this.set_menu(None, None, Some(window), cx)
+                    } else {
+                        let trigger = this.triggers.profile.clone();
+                        this.set_menu(Some(crate::panels::Menu::Profile), Some(trigger), None, cx)
+                    }
+                }))
+                .child(anchor_probe(&self.profile_anchor))
+                .child(
+                    gpui::img("avatar.png")
+                        .size(m.px(26.0))
+                        .rounded_full()
+                        .flex_none(),
+                ),
+            "rail-profile",
+            Some("Dev".into()),
+        );
+        let gear = div().mt(m.px(2.0)).child(
+            icon_button("rail-settings", "cog-6-tooth")
+                .label(tr.t("Configurações"))
+                .color(if settings_open { t.accent } else { t.text })
+                .pressed(settings_open)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let trigger =
+                        geppui::button::registered_focus(&SharedString::from("rail-settings"), cx);
+                    this.set_menu(Some(crate::panels::Menu::Settings), Some(trigger), None, cx)
+                })),
+        );
+        [avatar.into_any_element(), gear.into_any_element()]
     }
 
     /// The rail panel of both experiences (`Sidebar.tsx`): the primary area (the header cell

@@ -3,8 +3,12 @@
 //! (inventory §2, §5, §7–§13). Every value is in CSS pixels.
 use crate::geometry::Rect;
 
-pub const HEADER: f64 = 46.0;
-pub const CONTEXT: f64 = 50.0;
+/// The compact title bar (owner-approved redesign, Issue #79; the reference has 46 + a 50px
+/// context row).
+pub const HEADER: f64 = 34.0;
+/// The Sidebar heading ("FERRAMENTAS" and the pin) inside the Sidebar column only: docked,
+/// peek and floating. Main, Bottom and the catalog start right below the title bar.
+pub const SIDEBAR_HEADER: f64 = 40.0;
 pub const STATUS: f64 = 25.0;
 pub const RAIL: f64 = 48.0;
 pub const SPACE_X: f64 = 11.0;
@@ -74,19 +78,19 @@ impl Default for Tracks {
 pub struct ShellLayout {
     pub viewport: Rect,
     pub header: Rect,
-    pub context: Rect,
     pub status: Rect,
-    /// Window area between the header and the status bar (`.work-area` plus the context row).
+    /// Window area between the title bar and the status bar (`.work-area`).
     pub work: Rect,
     pub rail: Rect,
     /// Clip box of the docked Sidebar (`.host-sidebar-content`), width follows the track.
     pub sidebar_clip: Rect,
     /// Fixed-width Sidebar viewport (content does not reflow while the track animates).
     pub sidebar_viewport: Rect,
+    /// The docked Sidebar's widget list below its 40px heading (fixed width, like the
+    /// viewport).
+    pub sidebar_body: Rect,
     /// Workspace surface whose 22px top-left corner is the concave join.
     pub workspace: Rect,
-    /// Context row to the right of the track (project title and actions).
-    pub project: Rect,
     /// Main region and its port (inside 9/11px padding).
     pub main: Rect,
     pub main_port: Rect,
@@ -103,7 +107,7 @@ pub struct ShellLayout {
 impl ShellLayout {
     pub fn compute(width: f64, height: f64, tracks: Tracks) -> Self {
         let track = tracks.sidebar.max(RAIL);
-        let work_top = HEADER + CONTEXT;
+        let work_top = HEADER;
         let work_bottom = height - STATUS;
         let bottom_track = tracks.bottom.max(0.0);
         let catalog = tracks.catalog.clamp(0.0, width);
@@ -123,7 +127,6 @@ impl ShellLayout {
         Self {
             viewport: Rect::new(0.0, 0.0, width, height),
             header: Rect::new(0.0, 0.0, width, HEADER),
-            context: Rect::new(0.0, HEADER, width, CONTEXT),
             status: Rect::new(0.0, work_bottom, width, STATUS),
             work: Rect::new(0.0, HEADER, width, (work_bottom - HEADER).max(0.0)),
             rail: Rect::new(0.0, HEADER, RAIL, (work_bottom - HEADER).max(0.0)),
@@ -139,13 +142,18 @@ impl ShellLayout {
                 tracks.sidebar_width,
                 (work_bottom - HEADER).max(0.0),
             ),
+            sidebar_body: Rect::new(
+                RAIL,
+                HEADER + SIDEBAR_HEADER,
+                tracks.sidebar_width,
+                (work_bottom - HEADER - SIDEBAR_HEADER).max(0.0),
+            ),
             workspace: Rect::new(
                 track,
                 HEADER,
                 (width - track).max(0.0),
                 (work_bottom - HEADER).max(0.0),
             ),
-            project: Rect::new(track, HEADER, (width - track).max(0.0), CONTEXT),
             main,
             main_port: main.inset(SPACE_X, SPACE_Y),
             bottom_clip,
@@ -181,16 +189,13 @@ impl ShellLayout {
 /// Responsive rules of the reference at a given window width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Responsive {
-    /// `max-width: 1350px`: greeting text and the explorer button label are hidden.
-    pub compact_header: bool,
-    /// `max-width: 1100px`: branch info, version and 12px breadcrumbs.
+    /// `max-width: 1100px`: the status bar's tighter gaps and no version.
     pub narrow: bool,
 }
 
 impl Responsive {
     pub fn at(width: f64) -> Self {
         Self {
-            compact_header: width <= 1350.0,
             narrow: width <= 1100.0,
         }
     }
@@ -201,14 +206,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_window_matches_inventory_coordinates() {
-        // Inventory §2 at 1480×980, Sidebar 283, Bottom 167.
+    fn default_window_starts_every_column_below_the_title_bar() {
+        // Inventory §2 at 1480×980, Sidebar 283, Bottom 167, with the 34px title bar and no
+        // context row: Main gains the 62px the reference's 46 + 50 took.
         let s = ShellLayout::compute(1480.0, 980.0, Tracks::default());
-        assert_eq!(s.main, Rect::new(331.0, 96.0, 1149.0, 692.0));
+        assert_eq!(s.header, Rect::new(0.0, 0.0, 1480.0, 34.0));
+        assert_eq!(s.main, Rect::new(331.0, 34.0, 1149.0, 754.0));
+        assert_eq!(s.main.h - 692.0, 62.0);
         assert_eq!(s.bottom_clip.y, 788.0);
         assert_eq!(s.status, Rect::new(0.0, 955.0, 1480.0, 25.0));
-        assert_eq!(s.sidebar_clip.w, 283.0);
-        assert_eq!(s.workspace.x, 331.0);
+        assert_eq!(s.sidebar_clip, Rect::new(48.0, 34.0, 283.0, 921.0));
+        assert_eq!(s.rail, Rect::new(0.0, 34.0, 48.0, 921.0));
+        // The Sidebar heading takes 40px inside the Sidebar column only.
+        assert_eq!(s.sidebar_body, Rect::new(48.0, 74.0, 283.0, 881.0));
+        // The workspace surface (and its 22px corner) starts at the title bar.
+        assert_eq!(s.workspace, Rect::new(331.0, 34.0, 1149.0, 921.0));
+        assert_eq!(s.work, Rect::new(0.0, 34.0, 1480.0, 921.0));
+    }
+
+    #[test]
+    fn prototype_viewport_matches_its_measures() {
+        // `medidas-prototipo-1600x900.json`: the main region at y 34, 674 high; the
+        // Sidebar heading at y 34, 40 high; the status bar at y 875.
+        let s = ShellLayout::compute(1600.0, 900.0, Tracks::default());
+        assert_eq!(s.main, Rect::new(331.0, 34.0, 1269.0, 674.0));
+        assert_eq!(s.sidebar_body.y - s.sidebar_clip.y, SIDEBAR_HEADER);
+        assert_eq!(s.status.y, 875.0);
+        // The minimum window.
+        let s = ShellLayout::compute(1000.0, 720.0, Tracks::default());
+        assert_eq!(s.main, Rect::new(331.0, 34.0, 669.0, 494.0));
+        assert_eq!(s.sidebar_body, Rect::new(48.0, 74.0, 283.0, 621.0));
     }
 
     #[test]
@@ -221,10 +248,11 @@ mod tests {
         let s = ShellLayout::compute(1280.0, 800.0, tracks);
         assert_eq!(s.sidebar_clip.w, 0.0);
         assert_eq!(s.sidebar_viewport.w, 283.0);
-        assert_eq!(s.main, Rect::new(48.0, 96.0, 1232.0, 679.0));
+        assert_eq!(s.main, Rect::new(48.0, 34.0, 1232.0, 741.0));
         assert_eq!(s.bottom_surface.h, 167.0);
-        assert_eq!(s.floating, Rect::new(59.0, 55.0, 238.0, 711.0));
-        assert_eq!(s.backdrop.x, 49.0);
+        // The floating Sidebar keeps its 9px inset under the title bar.
+        assert_eq!(s.floating, Rect::new(59.0, 43.0, 238.0, 723.0));
+        assert_eq!(s.backdrop, Rect::new(49.0, 35.0, 1231.0, 740.0));
     }
 
     #[test]
@@ -234,29 +262,17 @@ mod tests {
             ..Tracks::default()
         };
         let s = ShellLayout::compute(1280.0, 800.0, tracks);
-        assert_eq!(s.main, Rect::new(331.0, 96.0, 469.0, 512.0));
+        assert_eq!(s.main, Rect::new(331.0, 34.0, 469.0, 574.0));
         assert_eq!(s.bottom_clip.w, 469.0 - 22.0);
-        assert_eq!(s.catalog, Rect::new(800.0, 96.0, 480.0, 679.0));
+        assert_eq!(s.catalog, Rect::new(800.0, 34.0, 480.0, 741.0));
     }
 
     #[test]
     fn limits_and_responsive_rules() {
         assert_eq!(sidebar_max(1280.0), 430.0);
         assert_eq!(sidebar_max(500.0), 292.0);
-        assert_eq!(
-            Responsive::at(1280.0),
-            Responsive {
-                compact_header: true,
-                narrow: false
-            }
-        );
-        assert_eq!(
-            Responsive::at(1480.0),
-            Responsive {
-                compact_header: false,
-                narrow: false
-            }
-        );
+        assert_eq!(Responsive::at(1280.0), Responsive { narrow: false });
+        assert!(Responsive::at(1100.0).narrow);
         assert!(Responsive::at(1000.0).narrow);
     }
 }

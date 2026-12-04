@@ -20,7 +20,8 @@ pub struct Trace {
 impl Trace {
     /// A frame line while something animates. `motion` adds the painted rectangles of the
     /// drag picture and the drop flight (`[x, y, w, h]` in CSS px) for the motion traces;
-    /// `hover` adds the eased hover progress of probed controls (`"hover":{"id":p}`).
+    /// `hover` adds the eased hover progress of probed controls (`"hover":{"id":p}`); `pill`
+    /// adds the app switcher's pill (`"pill":[x, w]`, CSS px from the track's inner edge).
     pub fn frame(
         &mut self,
         now: f64,
@@ -28,6 +29,7 @@ impl Trace {
         animating: bool,
         motion: &[(&str, geppui::Rect)],
         hover: &[(&str, f32)],
+        pill: Option<(f32, f32)>,
     ) {
         if animating {
             let mut extra: String = motion
@@ -40,6 +42,9 @@ impl Trace {
                     .map(|(key, p)| format!("\"{key}\":{p:.4}"))
                     .collect();
                 extra.push_str(&format!(",\"hover\":{{{}}}", entries.join(",")));
+            }
+            if let Some((x, w)) = pill {
+                extra.push_str(&format!(",\"pill\":[{x:.3},{w:.3}]"));
             }
             let _ = writeln!(
                 self.file,
@@ -150,6 +155,12 @@ impl Automation {
             ],
             Script::Bottom => vec![(1000, "bottom"), (700, "bottom"), (700, "quit")],
             Script::Theme => vec![(1000, "theme"), (500, "quit")],
+            // Bancada → Code, then back, through the switcher's own path.
+            Script::AppSwitch => vec![
+                (1000, "app:geppio-code"),
+                (1000, "app:workbench"),
+                (1000, "quit"),
+            ],
         };
         cx.spawn(async move |this, cx| {
             for (wait, action) in steps {
@@ -179,7 +190,11 @@ impl Automation {
                             }
                         }
                         "theme" => this.toggle_theme(cx),
-                        _ => {}
+                        _ => {
+                            if let Some(id) = action.strip_prefix("app:") {
+                                this.switcher_select(id, cx);
+                            }
+                        }
                     }
                     cx.notify();
                 });

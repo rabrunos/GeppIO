@@ -71,7 +71,7 @@ The GeppUI Board component (`geppui::board_view`, `native/crates/geppui/componen
 - **`SessionModel`** implements `BoardModel` over `EditSession`. The session keeps its committed, draft and checkpoint state; its committed state is the persisted `WorkbenchSnapshot`.
   - A Sidebar move has no live preview and reinserts at release.
   - Keyboard move and resize stay off, as in the packaged reference (development builds only).
-- **Ports** come from each region's container and its area inset: Main's padded region, the Sidebar list below the context row, and the Bottom tray with its border. A unit test checks the same pixels against the former shell constants over animated tracks.
+- **Ports** come from each region's container and its area inset: Main's padded region, the Sidebar list below its 40px heading, and the Bottom tray with its border. A unit test checks the same pixels against the former shell constants over animated tracks.
 - **Stays in GeppIO:**
   - the catalog column, the banner, slots, compositions, presentations and bars;
   - the `geppio:workbench:v1` format, persistence and recovery;

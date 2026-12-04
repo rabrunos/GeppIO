@@ -28,7 +28,7 @@ use geppio_core::git::limits::{
     HISTORY_COMMITS, HISTORY_FILES, HISTORY_PAGE, HISTORY_PAGE_BYTES, HISTORY_RETAINED_BYTES, TEXT,
 };
 use geppio_core::git::{self, GitComparison, GitError, GitFailure, GitStatus};
-use geppui::{Metrics, Theme, ThemeName, button, css_weight, dialog, titled};
+use geppui::{Metrics, Theme, ThemeName, button, css_weight, dialog, icon, titled};
 use gpui::{
     AnyElement, Context, Div, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -1642,33 +1642,30 @@ impl Workbench {
         )
     }
 
-    /// The context bar chips for an open project (`projectStatus`).
-    pub(crate) fn git_chips(&self, m: Metrics) -> Option<Div> {
+    /// The status bar's Git item for an open project (`projectStatus`, the context bar's
+    /// chips before Issue #79): the branch icon, the branch and its muted state, with the
+    /// same sources and texts.
+    pub(crate) fn git_status_item(&self, m: Metrics, t: Theme) -> Option<AnyElement> {
         let root = self.explorer.session.root().map(|r| r.id)?;
         let status = self.git.status_of(Some(root));
-        let [(branch, branch_title), (state, state_title)] =
+        let [(branch, branch_title), (state, _)] =
             labels::context_chips(self.git.busy, self.git.error.as_deref(), status);
-        let chip = |id: &'static str, text: String, title: String| {
+        Some(
             titled(
                 div()
-                    .id(id)
+                    .id("status-git")
                     .flex()
                     .items_center()
+                    .gap(m.px(5.0))
+                    .mr(m.px(14.0))
                     .whitespace_nowrap()
-                    .text_size(m.px(13.0))
-                    .child(SharedString::from(text)),
-                id,
-                Some(SharedString::from(title)),
+                    .child(icon("git", m).size(12.0).color(t.status_foreground))
+                    .child(SharedString::from(branch))
+                    .child(div().opacity(0.75).child(SharedString::from(state))),
+                "status-git",
+                Some(SharedString::from(branch_title)),
             )
-        };
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(m.px(11.0))
-                .mr(m.px(11.0))
-                .child(chip("project-branch", branch, branch_title))
-                .child(chip("project-clean", state, state_title)),
+            .into_any_element(),
         )
     }
 

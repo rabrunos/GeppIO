@@ -18,7 +18,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
-use crate::bars::BAR_PITCH;
+use crate::bars::{BAR_PITCH, HOME_TOP};
 use crate::workbench::Workbench;
 
 /// `.editor-region-panel` / `.direct-file-editor`: a 12px card on the surface colour.
@@ -75,7 +75,7 @@ impl Workbench {
             .id("code-rail-primary")
             .absolute()
             .left(m.px(7.0))
-            .top(m.px(13.5))
+            .top(m.px(HOME_TOP))
             .child(activity(CodeActivity::Explorer, "folder", 34.0, 23.0))
             .into_any_element();
         let search = activity(CodeActivity::Search, "magnifying-glass", 32.0, 20.0);
@@ -104,7 +104,8 @@ impl Workbench {
                     .into_any_element()
             })
             .collect();
-        let footer = vec![self.theme_toggle(t, tr, cx).into_any_element()];
+        // The account controls both rails share.
+        let footer = self.rail_account(m, t, tr, cx).into();
         let scroll = self.apps.ui.rail_scroll.clone();
         self.rail_frame(
             m,
